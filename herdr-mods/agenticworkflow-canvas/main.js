@@ -4,7 +4,9 @@ import {
   theme,
   spaces,
   panes,
+  terminals,
   focused,
+  home,
   run,
   hc,
   exec,
@@ -87,7 +89,8 @@ function getOrInitSharedState() {
       selectedStepId: DEFAULT_DEMO_WORKFLOW.steps[0]?.id || null,
       mode: "dry-run", // dry-run | live
       runStatus: "idle", // idle | running | paused | done
-      stepStatus: {}, // stepId -> idle | running | passed | waiting_human | failed
+      stepStatus: {}, // stepId -> idle | running | blocked | passed | waiting_human | failed
+      stepTerminals: {}, // stepId -> { address, name, runtime }
       logs: [],
       revision: 1,
     };
@@ -114,6 +117,7 @@ export default class AgenticWorkflowCanvas extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.pendingHumans = new Map();
+    this.liveResolvers = new Map();
     this.abortRequested = false;
     this.varInputs = new Map();
     this.direction = "TD";
@@ -166,6 +170,9 @@ export default class AgenticWorkflowCanvas extends View {
             shortName: ov.shortName || base.shortName || base.name || id,
             detected: Boolean(ov.detected),
             binary: bin,
+            models: Array.isArray(ov.models) ? ov.models : Array.isArray(base.models) ? base.models : [],
+            efforts: Array.isArray(ov.efforts) ? ov.efforts : Array.isArray(base.efforts) ? base.efforts : [],
+            agents: Array.isArray(ov.agents) ? ov.agents : [],
           };
         });
         const order = allIds.sort((a, b) => {
@@ -339,10 +346,173 @@ export default class AgenticWorkflowCanvas extends View {
     }
   }
 
-  async runStep(stepId, cx, { fromWorkflow = false } = {}) {
+  substituteVars(str, doc, varValues = {}) {
+    if (!str || typeof str !== "string") return "";
+    return str.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (full, key) => {
+      const val = varValues?.[key];
+      return val !== undefined && val !== "" ? String(val) : full;
+    });
+  }
+
+  resolveWorkingDir(st) {
+    const wsDir = (st.doc?.workspace?.dir || "").trim();
+    if (wsDir && wsDir !== ".") return wsDir;
+    const loaded = (st.loadedFolder || "").replace(/\/+$/, "");
+    if (loaded) {
+      if (loaded.endsWith("/.agenticWorkflows")) return loaded.slice(0, -"/.agenticWorkflows".length);
+      if (loaded.endsWith("/local-workflows")) return loaded.slice(0, -"/local-workflows".length);
+      return loaded;
+    }
+    const termPaneCwd = panes().find((p) => p.cwd)?.cwd;
+    if (termPaneCwd) return termPaneCwd;
+    const space = spaces().find((s) => s.active);
+    if (space?.folder) return space.folder;
+    return home();
+  }
+
+  buildStepPrompt(step, doc, varValues, retryContext = null) {
+    const wfName = doc?.metadata?.name || doc?.metadata?.id || "Workflow";
+    const stepLabel = step.name || step.id;
+    const sub = (s) => this.substituteVars(s, doc, varValues);
+    const lines = [
+      `[AgenticWorkflow: ${wfName} | Step: ${stepLabel} (${step.id})]`,
+      "",
+    ];
+    if (retryContext) {
+      lines.push(
+        `Retry Attempt ${retryContext.attempt}/${retryContext.max} (triggered from ${retryContext.fromStep || "previous verification"}):`
+      );
+      if (retryContext.inject) lines.push(sub(retryContext.inject));
+      if (retryContext.reason) lines.push(`Failure detail: ${retryContext.reason}`);
+      lines.push("");
+    }
+    if (step.instructions) {
+      lines.push("Instructions:");
+      lines.push(sub(step.instructions).trim());
+      lines.push("");
+    } else {
+      lines.push(`Execute workflow step "${stepLabel}".`, "");
+    }
+    const inputs = Array.isArray(step.inputs) ? step.inputs : [];
+    if (inputs.length > 0) {
+      lines.push("Inputs:");
+      for (const inp of inputs) {
+        const p = sub(typeof inp === "string" ? inp : inp.path || "");
+        if (!p) continue;
+        const opt = inp && typeof inp === "object" && inp.required === false;
+        lines.push(`- ${p}${opt ? " (optional — read if present, skip if missing)" : " (required)"}`);
+      }
+      lines.push("");
+    }
+    const outputs = Array.isArray(step.outputs) ? step.outputs : [];
+    if (outputs.length > 0) {
+      lines.push("Expected Outputs:");
+      for (const out of outputs) {
+        const p = sub(typeof out === "string" ? out : out.path || "");
+        if (p) lines.push(`- ${p}`);
+      }
+      lines.push("");
+    }
+    const checks = Array.isArray(step.verification) ? step.verification : [];
+    const detChecks = checks.filter((v) => v?.type === "deterministic" && v.command);
+    if (detChecks.length > 0) {
+      lines.push("Verification checks that will run after this step:");
+      for (const v of detChecks) lines.push(`- ${sub(v.command)}`);
+      lines.push("");
+    }
+    return lines.join("\n").trim();
+  }
+
+  buildProviderArgv(runtimeId, binary, step, prompt) {
+    const warnings = [];
+    const profile = this.runtimeProfiles?.[runtimeId] || {};
+    const rtName = profile.shortName || runtimeId || "provider";
+    const binLower = String(binary || "").toLowerCase();
+    const kind =
+      runtimeId === "claude-code" || binLower.endsWith("/claude") || binLower === "claude"
+        ? "claude"
+        : runtimeId === "antigravity" || binLower.endsWith("/agy") || binLower === "agy"
+        ? "agy"
+        : runtimeId === "codex" || binLower.endsWith("/codex") || binLower === "codex"
+        ? "codex"
+        : runtimeId === "opencode" || binLower.endsWith("/opencode") || binLower === "opencode"
+        ? "opencode"
+        : "generic";
+
+    const rawModel = String(step.executor?.model || "").trim();
+    const isGenericModel = !rawModel || /^(orchestrator|auto|default)$/i.test(rawModel);
+    let model = isGenericModel ? "" : rawModel;
+    if (model && Array.isArray(profile.models) && profile.models.length > 0 && !profile.models.includes(model)) {
+      warnings.push(`Model "${model}" is not in ${rtName}'s detected catalog; using ${rtName} default.`);
+      model = "";
+    }
+
+    const rawEffort = String(step.executor?.effort || "").trim().toLowerCase();
+    const validEfforts = Array.isArray(profile.efforts) && profile.efforts.length > 0
+      ? profile.efforts
+      : ["low", "medium", "high", "xhigh", "max"];
+    const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : "";
+
+    const rawAgent = String(step.executor?.agent || "").trim();
+    const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : "";
+
+    const argv = [binary];
+    if (kind === "claude") {
+      if (model) argv.push("--model", model);
+      if (effort) argv.push("--effort", effort);
+      if (agent) argv.push("--agent", agent);
+      argv.push(prompt);
+    } else if (kind === "agy") {
+      if (model) argv.push("--model", model);
+      if (effort) argv.push("--effort", effort);
+      if (agent) argv.push("--agent", agent);
+      argv.push("-i", prompt);
+    } else if (kind === "codex") {
+      if (model) argv.push("-m", model);
+      if (effort) argv.push("-c", `model_reasoning_effort=${effort}`);
+      argv.push(prompt);
+    } else if (kind === "opencode") {
+      if (model) argv.push("-m", model);
+      if (agent) argv.push("--agent", agent);
+      argv.push("--prompt", prompt);
+    } else {
+      argv.push(prompt);
+    }
+    return { argv, warnings, kind, model, effort, agent };
+  }
+
+  focusStepSession(stepId) {
+    const st = getOrInitSharedState();
+    const info = st.stepTerminals?.[stepId];
+    if (!info?.address) return;
+    const p = panes().find((x) => x.terminal === info.address);
+    if (p) {
+      run("pane.focus", { pane: p.pane });
+      return;
+    }
+    // If the tab was closed/parked while terminal is still alive, re-open in a tab; else try agent.focus
+    const live = terminals().find((t) => t.address === info.address || t.name === info.name);
+    if (live && live.state === "live") {
+      run("terminal.keep", { terminal: info.address, place: "tab" });
+    } else {
+      run("agent.focus", { terminal: info.address });
+    }
+  }
+
+  resolveLiveStep(stepId, outcome, cx) {
+    const resolver = this.liveResolvers.get(stepId);
+    if (resolver) {
+      this.liveResolvers.delete(stepId);
+      resolver(outcome);
+    }
+    cx.notify();
+  }
+
+  async runStep(stepId, cx, { fromWorkflow = false, retryContext = null } = {}) {
+    if (!fromWorkflow) this.abortRequested = false;
     const st = getOrInitSharedState();
     const step = (st.doc?.steps || []).find((s) => s.id === stepId);
-    if (!step) return "failed";
+    if (!step) return { outcome: "failed", reason: "Step not found" };
 
     this.centerOnStep(stepId);
     this.lastCenteredStepId = stepId;
@@ -355,73 +525,268 @@ export default class AgenticWorkflowCanvas extends View {
     appendLog(stepId, `Starting "${step.name || stepId}" (${st.mode})…`, "info");
     cx.notify();
 
-    const space = spaces().find((s) => s.active);
-    const cwd = st.doc?.workspace?.dir || panes().find((p) => p.focused)?.cwd || space?.folder || ".";
+    const cwd = this.resolveWorkingDir(st);
 
     if (st.mode === "live") {
-      // Spawn a real terminal inside Herdr Core (`hc`) using the selected provider's CLI binary
-      const selectedRt = st.selectedRuntime;
-      const kind = (selectedRt && this.runtimeBinaries?.[selectedRt]) || this.liveCliBinary;
-      if (!kind) {
-        appendLog(stepId, `[Herdr Live] No CLI runtime binary detected in env-profile.json.`, "error");
+      let selectedRt = st.selectedRuntime;
+      if (!selectedRt || selectedRt === "portable" || !this.runtimeBinaries?.[selectedRt]) {
+        const firstDetected = (this.runtimeOrder || []).find((id) => id !== "portable" && this.runtimeBinaries?.[id]);
+        if (firstDetected) selectedRt = firstDetected;
+      }
+      const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || this.liveCliBinary;
+      if (!binary) {
+        const reason = "No CLI runtime binary detected in env-profile.json.";
+        appendLog(stepId, `[Live] ${reason}`, "error");
         const cur = getOrInitSharedState();
         updateSharedState({
           runStatus: fromWorkflow ? "running" : "done",
           stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
         });
         cx.notify();
-        return "failed";
+        return { outcome: "failed", reason };
       }
+
       const stepLabel = step.name || stepId;
+      const wfId = (st.doc?.metadata?.id || "workflow").replace(/[^a-z0-9_-]/gi, "_").slice(0, 20);
       const termName = `${step.id.replace(/[^a-z0-9_-]/gi, "_").slice(0, 22).toLowerCase()}_${String(Date.now()).slice(-4)}`;
-      appendLog(stepId, `[Live] Starting "${stepLabel}" with ${kind} (cwd: ${cwd})…`, "info");
+      const prompt = this.buildStepPrompt(step, st.doc, st.varValues || {}, retryContext);
+      const { argv, warnings, model, effort } = this.buildProviderArgv(selectedRt, binary, step, prompt);
+      for (const w of warnings) appendLog(stepId, `[Live] ${w}`, "warn");
+
+      const rtLabel = this.runtimeProfiles?.[selectedRt]?.shortName || selectedRt || binary;
+      const specTag = [rtLabel, model, effort].filter(Boolean).join(" · ");
+      appendLog(stepId, `[Live] Opening new tab for "${stepLabel}" (${specTag}, cwd: ${cwd})…`, "info");
       cx.notify();
+
       try {
-        const runRes = await hc(["run", "--bg", "--name", termName, "--cwd", cwd, "--label", `step=${step.id}`, kind]);
+        const runRes = await hc([
+          "run",
+          "--bg",
+          "--json",
+          "--no-parent",
+          "--outlive-parent",
+          "--name",
+          termName,
+          "--cwd",
+          cwd,
+          "--label",
+          `awf_step=${step.id}`,
+          "--label",
+          `awf_wf=${wfId}`,
+          "--",
+          ...argv,
+        ]);
         if (runRes.code !== 0) {
           const detail = (runRes.stderr || runRes.stdout || `exit ${runRes.code}`).trim().replace(/\s+/g, " ");
-          appendLog(stepId, `[Live] Failed to launch ${kind}: ${detail}`, "error");
+          appendLog(stepId, `[Live] Failed to launch ${rtLabel}: ${detail}`, "error");
           const cur = getOrInitSharedState();
           updateSharedState({ runStatus: fromWorkflow ? "running" : "done", stepStatus: { ...cur.stepStatus, [stepId]: "failed" } });
           cx.notify();
-          return "failed";
+          return { outcome: "failed", reason: detail };
         }
-        await cx.sleep(1500);
-        const sendRes = await hc(["send", termName, step.instructions || `Execute step ${stepLabel}`]);
-        if (sendRes.code !== 0) {
-          const detail = (sendRes.stderr || sendRes.stdout || `exit ${sendRes.code}`).trim().replace(/\s+/g, " ");
-          appendLog(stepId, `[Live] Failed to send prompt to ${kind}: ${detail}`, "error");
+
+        let launched = {};
+        try {
+          launched = JSON.parse(runRes.stdout || "{}");
+        } catch (_) {}
+        const termAddr = launched.address || termName;
+        const initialTurn = Number(launched.turn) || 0;
+
+        // Track this live terminal so Canvas cards can jump to its tab anytime
+        const curAfterLaunch = getOrInitSharedState();
+        updateSharedState({
+          stepTerminals: {
+            ...(curAfterLaunch.stepTerminals || {}),
+            [stepId]: { address: termAddr, name: termName, runtime: selectedRt, label: stepLabel },
+          },
+        });
+
+        // Open the live session as a real new Herdr tab (kept open after step completion)
+        run("terminal.keep", { terminal: termAddr, place: "tab" });
+        appendLog(stepId, `[Live] Session "${stepLabel}" opened in new tab (${termAddr}).`, "info");
+        cx.notify();
+
+        // Rename the new tab once Herdr finishes attaching the pane asynchronously
+        cx.spawn(async (cx) => {
+          for (let attempt = 0; attempt < 25; attempt++) {
+            await cx.sleep(150);
+            const p = panes().find((x) => x.terminal === termAddr);
+            if (p?.tab) {
+              run("tab.rename", { id: p.tab, name: stepLabel });
+              break;
+            }
+          }
+        });
+
+        // Wait for turn completion, exit, abort, or manual Done button
+        let manualResult = null;
+        const manualPromise = new Promise((resolve) => {
+          this.liveResolvers.set(stepId, (res) => {
+            manualResult = res;
+            resolve(res);
+          });
+        });
+        void manualPromise;
+
+        let sawWorking = false;
+        let blockedLogged = false;
+        let noReportHintLogged = false;
+        const startedAt = Date.now();
+        let turnOk = false;
+        let failReason = "";
+
+        while (!this.abortRequested && !manualResult) {
+          await cx.sleep(450);
+          if (this.abortRequested || manualResult) break;
+
+          let term = terminals().find((x) => x.address === termAddr || x.name === termName);
+          if (!term) {
+            try {
+              const gRes = await hc(["get", termAddr, "--json"]);
+              if (gRes.code === 0 && gRes.stdout) term = JSON.parse(gRes.stdout);
+            } catch (_) {}
+          }
+          if (!term) {
+            failReason = `Session ${termAddr} disappeared before reporting completion.`;
+            turnOk = false;
+            break;
+          }
+
+          const tStatus = term.status || null;
+          const tTurn = Number(term.turn) || 0;
+          const tReported = Boolean(term.reported) || Boolean(tStatus);
+
+          if (term.state === "finished") {
+            if (term.exit_code === 0 || (sawWorking && tTurn > initialTurn)) {
+              turnOk = true;
+            } else {
+              turnOk = false;
+              failReason = term.reason
+                ? `Session ended (${term.reason}${term.exit_code != null ? `, exit ${term.exit_code}` : ""})`
+                : `Session exited with code ${term.exit_code}`;
+            }
+            break;
+          }
+
+          if (tStatus === "working") {
+            sawWorking = true;
+            if (blockedLogged) {
+              blockedLogged = false;
+              const cur = getOrInitSharedState();
+              updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "running" } });
+              appendLog(stepId, `[Live] "${stepLabel}" resumed working…`, "info");
+              cx.notify();
+            }
+            continue;
+          }
+
+          if (tStatus === "blocked") {
+            sawWorking = true;
+            if (!blockedLogged) {
+              blockedLogged = true;
+              const cur = getOrInitSharedState();
+              updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "blocked" } });
+              appendLog(stepId, `[Live] "${stepLabel}" is waiting for your input/approval in tab (${termAddr}).`, "warn");
+              notify({
+                title: `AgenticWorkflow: ${stepLabel}`,
+                body: "Session is waiting for input/approval.",
+                level: "warning",
+                action: { name: "pane.focus", args: { terminal: termAddr } },
+              });
+              cx.notify();
+            }
+            continue;
+          }
+
+          if (tStatus === "error") {
+            turnOk = false;
+            failReason = "Agent session reported an error.";
+            break;
+          }
+
+          if ((sawWorking || tTurn > initialTurn) && (tStatus === "done" || tStatus === "idle")) {
+            // Brief settle check so multi-tool pauses don't prematurely advance
+            await cx.sleep(900);
+            if (this.abortRequested || manualResult) break;
+            const recheck = terminals().find((x) => x.address === termAddr || x.name === termName);
+            if (recheck && recheck.state === "live" && recheck.status === "working") {
+              continue;
+            }
+            turnOk = true;
+            break;
+          }
+
+          if (!tReported && !noReportHintLogged && Date.now() - startedAt > 4500) {
+            noReportHintLogged = true;
+            appendLog(
+              stepId,
+              `[Live] Session open in tab (${termAddr}). Auto-advances on exit/turn end, or click "✓ Done" when ready.`,
+              "info"
+            );
+            cx.notify();
+          }
+        }
+
+        this.liveResolvers.delete(stepId);
+
+        if (this.abortRequested || manualResult === "abort") {
           const cur = getOrInitSharedState();
-          updateSharedState({ runStatus: fromWorkflow ? "running" : "done", stepStatus: { ...cur.stepStatus, [stepId]: "failed" } });
+          updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
           cx.notify();
-          return "failed";
+          return { outcome: "abort" };
         }
-        const waitRes = await hc(["wait", termName, "--timeout", "180"]);
-        const ok = waitRes.code === 0;
-        const waitDetail = (waitRes.stderr || waitRes.stdout || "").trim().replace(/\s+/g, " ").slice(0, 180);
-        const reasonHint =
-          waitRes.code === 3
-            ? "session ended or exited before completing (Herdr hc exit 3)"
-            : waitRes.code === 124
-            ? "timed out after 180s"
-            : `exit code ${waitRes.code}`;
-        appendLog(
-          stepId,
-          ok
-            ? `[Live] "${stepLabel}" finished.`
-            : `[Live] "${stepLabel}" failed: ${waitDetail || reasonHint}`,
-          ok ? "ok" : "error"
-        );
+
+        if (manualResult === "passed") {
+          turnOk = true;
+          appendLog(stepId, `[Live] "${stepLabel}" marked done by user (tab kept open).`, "ok");
+        } else if (manualResult === "failed") {
+          turnOk = false;
+          failReason = "Marked failed by user.";
+        } else if (turnOk) {
+          appendLog(stepId, `[Live] "${stepLabel}" turn finished (tab ${termAddr} kept open).`, "ok");
+        } else {
+          appendLog(stepId, `[Live] "${stepLabel}" failed: ${failReason || "unknown error"}`, "error");
+        }
+
+        // Run deterministic verification commands if the live turn succeeded
+        if (turnOk) {
+          const detChecks = (step.verification || []).filter((v) => v?.type === "deterministic" && v.command);
+          for (const v of detChecks) {
+            const cmd = this.substituteVars(v.command, st.doc, st.varValues || {});
+            appendLog(stepId, `[Verify] Running: ${cmd}`, "info");
+            cx.notify();
+            const vRes = await exec("/bin/zsh", ["-lc", cmd], { cwd, timeout: 120000 });
+            if (vRes.code !== 0) {
+              const snippet = (vRes.stderr || vRes.stdout || `exit ${vRes.code}`).trim().replace(/\s+/g, " ").slice(0, 180);
+              appendLog(stepId, `[Verify] ✕ Failed (${vRes.code}): ${snippet}`, "error");
+              turnOk = false;
+              failReason = `Verification failed (${cmd}): ${snippet}`;
+              break;
+            }
+            appendLog(stepId, `[Verify] ✓ Passed: ${cmd}`, "ok");
+          }
+        }
+
         const cur = getOrInitSharedState();
         const hasHuman = (step.verification || []).some((v) => v.type === "human");
-        const nextStatus = !ok ? "failed" : hasHuman ? "waiting_human" : "passed";
+        const nextStatus = !turnOk ? "failed" : hasHuman ? "waiting_human" : "passed";
         updateSharedState({
-          runStatus: fromWorkflow ? (nextStatus === "waiting_human" ? "paused" : "running") : (nextStatus === "waiting_human" ? "paused" : "done"),
+          runStatus: fromWorkflow
+            ? nextStatus === "waiting_human"
+              ? "paused"
+              : "running"
+            : nextStatus === "waiting_human"
+            ? "paused"
+            : "done",
           stepStatus: { ...cur.stepStatus, [stepId]: nextStatus },
         });
+        if (nextStatus === "waiting_human") {
+          appendLog(stepId, `⏸ Waiting for Human Approval…`, "warn");
+        }
         cx.notify();
-        return nextStatus;
+        return { outcome: nextStatus, reason: failReason };
       } catch (err) {
+        this.liveResolvers.delete(stepId);
         appendLog(stepId, `[Live] Error: ${String(err)}`, "error");
         const cur = getOrInitSharedState();
         updateSharedState({
@@ -429,7 +794,7 @@ export default class AgenticWorkflowCanvas extends View {
           stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
         });
         cx.notify();
-        return "failed";
+        return { outcome: "failed", reason: String(err) };
       }
     }
 
@@ -439,7 +804,7 @@ export default class AgenticWorkflowCanvas extends View {
         const cur = getOrInitSharedState();
         updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
         cx.notify();
-        return "abort";
+        return { outcome: "abort" };
       }
       await cx.sleep(200);
     }
@@ -453,7 +818,7 @@ export default class AgenticWorkflowCanvas extends View {
     });
     appendLog(stepId, hasHuman ? `⏸ Waiting for Human Approval…` : `✓ Passed (dry-run 3.0s)`, hasHuman ? "warn" : "ok");
     cx.notify();
-    return nextStatus;
+    return { outcome: nextStatus, reason: "" };
   }
 
   resolveHuman(stepId, decision, cx) {
@@ -476,8 +841,10 @@ export default class AgenticWorkflowCanvas extends View {
       this.abortRequested = true;
       for (const resolve of this.pendingHumans.values()) resolve("abort");
       this.pendingHumans.clear();
+      for (const resolve of this.liveResolvers.values()) resolve("abort");
+      this.liveResolvers.clear();
       updateSharedState({ runStatus: "idle" });
-      appendLog("", "Workflow stopped by user.", "warn");
+      appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
       cx.notify();
       return;
     }
@@ -486,7 +853,8 @@ export default class AgenticWorkflowCanvas extends View {
     if (steps.length === 0) return;
     this.abortRequested = false;
     this.pendingHumans.clear();
-    updateSharedState({ runStatus: "running", stepStatus: {}, logs: [] });
+    this.liveResolvers.clear();
+    updateSharedState({ runStatus: "running", stepStatus: {}, stepTerminals: {}, logs: [] });
     appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}" (${st.mode}) ===`, "info");
     cx.notify();
 
@@ -507,9 +875,11 @@ export default class AgenticWorkflowCanvas extends View {
 
     const completedSteps = new Set();
     const startedSteps = new Set();
+    const retryCounts = new Map();
 
-    const runBranch = async (startId) => {
+    const runBranch = async (startId, initialRetryContext = null) => {
       let curId = startId;
+      let retryContext = initialRetryContext;
       let guard = 0;
       while (curId && curId !== "END" && curId !== "ABORT" && curId !== "HUMAN_ESCALATION" && !this.abortRequested && guard < 40) {
         guard++;
@@ -518,7 +888,7 @@ export default class AgenticWorkflowCanvas extends View {
 
         // Enforce join: all / join: any barrier BEFORE starting a multi-parent join step
         const parents = incomingPassParents.get(curId) || [];
-        if (parents.length >= 2) {
+        if (parents.length >= 2 && !retryContext) {
           const joinMode = step.trigger?.join || "all";
           if (joinMode === "all") {
             const waiting = parents.filter((p) => !completedSteps.has(p));
@@ -533,7 +903,11 @@ export default class AgenticWorkflowCanvas extends View {
           startedSteps.add(curId);
         }
 
-        let outcome = await this.runStep(curId, cx, { fromWorkflow: true });
+        const res = await this.runStep(curId, cx, { fromWorkflow: true, retryContext });
+        retryContext = null;
+        let outcome = typeof res === "string" ? res : res?.outcome || "failed";
+        const failReason = typeof res === "object" ? res?.reason || "" : "";
+
         if (this.abortRequested || outcome === "abort") return;
         if (outcome === "waiting_human") {
           outcome = await new Promise((resolve) => {
@@ -553,8 +927,34 @@ export default class AgenticWorkflowCanvas extends View {
           }
           curId = passEdges[0]?.goto || null;
         } else {
-          appendLog(curId, `Stopped on failure.`, "error");
-          return;
+          // Honor transitions.on_fail retry loops with bounds.max & inject
+          const failEdges = getEdges(step.transitions?.on_fail);
+          const retryEdge = failEdges.find((e) => e?.goto && e.goto !== "ABORT" && e.goto !== "HUMAN_ESCALATION");
+          const maxRetries = Number(retryEdge?.bounds?.max) || 0;
+          const used = retryCounts.get(curId) || 0;
+          if (retryEdge?.goto && maxRetries > 0 && used < maxRetries) {
+            const nextAttempt = used + 1;
+            retryCounts.set(curId, nextAttempt);
+            appendLog(curId, `↺ Retry ${nextAttempt}/${maxRetries} → ${retryEdge.goto}`, "warn");
+            cx.notify();
+            startedSteps.delete(retryEdge.goto);
+            retryContext = {
+              attempt: nextAttempt,
+              max: maxRetries,
+              inject: retryEdge.inject || "",
+              reason: failReason,
+              fromStep: step.name || curId,
+            };
+            curId = retryEdge.goto;
+          } else {
+            const onExhausted = retryEdge?.onExhausted || failEdges[0]?.goto || "ABORT";
+            appendLog(
+              curId,
+              maxRetries > 0 ? `Retry limit (${maxRetries}) exhausted → ${onExhausted}.` : `Stopped on failure.`,
+              "error"
+            );
+            return;
+          }
         }
       }
     };
@@ -584,9 +984,13 @@ export default class AgenticWorkflowCanvas extends View {
       ? "⏱ Schedule · Agent"
       : "◈ Agent";
 
+    const stepTerm = st.stepTerminals?.[step.id] || null;
+
     const borderCol =
       status === "running"
         ? "#60a5fa"
+        : status === "blocked"
+        ? "#f59e0b"
         : status === "passed"
         ? "#34d399"
         : status === "waiting_human"
@@ -600,6 +1004,8 @@ export default class AgenticWorkflowCanvas extends View {
     const statusBadge =
       status === "running"
         ? { text: "● Running", bg: "#1d4ed833", fg: "#60a5fa" }
+        : status === "blocked"
+        ? { text: "⚠ Input", bg: "#d9770633", fg: "#fbbf24" }
         : status === "passed"
         ? { text: "✓ Pass", bg: "#05966933", fg: "#34d399" }
         : status === "waiting_human"
@@ -630,6 +1036,31 @@ export default class AgenticWorkflowCanvas extends View {
             .text_color("#fca5a5").text_size(11.5).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "reject", cx))
             .child("✕ Reject")
+        )
+        .when(Boolean(stepTerm), (el) =>
+          el.child(
+            div().id(`tab-${step.id}`).px(8).h(30).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
+              .text_color("#93c5fd").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
+              .on_click(() => this.focusStepSession(step.id))
+              .child("↗ Tab")
+          )
+        );
+    } else if ((status === "running" || status === "blocked") && stepTerm) {
+      footer = h_flex().gap(6).w_full()
+        .child(
+          h_flex().id(`tab-${step.id}`).flex_1().h(30).rounded(8)
+            .bg(status === "blocked" ? "#d9770633" : "#3b82f62e")
+            .text_color(status === "blocked" ? "#fbbf24" : "#93c5fd")
+            .text_size(11).gap(5).items_center().justify_center().cursor_pointer()
+            .on_click(() => this.focusStepSession(step.id))
+            .child(div().frames(["◐", "◓", "◑", "◒"], 120))
+            .child(status === "blocked" ? "↗ Input Tab" : "↗ Open Tab")
+        )
+        .child(
+          div().id(`done-${step.id}`).px(10).h(30).rounded(8).bg("#05966933").border_1().border_color("#10b98166")
+            .text_color("#34d399").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
+            .on_click((_, cx) => this.resolveLiveStep(step.id, "passed", cx))
+            .child("✓ Done")
         );
     } else {
       const btnBg =
@@ -661,17 +1092,28 @@ export default class AgenticWorkflowCanvas extends View {
           ? "✕ Failed · Retry ▷"
           : "Run step ▷";
 
-      footer = h_flex().id(`run-${step.id}`).w_full().h(30).rounded(8).bg(btnBg).text_color(btnFg)
-        .text_size(11.5).gap(6).items_center().justify_center().cursor_pointer()
-        .on_click((_, cx) => {
-          if (status !== "running") cx.spawn((cx) => this.runStep(step.id, cx));
-        })
-        .when(status === "running", (el) => el.child(div().frames(["◐", "◓", "◑", "◒"], 120)))
-        .child(btnLabel);
+      footer = h_flex().gap(6).w_full()
+        .child(
+          h_flex().id(`run-${step.id}`).flex_1().h(30).rounded(8).bg(btnBg).text_color(btnFg)
+            .text_size(11.5).gap(6).items_center().justify_center().cursor_pointer()
+            .on_click((_, cx) => {
+              if (status !== "running" && status !== "blocked") cx.spawn((cx) => this.runStep(step.id, cx));
+            })
+            .when(status === "running", (el) => el.child(div().frames(["◐", "◓", "◑", "◒"], 120)))
+            .child(btnLabel)
+        )
+        .when(Boolean(stepTerm), (el) =>
+          el.child(
+            div().id(`tab-${step.id}`).px(8).h(30).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
+              .text_color("#93c5fd").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
+              .on_click(() => this.focusStepSession(step.id))
+              .child("↗ Tab")
+          )
+        );
     }
 
     const cardBody = v_flex().id(`card-${step.id}`).w_full().h_full().rounded(12).bg("#16181d")
-      .when(status !== "running", (el) => el.border_1().border_color(borderCol).shadow_md())
+      .when(status !== "running" && status !== "blocked", (el) => el.border_1().border_color(borderCol).shadow_md())
       .p(11).gap(6).justify_between().cursor_pointer()
       .on_click((_, cx) => {
         this.lastCenteredStepId = step.id;
@@ -700,9 +1142,9 @@ export default class AgenticWorkflowCanvas extends View {
       )
       .child(footer);
 
-    // Silky native Rust GPUI breathing halo ring around running cards (zero JS polling!)
+    // Silky native Rust GPUI breathing halo ring around running / blocked cards (zero JS polling!)
     const framedCard =
-      status === "running"
+      status === "running" || status === "blocked"
         ? div()
             .relative()
             .w_full()
@@ -716,8 +1158,8 @@ export default class AgenticWorkflowCanvas extends View {
                 .inset_0()
                 .rounded(14)
                 .border_2()
-                .border_color("#38bdf8")
-                .bg("#38bdf826")
+                .border_color(status === "blocked" ? "#f59e0b" : "#38bdf8")
+                .bg(status === "blocked" ? "#f59e0b26" : "#38bdf826")
                 .loop("opacity", { from: 0.3, to: 1.0, period: 1100 })
             )
             .child(cardBody)
@@ -911,9 +1353,13 @@ export default class AgenticWorkflowCanvas extends View {
                   .hover((s) => s.bg("#242832"))
                   .on_click((_, cx) => {
                     this.abortRequested = true;
+                    for (const resolve of this.pendingHumans.values()) resolve("abort");
+                    this.pendingHumans.clear();
+                    for (const resolve of this.liveResolvers.values()) resolve("abort");
+                    this.liveResolvers.clear();
                     this.panX = 0;
                     this.panY = 0;
-                    updateSharedState({ runStatus: "idle", stepStatus: {}, logs: [] });
+                    updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, logs: [] });
                     cx.notify();
                   })
                   .child("↺")
