@@ -210,25 +210,49 @@ function probeClaudeLive(binPath) {
   const models = [];
   const efforts = [];
   let defaultModel = null;
+  const stripDateSnapshot = (id) => String(id || '').trim().replace(/-\d{8}$/, '');
   try {
     const initMsg = '{"type":"control_request","request_id":"init1","request":{"subtype":"initialize"}}\n';
-    const out = execFileSync(binPath, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'], {
-      input: initMsg,
-      encoding: 'utf8',
-      timeout: 6000,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    const out = execFileSync(
+      binPath,
+      [
+        '-p',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--no-session-persistence',
+        '--tools', '',
+        '--strict-mcp-config',
+        '--setting-sources', 'user',
+        '--settings', '{"disableAllHooks":true}',
+      ],
+      {
+        input: initMsg,
+        encoding: 'utf8',
+        timeout: 6000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }
+    );
     for (const line of out.split(/\r?\n/)) {
       if (!line.startsWith('{')) continue;
       try {
         const msg = JSON.parse(line);
         if (msg.type === 'control_response' && msg.response?.response?.models) {
           for (const m of msg.response.response.models) {
-            const concreteId = m.resolvedModel || (m.value && m.value !== 'default' ? m.value : null);
-            if (concreteId) models.push(concreteId);
-            if (m.value === 'default' && concreteId && !defaultModel) defaultModel = concreteId;
+            // Skip overflow legacy snapshots and strip -YYYYMMDD date suffixes
+            const rawId = m.resolvedModel || (m.value && m.value !== 'default' ? m.value : null);
+            const cleanId = stripDateSnapshot(rawId);
+            if (cleanId && !m.overflow) models.push(cleanId);
+            if (m.value === 'default' && cleanId && !defaultModel) defaultModel = cleanId;
             if (Array.isArray(m.supportedEffortLevels)) {
               m.supportedEffortLevels.forEach((e) => efforts.push(e));
+            }
+          }
+          // Fallback: if every item had overflow, include stripped IDs
+          if (models.length === 0) {
+            for (const m of msg.response.response.models) {
+              const cleanId = stripDateSnapshot(m.resolvedModel || m.value);
+              if (cleanId && cleanId !== 'default') models.push(cleanId);
             }
           }
           break;

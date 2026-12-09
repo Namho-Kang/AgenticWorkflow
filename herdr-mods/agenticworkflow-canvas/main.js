@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, Popup, TextView } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, Popup, TextView, Scrollbar } from "gpui-base";
 import {
   theme,
   spaces,
@@ -858,6 +858,23 @@ export default class AgenticWorkflowCanvas extends View {
             .child(div().max_w(220).truncate().child(curFileName || "Unsaved workflow"))
             .when(files.length > 0, (r) => r.child(div().text_size(9.5).text_color("#848c99").child(this.fileMenuOpen ? "▴" : "▾")));
 
+          const fileOptEls = files.map((f, fi) => {
+            const isActive = f.path === curPath;
+            return h_flex().id(`c-wf-opt-${fi}`).px(8).py(5).rounded(5).items_center().justify_between().gap(6).text_size(10.5).cursor_pointer().flex_none()
+              .bg(isActive ? "#3b82f62e" : "#181b22")
+              .text_color(isActive ? "#93c5fd" : "#d1d5db")
+              .hover((s) => s.bg("#252a36"))
+              .on_click((_, cx) => cx.spawn((cx) => this.openWorkflowByPath(f.path, cx, { folder: curFolder, files })))
+              .child(div().truncate().child(f.name))
+              .when(isActive, (r) => r.child(div().text_size(10).text_color("#60a5fa").child("✓")));
+          });
+
+          const fileListBody = files.length > 9
+            ? div().relative().w_full().h(260)
+                .child(v_flex().id("c-wf-file-scroll").size_full().overflow_y_scroll().gap(2).pr(8).children(fileOptEls))
+                .child(Scrollbar.vertical("c-wf-file-scroll").absolute().inset_0())
+            : v_flex().id("c-wf-file-scroll").w_full().gap(2).children(fileOptEls);
+
           const fileMenu = div().id("c-wf-file-menu")
             .min_w(220).max_w(360)
             .mt(4).p(4).rounded(8).bg("#181b22").border_1().border_color("#3b82f688").shadow_lg()
@@ -867,21 +884,7 @@ export default class AgenticWorkflowCanvas extends View {
                 cx.notify();
               }
             })
-            .child(
-              v_flex().id("c-wf-file-scroll").w_full().max_h(300).overflow_y_scrollbar().gap(2).pb(2)
-                .children(
-                  files.map((f, fi) => {
-                    const isActive = f.path === curPath;
-                    return h_flex().id(`c-wf-opt-${fi}`).px(8).py(5).rounded(5).items_center().justify_between().gap(6).text_size(10.5).cursor_pointer()
-                      .bg(isActive ? "#3b82f62e" : "#181b22")
-                      .text_color(isActive ? "#93c5fd" : "#d1d5db")
-                      .hover((s) => s.bg("#252a36"))
-                      .on_click((_, cx) => cx.spawn((cx) => this.openWorkflowByPath(f.path, cx, { folder: curFolder, files })))
-                      .child(div().truncate().child(f.name))
-                      .when(isActive, (r) => r.child(div().text_size(10).text_color("#60a5fa").child("✓")));
-                  })
-                )
-            );
+            .child(fileListBody);
 
           return h_flex().px(10).py(5).gap(6).items_center().justify_between().bg("#0f1116").border_b_1().border_color(t.border).flex_none()
             .child(

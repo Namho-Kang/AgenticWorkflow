@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, ScrollHandle, Popup } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, ScrollHandle, Popup, Scrollbar } from "gpui-base";
 import {
   theme,
   run,
@@ -1013,6 +1013,31 @@ export default class AgenticWorkflowBuilder extends View {
       .child(div().truncate().child(display))
       .child(div().text_size(9.5).text_color("#848c99").flex_none().child(isOpen ? "▴" : "▾"));
 
+    const optionEls = options.map((opt, i) => {
+      const isActive = opt.value === currentVal;
+      const isOptDisabled = Boolean(opt.disabled);
+      return h_flex().id(`dd-opt-${ddId}-${i}`).px(8).py(5).rounded(5).items_center().justify_between().gap(6).text_size(10.5).flex_none()
+        .bg(isActive ? "#3b82f62e" : "#181b22")
+        .text_color(isOptDisabled ? "#4b5563" : isActive ? "#93c5fd" : "#d1d5db")
+        .when(!isOptDisabled, (el) =>
+          el.cursor_pointer().hover((s) => s.bg("#252a36")).on_click((_, cx) => {
+            this.openDropdown = null;
+            onSelect(opt.value, cx);
+          })
+        )
+        .child(div().truncate().child(opt.label))
+        .when(isActive && !isOptDisabled, (r) => r.child(div().text_size(10).text_color("#60a5fa").child("✓")));
+    });
+
+    const maxVisibleH = 260;
+    const needsScroll = options.length > 9;
+    const scrollId = `dd-scroll-${ddId}`;
+    const listBody = needsScroll
+      ? div().relative().w_full().h(maxVisibleH)
+          .child(v_flex().id(scrollId).size_full().overflow_y_scroll().gap(1).pr(8).children(optionEls))
+          .child(Scrollbar.vertical(scrollId).absolute().inset_0())
+      : v_flex().id(scrollId).w_full().gap(1).children(optionEls);
+
     const menu = div().id(`dd-menu-${ddId}`)
       .min_w(Math.max(minW, 180)).max_w(360)
       .mt(4).rounded(8).bg("#181b22").border_1().border_color("#3b82f688").p(4).shadow_lg()
@@ -1022,26 +1047,7 @@ export default class AgenticWorkflowBuilder extends View {
           cx.notify();
         }
       })
-      .child(
-        v_flex().id(`dd-scroll-${ddId}`).w_full().max_h(300).overflow_y_scrollbar().gap(1).pb(2)
-          .children(
-            options.map((opt, i) => {
-              const isActive = opt.value === currentVal;
-              const isOptDisabled = Boolean(opt.disabled);
-              return h_flex().id(`dd-opt-${ddId}-${i}`).px(8).py(5).rounded(5).items_center().justify_between().gap(6).text_size(10.5)
-                .bg(isActive ? "#3b82f62e" : "#181b22")
-                .text_color(isOptDisabled ? "#4b5563" : isActive ? "#93c5fd" : "#d1d5db")
-                .when(!isOptDisabled, (el) =>
-                  el.cursor_pointer().hover((s) => s.bg("#252a36")).on_click((_, cx) => {
-                    this.openDropdown = null;
-                    onSelect(opt.value, cx);
-                  })
-                )
-                .child(div().truncate().child(opt.label))
-                .when(isActive && !isOptDisabled, (r) => r.child(div().text_size(10).text_color("#60a5fa").child("✓")));
-            })
-          )
-      );
+      .child(listBody);
 
     return Popup.new(`dd-pop-${ddId}`, trigger)
       .anchor(anchor)
