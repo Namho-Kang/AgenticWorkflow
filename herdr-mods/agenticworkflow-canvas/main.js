@@ -437,6 +437,18 @@ export default class AgenticWorkflowCanvas extends View {
         ? "codex"
         : runtimeId === "opencode" || binLower.endsWith("/opencode") || binLower === "opencode"
         ? "opencode"
+        : runtimeId === "kiro" || binLower.endsWith("/kiro-cli") || binLower.endsWith("/kiro") || binLower === "kiro-cli" || binLower === "kiro"
+        ? "kiro"
+        : runtimeId === "hermes" || binLower.endsWith("/hermes") || binLower === "hermes"
+        ? "hermes"
+        : runtimeId === "openbot" || binLower.endsWith("/openbot") || binLower === "openbot"
+        ? "openbot"
+        : runtimeId === "grokbot" || binLower.endsWith("/grokbot") || binLower.endsWith("/grok") || binLower === "grokbot" || binLower === "grok"
+        ? "grokbot"
+        : runtimeId === "gemini" || binLower.endsWith("/gemini") || binLower === "gemini"
+        ? "gemini"
+        : runtimeId === "pi" || binLower.endsWith("/pi") || binLower === "pi"
+        ? "pi"
         : "generic";
 
     const rawModel = String(step.executor?.model || "").trim();
@@ -457,6 +469,7 @@ export default class AgenticWorkflowCanvas extends View {
     const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : "";
 
     const argv = [binary];
+    let postLaunchPrompt = null;
     if (kind === "claude") {
       if (model) argv.push("--model", model);
       if (effort) argv.push("--effort", effort);
@@ -475,10 +488,30 @@ export default class AgenticWorkflowCanvas extends View {
       if (model) argv.push("-m", model);
       if (agent) argv.push("--agent", agent);
       argv.push("--prompt", prompt);
+    } else if (kind === "kiro") {
+      argv.push("chat");
+      if (model) argv.push("--model", model);
+      if (effort) argv.push("--effort", effort);
+      if (agent) argv.push("--agent", agent);
+      argv.push(prompt);
+    } else if (kind === "hermes") {
+      argv.push("chat");
+      if (model) argv.push("--model", model);
+      postLaunchPrompt = prompt;
+    } else if (kind === "openbot" || kind === "grokbot") {
+      if (model) argv.push("--model", model);
+      argv.push(prompt);
+    } else if (kind === "gemini") {
+      if (model) argv.push("-m", model);
+      argv.push("-i", prompt);
+    } else if (kind === "pi") {
+      if (model) argv.push("--model", model);
+      if (effort) argv.push("--thinking", effort);
+      argv.push(prompt);
     } else {
       argv.push(prompt);
     }
-    return { argv, warnings, kind, model, effort, agent };
+    return { argv, postLaunchPrompt, warnings, kind, model, effort, agent };
   }
 
   focusStepSession(stepId) {
@@ -550,7 +583,7 @@ export default class AgenticWorkflowCanvas extends View {
       const wfId = (st.doc?.metadata?.id || "workflow").replace(/[^a-z0-9_-]/gi, "_").slice(0, 20);
       const termName = `${step.id.replace(/[^a-z0-9_-]/gi, "_").slice(0, 22).toLowerCase()}_${String(Date.now()).slice(-4)}`;
       const prompt = this.buildStepPrompt(step, st.doc, st.varValues || {}, retryContext);
-      const { argv, warnings, model, effort } = this.buildProviderArgv(selectedRt, binary, step, prompt);
+      const { argv, postLaunchPrompt, warnings, model, effort } = this.buildProviderArgv(selectedRt, binary, step, prompt);
       for (const w of warnings) appendLog(stepId, `[Live] ${w}`, "warn");
 
       const rtLabel = this.runtimeProfiles?.[selectedRt]?.shortName || selectedRt || binary;
@@ -605,6 +638,14 @@ export default class AgenticWorkflowCanvas extends View {
         run("terminal.keep", { terminal: termAddr, place: "tab" });
         appendLog(stepId, `[Live] Session "${stepLabel}" opened in new tab (${termAddr}).`, "info");
         cx.notify();
+
+        // For interactive CLIs without an initial-prompt flag (e.g. hermes chat), wait briefly then deliver prompt via hc send
+        if (postLaunchPrompt) {
+          await hc(["wait", termAddr, "--timeout", "15"]);
+          if (!this.abortRequested) {
+            await hc(["send", termAddr, postLaunchPrompt]);
+          }
+        }
 
         // Rename the new tab once Herdr finishes attaching the pane asynchronously
         cx.spawn(async (cx) => {
