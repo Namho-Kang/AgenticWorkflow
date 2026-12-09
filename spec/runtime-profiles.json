@@ -1,0 +1,381 @@
+{
+  "schemaVersion": "0.4",
+  "standardEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  "runtimes": {
+    "portable": {
+      "id": "portable",
+      "name": "Portable / Custom",
+      "shortName": "Portable",
+      "description": "Environment-neutral workflow authoring using standard effort levels and custom model names.",
+      "defaultModel": "claude-sonnet-5.5",
+      "defaultEffort": "medium",
+      "models": [
+        "claude-opus-5.5",
+        "claude-sonnet-5.5",
+        "claude-haiku-5.5",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.2-codex",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "grok-4"
+      ],
+      "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "claude-haiku-5.5",
+        "balanced": "claude-sonnet-5.5",
+        "reasoning": "claude-opus-5.5"
+      },
+      "modelAliasMap": {
+        "claude-opus": "claude-opus-5.5",
+        "claude-sonnet": "claude-sonnet-5.5",
+        "claude-haiku": "claude-haiku-5.5"
+      },
+      "install": {
+        "strategy": "portable",
+        "summary": ".workflows/<workflow-id>.v0.4.yaml",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml"
+      }
+    },
+    "claude-code": {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "shortName": "Claude Code",
+      "description": "Anthropic Claude Code CLI using CLAUDE.md orchestrator rules and installed agents.",
+      "defaultModel": "sonnet",
+      "defaultEffort": "medium",
+      "models": [
+        "sonnet",
+        "opus",
+        "haiku",
+        "opusplan",
+        "sonnet[1m]",
+        "opus[1m]"
+      ],
+      "modelNotes": {
+        "opusplan": "Opus plan / Sonnet exec",
+        "sonnet[1m]": "1M context",
+        "opus[1m]": "1M context"
+      },
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultracode"],
+      "effortNotes": {
+        "ultracode": "xhigh + multi-subagent"
+      },
+      "effortFallbackMap": {
+        "none": "low",
+        "minimal": "low"
+      },
+      "modelTierMap": {
+        "fast": "haiku",
+        "balanced": "sonnet",
+        "reasoning": "opus"
+      },
+      "modelAliasMap": {
+        "claude-opus": "opus",
+        "claude-opus-5.5": "opus",
+        "claude-sonnet": "sonnet",
+        "claude-sonnet-5.5": "sonnet",
+        "claude-haiku": "haiku",
+        "claude-haiku-5.5": "haiku",
+        "gpt-5.6-sol": "opus",
+        "gpt-5.2-codex": "sonnet",
+        "gemini-4-carbon": "opus",
+        "gemini-4-neon": "sonnet",
+        "gemini-4-hydrogen": "haiku",
+        "grok-4": "opus"
+      },
+      "install": {
+        "strategy": "claude-code",
+        "summary": ".workflows/<id>.v0.4.yaml + CLAUDE.md",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "agentDir": ".claude/agents",
+        "entrypointFile": "CLAUDE.md"
+      }
+    },
+    "codex": {
+      "id": "codex",
+      "name": "OpenAI Codex CLI",
+      "shortName": "Codex",
+      "description": "OpenAI Codex CLI using AGENTS.md orchestrator rules and model_reasoning_effort.",
+      "defaultModel": "gpt-5.6-sol",
+      "defaultEffort": "high",
+      "models": [
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.2-codex",
+        "gpt-5-codex",
+        "o3"
+      ],
+      "efforts": ["none", "minimal", "low", "medium", "high", "xhigh"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "max": "xhigh",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "gpt-5.6-terra",
+        "balanced": "gpt-5.2-codex",
+        "reasoning": "gpt-5.6-sol"
+      },
+      "modelAliasMap": {
+        "claude-opus": "gpt-5.6-sol",
+        "opus": "gpt-5.6-sol",
+        "claude-sonnet": "gpt-5.2-codex",
+        "sonnet": "gpt-5.2-codex",
+        "claude-haiku": "gpt-5.6-terra",
+        "haiku": "gpt-5.6-terra"
+      },
+      "install": {
+        "strategy": "codex",
+        "summary": ".workflows/<id>.v0.4.yaml + AGENTS.md",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "agentDir": ".codex/agents",
+        "entrypointFile": "AGENTS.md"
+      }
+    },
+    "antigravity": {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "shortName": "Antigravity",
+      "description": "Google Antigravity workspace skills (.agents/skills/<workflow>/SKILL.md).",
+      "defaultModel": "gemini-4-neon",
+      "defaultEffort": "high",
+      "models": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "claude-opus-5.5",
+        "claude-sonnet-5.5"
+      ],
+      "efforts": ["low", "medium", "high"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "none": "low",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "ultracode": "high"
+      },
+      "modelTierMap": {
+        "fast": "gemini-4-hydrogen",
+        "balanced": "gemini-4-neon",
+        "reasoning": "claude-opus-5.5"
+      },
+      "modelAliasMap": {
+        "claude-opus": "claude-opus-5.5",
+        "opus": "claude-opus-5.5",
+        "claude-sonnet": "claude-sonnet-5.5",
+        "sonnet": "claude-sonnet-5.5",
+        "claude-haiku": "gemini-4-hydrogen",
+        "haiku": "gemini-4-hydrogen"
+      },
+      "install": {
+        "strategy": "antigravity",
+        "summary": ".agents/skills/<id>/SKILL.md + references/workflow.v0.4.yaml",
+        "workflowPath": ".agents/skills/{workflowId}/references/workflow.v0.4.yaml",
+        "skillDir": ".agents/skills/{workflowId}",
+        "entrypointFile": ".agents/skills/{workflowId}/SKILL.md"
+      }
+    },
+    "opencode": {
+      "id": "opencode",
+      "name": "OpenCode",
+      "shortName": "OpenCode",
+      "description": "OpenCode CLI using AGENTS.md orchestrator rules with provider/model and effort.",
+      "defaultModel": "anthropic/claude-sonnet-5.5",
+      "defaultEffort": "high",
+      "models": [
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.2-codex",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "deepseek/deepseek-r1"
+      ],
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "none": "low",
+        "minimal": "low",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "anthropic/claude-haiku-5.5",
+        "balanced": "anthropic/claude-sonnet-5.5",
+        "reasoning": "anthropic/claude-opus-5.5"
+      },
+      "modelAliasMap": {
+        "claude-opus": "anthropic/claude-opus-5.5",
+        "claude-opus-5.5": "anthropic/claude-opus-5.5",
+        "opus": "anthropic/claude-opus-5.5",
+        "claude-sonnet": "anthropic/claude-sonnet-5.5",
+        "claude-sonnet-5.5": "anthropic/claude-sonnet-5.5",
+        "sonnet": "anthropic/claude-sonnet-5.5",
+        "claude-haiku": "anthropic/claude-haiku-5.5",
+        "claude-haiku-5.5": "anthropic/claude-haiku-5.5",
+        "haiku": "anthropic/claude-haiku-5.5"
+      },
+      "install": {
+        "strategy": "opencode",
+        "summary": ".workflows/<id>.v0.4.yaml + AGENTS.md",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "agentDir": ".opencode/agents",
+        "entrypointFile": "AGENTS.md"
+      }
+    },
+    "hermes": {
+      "id": "hermes",
+      "name": "Hermes Agent",
+      "shortName": "Hermes",
+      "description": "Nous Research Hermes Agent using SKILL.md (agentskills.io).",
+      "defaultModel": "claude-sonnet-5.5",
+      "defaultEffort": "medium",
+      "models": [
+        "claude-opus-5.5",
+        "claude-sonnet-5.5",
+        "gpt-5.6-sol",
+        "gemini-4-neon"
+      ],
+      "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "minimal": "low",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "claude-haiku-5.5",
+        "balanced": "claude-sonnet-5.5",
+        "reasoning": "claude-opus-5.5"
+      },
+      "modelAliasMap": {
+        "claude-opus": "claude-opus-5.5",
+        "claude-sonnet": "claude-sonnet-5.5",
+        "claude-haiku": "claude-haiku-5.5"
+      },
+      "install": {
+        "strategy": "hermes",
+        "summary": ".workflows/<id>.v0.4.yaml + .hermes/skills/<id>/SKILL.md",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "skillDir": ".hermes/skills/{workflowId}",
+        "configPath": ".hermes/workflow-profile.yaml"
+      }
+    },
+    "kiro": {
+      "id": "kiro",
+      "name": "Kiro",
+      "shortName": "Kiro",
+      "description": "Kiro spec-driven workspace using .kiro/steering/*.md orchestrator rules.",
+      "defaultModel": "claude-sonnet-5.5",
+      "defaultEffort": "medium",
+      "models": [
+        "auto",
+        "claude-sonnet-5.5",
+        "claude-opus-5.5",
+        "claude-haiku-5.5",
+        "claude-sonnet-5",
+        "claude-opus-5"
+      ],
+      "modelNotes": {
+        "auto": "Auto-routed"
+      },
+      "noEffortModels": ["auto"],
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "none": "low",
+        "minimal": "low",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "claude-haiku-5.5",
+        "balanced": "claude-sonnet-5.5",
+        "reasoning": "claude-opus-5.5"
+      },
+      "modelAliasMap": {
+        "opus": "claude-opus-5.5",
+        "claude-opus": "claude-opus-5.5",
+        "sonnet": "claude-sonnet-5.5",
+        "claude-sonnet": "claude-sonnet-5.5",
+        "haiku": "claude-haiku-5.5",
+        "claude-haiku": "claude-haiku-5.5"
+      },
+      "install": {
+        "strategy": "kiro",
+        "summary": ".workflows/<id>.v0.4.yaml + .kiro/steering/<id>.md",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "steeringPath": ".kiro/steering/{workflowId}.md",
+        "agentDir": ".kiro/agents"
+      }
+    },
+    "openbot": {
+      "id": "openbot",
+      "name": "Openbot",
+      "shortName": "Openbot",
+      "description": "Openbot harness using .workflows/<id>.v0.4.yaml and a portable adapter profile.",
+      "defaultModel": "claude-sonnet-5.5",
+      "defaultEffort": "medium",
+      "models": ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-5.6-sol", "gemini-4-neon"],
+      "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "minimal": "low",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "fast",
+        "balanced": "balanced",
+        "reasoning": "reasoning"
+      },
+      "modelAliasMap": {},
+      "install": {
+        "strategy": "bot-adapter",
+        "summary": ".workflows/<id>.v0.4.yaml + .openbot/workflows/<id>.adapter.yaml",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "adapterPath": ".openbot/workflows/{workflowId}.adapter.yaml"
+      }
+    },
+    "grokbot": {
+      "id": "grokbot",
+      "name": "Grokbot",
+      "shortName": "Grokbot",
+      "description": "Grokbot harness using Grok model profiles and a portable workflow adapter.",
+      "defaultModel": "grok-4",
+      "defaultEffort": "high",
+      "models": ["grok-4", "grok-4-fast", "grok-3", "grok-3-mini"],
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "effortNotes": {},
+      "effortFallbackMap": {
+        "none": "low",
+        "minimal": "low",
+        "max": "xhigh",
+        "ultracode": "xhigh"
+      },
+      "modelTierMap": {
+        "fast": "grok-3-mini",
+        "balanced": "grok-4-fast",
+        "reasoning": "grok-4"
+      },
+      "modelAliasMap": {
+        "claude-opus": "grok-4",
+        "opus": "grok-4",
+        "claude-sonnet": "grok-4-fast",
+        "sonnet": "grok-4-fast",
+        "claude-haiku": "grok-3-mini",
+        "haiku": "grok-3-mini"
+      },
+      "install": {
+        "strategy": "bot-adapter",
+        "summary": ".workflows/<id>.v0.4.yaml + .grokbot/workflows/<id>.adapter.yaml",
+        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "adapterPath": ".grokbot/workflows/{workflowId}.adapter.yaml"
+      }
+    }
+  }
+}

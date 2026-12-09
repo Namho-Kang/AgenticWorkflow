@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://namho-kang.github.io/AgenticWorkflow/spec/events.schema.json",
+  "title": "AgentWorkflow v0.4 Runtime Event Protocol",
+  "description": "Transport-agnostic JSON event envelope (SSE, NDJSON stdout, or WebSocket) for real-time communication between AgentWorkflow executors and dashboards.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocolVersion", "runId", "seq", "timestamp", "type"],
+  "properties": {
+    "protocolVersion": {
+      "const": "0.4"
+    },
+    "runId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique identifier for a workflow execution run."
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonically increasing sequence number within a run."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when the event was emitted."
+    },
+    "workflowId": {
+      "type": "string",
+      "description": "metadata.id of the executing workflow."
+    },
+    "stepId": {
+      "type": "string",
+      "description": "Step identifier for step-, gate-, branch-, and loop-scoped events."
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "run.started",
+        "run.completed",
+        "run.failed",
+        "run.aborted",
+        "step.started",
+        "step.log",
+        "step.passed",
+        "step.failed",
+        "branch.forked",
+        "branch.joined",
+        "gate.checked",
+        "gate.waiting_human",
+        "gate.human_resolved",
+        "loop.retrying",
+        "loop.exhausted"
+      ]
+    },
+    "payload": {
+      "type": "object",
+      "description": "Event-specific structured data.",
+      "properties": {
+        "mode": { "type": "string", "enum": ["dry-run", "live"] },
+        "level": { "type": "string", "enum": ["info", "cmd", "ok", "warn", "error"] },
+        "message": { "type": "string" },
+        "agent": { "type": "string" },
+        "model": { "type": "string" },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "gateId": { "type": "string" },
+        "gateType": { "type": "string", "enum": ["deterministic", "judge", "human"] },
+        "ok": { "type": ["boolean", "null"] },
+        "exitCode": { "type": ["integer", "null"] },
+        "decision": { "type": "string", "enum": ["approve", "reject"] },
+        "comment": { "type": "string" },
+        "targets": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "max": { "type": "integer", "minimum": 1 },
+        "terminal": { "type": "string", "enum": ["END", "ABORT", "HUMAN_ESCALATION"] }
+      },
+      "additionalProperties": true
+    }
+  }
+}

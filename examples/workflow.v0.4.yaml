@@ -1,0 +1,218 @@
+# yaml-language-server: $schema=../spec/workflow.schema.json
+specVersion: "0.4"
+kind: AgentWorkflow
+metadata:
+  id: dev-review-test-loop
+  name: "Feature Dev, Review & Test Feedback Loop"
+  version: "1.0.0"
+  description: "Portable engineering workflow with design approval/bypass, bounded retry/rollback loops, and verification gates."
+
+workspace:
+  artifactRoot: ".wf/artifacts/${{ run.id }}"
+
+steps:
+  - id: design
+    name: "Architecture & Design"
+    trigger:
+      type: manual
+      or_after_step: [tester]
+      inputsSchema:
+        requirement: { type: string }
+    inputs:
+      - name: requirement.md
+        source: "${{ trigger.payload.requirement }}"
+        required: true
+      - name: human_feedback.md
+        required: false
+      - name: test_report.json
+        required: false
+    executor:
+      agent: architect-agent
+      model: claude-opus
+      effort: high
+    instructions: |
+      Your role is an Architect responsible for the "Architecture & Design" step.
+      1. Read requirement.md and design the architecture and implementation plan.
+      2. Produce design_doc.md and design_meta.json (including code_impact: none | required).
+    verification:
+      - id: design_approval
+        type: human
+        message: "Review the architecture spec and confirm whether code changes are required (code_impact)."
+        show:
+          - outputs.design_doc.md
+          - outputs.design_meta.json
+        decisions:
+          approve:
+            outcome: pass
+          override_approve:
+            outcome: pass
+            inputSchema:
+              code_impact: { type: enum, values: [none, required], required: true }
+            mutate:
+              "outputs.design_meta.code_impact": "${{ decision.input.code_impact }}"
+          reject:
+            outcome: fail
+            inputSchema:
+              comment: { type: string, required: true }
+    outputs:
+      - name: design_doc.md
+        path: "${{ workspace.artifactRoot }}/design.md"
+      - name: design_meta.json
+        path: "${{ workspace.artifactRoot }}/design_meta.json"
+    transitions:
+      on_pass:
+        - when: "outputs.design_meta.code_impact == 'none'"
+          goto: tester
+        - default: true
+          goto: implement
+      on_fail:
+        id: design_reject_loop
+        goto: design
+        bounds:
+          max: 2
+        inject:
+          human_feedback.md: verification.design_approval.input.comment
+        onExhausted:
+          goto: HUMAN_ESCALATION
+
+  - id: implement
+    name: "Code Implementation"
+    trigger:
+      type: after_step
+      from: [design, review, tester]
+    bounds:
+      max: 10
+    inputs:
+      - name: design_doc.md
+        from: steps.design.outputs.design_doc.md
+        required: true
+      - name: review_doc.md
+        required: false
+      - name: test_report.json
+        required: false
+      - name: build_error.log
+        required: false
+    executor:
+      agent: coding-agent
+      model: claude-sonnet
+      effort: high
+    instructions: |
+      Your role is a Coding Agent responsible for the "Code Implementation" step.
+      1. Read design_doc.md and implement all required code changes cleanly.
+      2. Run npm run build and produce code_patch.diff.
+    verification:
+      - id: build_check
+        type: deterministic
+        command: "npm run build"
+        expectExitCode: 0
+    outputs:
+      - name: code_patch.diff
+        path: "${{ workspace.artifactRoot }}/changes.patch"
+    transitions:
+      on_pass:
+        goto: review
+      on_fail:
+        id: build_retry
+        goto: implement
+        bounds:
+          max: 2
+        inject:
+          build_error.log: verification.build_check.stderr
+        onExhausted:
+          goto: HUMAN_ESCALATION
+
+  - id: review
+    name: "Peer Code Review"
+    trigger:
+      type: after_step
+      from: [implement]
+    inputs:
+      - name: design_doc.md
+        from: steps.design.outputs.design_doc.md
+        required: true
+      - name: code_patch.diff
+        from: steps.implement.outputs.code_patch.diff
+        required: true
+    executor:
+      agent: review-agent
+      model: claude-opus
+      effort: high
+    instructions: |
+      Your role is a Code Reviewer responsible for the "Peer Code Review" step.
+      1. Compare code_patch.diff against design_doc.md for correctness, regressions, and security.
+      2. Produce review_doc.md with clear PASS or FAIL findings.
+    verification:
+      - id: review_gate
+        type: judge
+        rule: "outputs.review_doc.status == 'PASS'"
+        rubric: "All design requirements implemented cleanly with zero regressions or security issues."
+    outputs:
+      - name: review_doc.md
+        path: "${{ workspace.artifactRoot }}/review.md"
+    transitions:
+      on_pass:
+        goto: tester
+      on_fail:
+        id: review_reject_loop
+        goto: implement
+        bounds:
+          max: 3
+          scope: per_run
+        inject:
+          review_doc.md: outputs.review_doc.md
+        onExhausted:
+          goto: HUMAN_ESCALATION
+
+  - id: tester
+    name: "Integration Testing"
+    trigger:
+      type: after_step
+      from: [review, design]
+    inputs:
+      - name: design_doc.md
+        from: steps.design.outputs.design_doc.md
+        required: true
+      - name: code_patch.diff
+        from: steps.implement.outputs.code_patch.diff
+        required: true
+    executor:
+      agent: tester-agent
+      model: claude-sonnet
+      effort: medium
+    instructions: |
+      Your role is a Product Code Tester responsible for the "Integration Testing" step.
+      1. Execute npm test against design_doc.md and code_patch.diff.
+      2. Produce test_report.json classifying any failure root_cause.
+    verification:
+      - id: test_suite
+        type: deterministic
+        command: "npm test"
+        expectExitCode: 0
+    outputs:
+      - name: test_report.json
+        path: "${{ workspace.artifactRoot }}/test_report.json"
+    transitions:
+      on_pass:
+        goto: END
+      on_fail:
+        - id: test_impl_bug_loop
+          when: "outputs.test_report.root_cause == 'implementation_bug'"
+          goto: implement
+          bounds:
+            min: 1
+            max: 1
+            scope: per_run
+          inject:
+            test_report.json: outputs.test_report.json
+          onExhausted:
+            goto: HUMAN_ESCALATION
+        - id: test_design_flaw_loop
+          when: "outputs.test_report.root_cause == 'design_flaw'"
+          goto: design
+          bounds:
+            max: 1
+          inject:
+            test_report.json: outputs.test_report.json
+          invalidate_ephemeral_inputs: true
+          onExhausted:
+            goto: ABORT

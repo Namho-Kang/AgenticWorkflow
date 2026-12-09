@@ -1,0 +1,443 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Namho-Kang/AgenticWorkflow/blob/main/workflow.schema.json",
+  "title": "AgentWorkflow v0.4 Specification",
+  "description": "Portable YAML workflow specification for multi-step AI agent pipelines with verification gates, bounded retry/rollback loops, and multi-runtime adapters.",
+  "type": "object",
+  "required": ["specVersion", "kind", "metadata", "steps"],
+  "additionalProperties": false,
+  "properties": {
+    "specVersion": {
+      "const": "0.4",
+      "description": "Protocol specification version. Must be \"0.4\"."
+    },
+    "kind": {
+      "const": "AgentWorkflow",
+      "description": "Resource kind. Must be \"AgentWorkflow\"."
+    },
+    "orchestration": {
+      "type": "string",
+      "enum": ["orchestrator", "dashboard"],
+      "default": "orchestrator",
+      "description": "Who drives workflow execution: 'orchestrator' (AI orchestrator agent) or 'dashboard' (human/dashboard runner; requires explicit agent/model/effort and disallows AI Review judge gates)."
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+          "description": "Unique workflow identifier used for filenames and runtime installs."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable workflow title."
+        },
+        "version": {
+          "type": "string",
+          "description": "Semantic version string (e.g., 1.0.0)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Brief summary of what the workflow accomplishes."
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "dir": {
+          "type": "string",
+          "description": "Default working directory for workflow inputs and outputs."
+        },
+        "variables": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_]+$"
+          },
+          "description": "Dynamic placeholder variable names usable inside filenames (e.g., ticket_id -> Feature_Ticket_{ticket_id}.md)."
+        },
+        "artifactRoot": {
+          "type": "string",
+          "description": "Base directory template for step artifacts (e.g., .wf/artifacts/${{ run.id }})."
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    }
+  },
+  "$defs": {
+    "terminalState": {
+      "type": "string",
+      "enum": ["END", "ABORT", "HUMAN_ESCALATION"]
+    },
+    "stepId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
+      "not": {
+        "$ref": "#/$defs/terminalState"
+      }
+    },
+    "artifactType": {
+      "type": "string",
+      "examples": [
+        "file/markdown",
+        "file/json",
+        "file/diff"
+      ]
+    },
+    "bounds": {
+      "type": "object",
+      "required": ["max"],
+      "additionalProperties": false,
+      "properties": {
+        "min": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["per_run", "per_attempt", "global"]
+        }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": true,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["manual", "after_step", "webhook", "schedule"]
+        },
+        "from": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stepId" }
+        },
+        "join": {
+          "type": "string",
+          "enum": ["all", "any"],
+          "description": "When multiple incoming branches converge on this step, wait for all branches (default) or start on the first completed branch."
+        },
+        "or_after_step": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stepId" }
+        },
+        "cron": { "type": "string", "description": "Standard 5-field cron expression (min hour dom mon dow)." },
+        "timezone": { "type": "string", "description": "IANA timezone name (e.g., Asia/Seoul, UTC)." },
+        "event": { "type": "string", "description": "Webhook event identifier (e.g., github.pull_request.opened)." },
+        "path": { "type": "string", "description": "Webhook endpoint path (e.g., /webhooks/triage)." },
+        "inputsSchema": {
+          "type": "object",
+          "additionalProperties": { "type": "object" }
+        }
+      }
+    },
+    "inputArtifact": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_{}*][a-zA-Z0-9._\\-{}*]*\\.[a-zA-Z0-9]+$",
+          "description": "Input filename or dynamic template including extension (e.g., spec.md, Feature_Ticket_{id}.md, Feature_Ticket_*.md)."
+        },
+        "type": { "$ref": "#/$defs/artifactType" },
+        "from": {
+          "type": "string",
+          "pattern": "^steps\\.[a-zA-Z0-9_-]+\\.outputs\\.[a-zA-Z0-9._\\-{}*]+$",
+          "description": "Reference to an upstream step output."
+        },
+        "source": {
+          "type": "string",
+          "description": "Trigger payload or external source expression."
+        },
+        "dir": {
+          "type": "string",
+          "description": "Optional directory override for locating this input (defaults to workspace.dir)."
+        },
+        "path": {
+          "type": "string",
+          "description": "Optional specific file path for this input."
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "executor": {
+      "type": "object",
+      "required": ["effort"],
+      "additionalProperties": true,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "Installed agent name, or 'orchestrator' / 'auto' to let the orchestrator choose dynamically."
+        },
+        "role": { "type": "string" },
+        "model": {
+          "type": "string",
+          "description": "Model identifier, or 'orchestrator' to let the orchestrator choose dynamically."
+        },
+        "modelPolicy": {
+          "type": "string",
+          "enum": ["fast", "balanced", "reasoning"]
+        },
+        "effort": {
+          "type": "string",
+          "enum": ["orchestrator", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode"],
+          "description": "'orchestrator' / 'auto' (orchestrator decides), standard reasoning effort scale (none..max), or runtime-native mode (e.g., ultracode)."
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "timeoutSec": { "type": "integer", "minimum": 1 },
+            "maxTokens": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "verificationGate": {
+      "type": "object",
+      "required": ["id", "type"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_-]*$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["deterministic", "judge", "human"]
+        },
+        "command": { "type": "string" },
+        "expectExitCode": { "type": "integer" },
+        "rule": { "type": "string" },
+        "rubric": { "type": "string" },
+        "message": { "type": "string" },
+        "prompt": { "type": "string" },
+        "show": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "decisions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["outcome"],
+            "properties": {
+              "outcome": { "type": "string", "enum": ["pass", "fail"] },
+              "inputSchema": { "type": "object" },
+              "mutate": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "outputArtifact": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_{}*][a-zA-Z0-9._\\-{}*]*\\.[a-zA-Z0-9]+$",
+          "description": "Output filename or dynamic template including extension (e.g., design.md, Implementation_Plan_{id}.md)."
+        },
+        "type": { "$ref": "#/$defs/artifactType" },
+        "mode": {
+          "type": "string",
+          "enum": ["create", "update"],
+          "description": "Whether this step creates a new file (default: create) or updates an existing input file in place (update)."
+        },
+        "dir": {
+          "type": "string",
+          "description": "Optional save directory override for this output (defaults to workspace.dir)."
+        },
+        "path": { "type": "string" }
+      }
+    },
+    "executionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["single", "for_each"],
+          "default": "single"
+        },
+        "items": {
+          "type": "string",
+          "description": "Upstream output or trigger expression yielding a list/object of work items (e.g., steps.design.outputs.design_meta)."
+        },
+        "item_key": {
+          "type": "string",
+          "description": "Optional field name inside the source artifact containing the item array (domain-agnostic: e.g., use_cases, tasks, modules, files)."
+        },
+        "dependency_field": {
+          "type": "string",
+          "description": "Optional field name on each item listing prerequisite item IDs (e.g., depends_on); independent items run in parallel."
+        },
+        "max_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of parallel item executions at once."
+        }
+      }
+    },
+    "passEdge": {
+      "type": "object",
+      "anyOf": [
+        { "required": ["goto"] },
+        { "required": ["parallel"] }
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "when": { "type": "string" },
+        "default": { "type": "boolean" },
+        "goto": { "type": "string", "minLength": 1 },
+        "parallel": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/stepId" },
+          "description": "Fork execution into multiple target steps concurrently."
+        }
+      }
+    },
+    "failEdge": {
+      "type": "object",
+      "required": ["goto"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "when": { "type": "string" },
+        "default": { "type": "boolean" },
+        "goto": { "type": "string", "minLength": 1 },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "inject": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "escalate": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional model and/or reasoning effort upgrade applied when retrying through this loop.",
+          "properties": {
+            "model": { "type": "string", "minLength": 1 },
+            "effort": {
+              "type": "string",
+              "enum": ["+1", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode"]
+            }
+          }
+        },
+        "invalidate_ephemeral_inputs": { "type": "boolean" },
+        "onExhausted": {
+          "type": "object",
+          "required": ["goto"],
+          "additionalProperties": false,
+          "properties": {
+            "goto": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["id", "transitions"],
+      "oneOf": [
+        { "required": ["uses"] },
+        { "required": ["executor"] }
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/stepId" },
+        "name": { "type": "string" },
+        "uses": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path or workflow ID of a reusable sub-workflow to invoke as this step."
+        },
+        "with": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Input parameter mapping passed into the referenced sub-workflow."
+        },
+        "bounds": { "$ref": "#/$defs/bounds" },
+        "trigger": { "$ref": "#/$defs/trigger" },
+        "execution": { "$ref": "#/$defs/executionConfig" },
+        "instructions": {
+          "type": "string",
+          "description": "Structured multi-line prompt instructions for this step (auto-generated from step contract)."
+        },
+        "custom_instructions": {
+          "type": "string",
+          "description": "Optional user-authored instructions appended to the auto-generated step prompt."
+        },
+        "retry_instruction": {
+          "type": "string",
+          "description": "Single-line or short instruction appended to the end of the prompt when re-running via a retry loop."
+        },
+        "inputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/inputArtifact" }
+        },
+        "executor": { "$ref": "#/$defs/executor" },
+        "verification": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/verificationGate" }
+        },
+        "outputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/outputArtifact" }
+        },
+        "transitions": {
+          "type": "object",
+          "required": ["on_pass"],
+          "additionalProperties": false,
+          "properties": {
+            "on_pass": {
+              "oneOf": [
+                { "$ref": "#/$defs/passEdge" },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "$ref": "#/$defs/passEdge" }
+                }
+              ]
+            },
+            "on_fail": {
+              "oneOf": [
+                { "$ref": "#/$defs/failEdge" },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "$ref": "#/$defs/failEdge" }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

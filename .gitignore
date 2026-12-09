@@ -1,0 +1,17 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# AgentWorkflow runtime artifacts
+.wf/
+.taste-skill/
+
+# Environment / local overrides
+.env
+.env.local
+env-profile.json
+agentworkflow.config.json
+local-workflows/

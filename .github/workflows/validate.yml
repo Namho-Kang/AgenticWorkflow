@@ -1,0 +1,44 @@
+name: Validate AgentWorkflow
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate JSON schemas and runtime profiles
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('spec/workflow.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/events.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/runtime-profiles.json', 'utf8')); console.log('JSON valid');"
+
+      - name: Validate sample workflow (strict)
+        run: node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml --strict
+
+      - name: Verify Studio inline JS syntax
+        run: |
+          node -e "
+          const fs = require('fs');
+          const vm = require('vm');
+          const html = fs.readFileSync('index.html', 'utf8');
+          const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+          scripts.forEach((src, i) => new vm.Script(src, { filename: 'index.html#script-' + i }));
+          console.log('Studio inline scripts valid:', scripts.length);
+          "
+
+      - name: Dry-run installer across all runtimes
+        run: |
+          for r in portable claude-code codex antigravity opencode hermes kiro openbot grokbot; do
+            node scripts/install-workflow.mjs --runtime "$r" --workflow examples/workflow.v0.4.yaml --dry-run > /dev/null
+          done
+          echo "All 9 runtimes dry-run passed!"

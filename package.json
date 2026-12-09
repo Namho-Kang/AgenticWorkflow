@@ -1,0 +1,23 @@
+{
+  "name": "agentworkflow",
+  "version": "0.4.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Portable YAML workflow specification, interactive Studio, static/semantic validator, and multi-runtime CLI installer.",
+  "scripts": {
+    "start": "node scripts/serve.mjs",
+    "detect-env": "node scripts/detect-env.mjs",
+    "install-skill": "node scripts/install-skill.mjs",
+    "install-skill:global": "node scripts/install-skill.mjs --global",
+    "validate": "node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml",
+    "validate:strict": "node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml --strict",
+    "runtimes": "node scripts/install-workflow.mjs --list-runtimes",
+    "install:claude": "node scripts/install-workflow.mjs --runtime claude-code --workflow examples/workflow.v0.4.yaml --target .",
+    "install:codex": "node scripts/install-workflow.mjs --runtime codex --workflow examples/workflow.v0.4.yaml --target .",
+    "install:antigravity": "node scripts/install-workflow.mjs --runtime antigravity --workflow examples/workflow.v0.4.yaml --target .",
+    "install:opencode": "node scripts/install-workflow.mjs --runtime opencode --workflow examples/workflow.v0.4.yaml --target .",
+    "install:hermes": "node scripts/install-workflow.mjs --runtime hermes --workflow examples/workflow.v0.4.yaml --target .",
+    "install:kiro": "node scripts/install-workflow.mjs --runtime kiro --workflow examples/workflow.v0.4.yaml --target ."
+  }
+}

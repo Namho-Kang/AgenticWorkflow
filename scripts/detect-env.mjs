@@ -1,0 +1,582 @@
+#!/usr/bin/env node
+/**
+ * AgentWorkflow v0.4 Environment Detector (Zero-Dependency)
+ *
+ * Scans the current machine & project directory for installed AI coding runtimes,
+ * configured models, and local agents/skills, then writes `env-profile.json`
+ * next to `index.html`.
+ *
+ * Because `env-profile.json` is a plain static JSON file, `index.html` works with
+ * ANY hosting method (Nginx, Caddy, Docker, `python3 -m http.server 9090`, etc.).
+ *
+ * Usage:
+ *   node scripts/detect-env.mjs
+ *   node scripts/detect-env.mjs --project /path/to/repo --out ./env-profile.json
+ *   node scripts/detect-env.mjs --stdout
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function parseArgs(argv) {
+  const args = {
+    project: process.cwd(),
+    out: path.resolve(process.cwd(), 'env-profile.json'),
+    config: null,
+    stdout: false,
+    noOllama: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--project' && argv[i + 1]) args.project = path.resolve(argv[++i]);
+    else if (a === '--out' && argv[i + 1]) args.out = path.resolve(argv[++i]);
+    else if (a === '--config' && argv[i + 1]) args.config = path.resolve(argv[++i]);
+    else if (a === '--stdout') args.stdout = true;
+    else if (a === '--no-ollama') args.noOllama = true;
+    else if (a === '--help' || a === '-h') args.help = true;
+  }
+  return args;
+}
+
+function printHelp() {
+  console.log(`AgentWorkflow v0.4 Environment Detector
+
+Scans installed CLIs, local agents/skills, and model settings on this host,
+and writes a static env-profile.json file that index.html loads automatically
+under any web server (Nginx, Caddy, Docker, python -m http.server 9090, etc.).
+
+Usage:
+  node scripts/detect-env.mjs [options]
+
+Options:
+  --project <dir>   Project directory to scan (default: current directory)
+  --out <file>      Output JSON path (default: ./env-profile.json)
+  --config <file>   Optional agentworkflow.config.json override file
+  --stdout          Print JSON to stdout instead of writing a file
+  --no-ollama       Skip probing local Ollama models
+  -h, --help        Show this help
+`);
+}
+
+function uniqueStrings(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list || []) {
+    const v = String(item ?? '').trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function readTextSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function listDirSafe(dirPath) {
+  try {
+    if (!fs.existsSync(dirPath)) return [];
+    return fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+function findBinary(candidates) {
+  const home = os.homedir();
+  const extraDirs =
+    process.platform === 'win32'
+      ? []
+      : [
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          path.join(home, '.local/bin'),
+          path.join(home, '.npm-global/bin'),
+          path.join(home, '.volta/bin'),
+          path.join(home, '.bun/bin'),
+          path.join(home, '.cargo/bin'),
+          path.join(home, 'Library/pnpm'),
+        ];
+  const pathDirs = uniqueStrings([...(process.env.PATH || '').split(path.delimiter), ...extraDirs]);
+
+  for (const bin of candidates) {
+    for (const dir of pathDirs) {
+      const full = path.join(dir, bin);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return bin;
+        }
+      } catch {
+        // ignore
+      }
+      if (process.platform === 'win32') {
+        for (const ext of ['.exe', '.cmd', '.bat']) {
+          const fullExt = full + ext;
+          try {
+            if (fs.existsSync(fullExt) && fs.statSync(fullExt).isFile()) {
+              return bin;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseFrontmatter(mdText) {
+  if (!mdText) return {};
+  const match = mdText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return {};
+  const result = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const kv = line.match(/^\s*([a-zA-Z0-9_-]+)\s*:\s*(.+?)\s*$/);
+    if (!kv) continue;
+    let val = kv[2].trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    result[kv[1]] = val;
+  }
+  return result;
+}
+
+function parseSimpleTomlModels(tomlText) {
+  if (!tomlText) return { models: [], defaultModel: null, effort: null };
+  const models = [];
+  let defaultModel = null;
+  let effort = null;
+  let inSection = false;
+
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inSection = true;
+      continue;
+    }
+    const kv = line.match(/^([a-zA-Z0-9_.-]+)\s*=\s*["']([^"']+)["']/);
+    if (!kv) continue;
+    const [, key, val] = kv;
+    if (key === 'model') {
+      models.push(val);
+      if (!inSection && !defaultModel) defaultModel = val;
+    } else if (key === 'model_reasoning_effort' && !inSection && !effort) {
+      effort = val;
+    }
+  }
+  return { models: uniqueStrings(models), defaultModel, effort };
+}
+
+function scanMarkdownAgents(dirs) {
+  const agents = [];
+  const models = [];
+  for (const dir of dirs) {
+    for (const entry of listDirSafe(dir)) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      const fm = parseFrontmatter(readTextSafe(path.join(dir, entry.name)));
+      const agentName = fm.name || entry.name.replace(/\.md$/i, '');
+      if (agentName) agents.push(agentName);
+      if (fm.model) models.push(fm.model);
+    }
+  }
+  return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
+}
+
+function scanSkillDirs(dirs) {
+  const skills = [];
+  for (const dir of dirs) {
+    for (const entry of listDirSafe(dir)) {
+      if (!entry.isDirectory()) continue;
+      const skillFile = path.join(dir, entry.name, 'SKILL.md');
+      if (!fs.existsSync(skillFile)) continue;
+      const fm = parseFrontmatter(readTextSafe(skillFile));
+      skills.push(fm.name || entry.name);
+    }
+  }
+  return uniqueStrings(skills);
+}
+
+function scanOllamaModels() {
+  const bin = findBinary(['ollama']);
+  if (!bin) return [];
+  try {
+    const out = execFileSync(bin, ['list'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const lines = out.split(/\r?\n/).slice(1);
+    const models = [];
+    for (const line of lines) {
+      const name = line.trim().split(/\s+/)[0];
+      if (name) models.push(name);
+    }
+    return uniqueStrings(models);
+  } catch {
+    return [];
+  }
+}
+
+function detectEnvironment({ projectDir, configPath, noOllama }) {
+  const home = os.homedir();
+  const baseRegistry = readJsonSafe(path.join(REPO_ROOT, 'spec', 'runtime-profiles.json')) || { runtimes: {} };
+
+  const cliSpecs = {
+    'claude-code': ['claude'],
+    codex: ['codex'],
+    antigravity: ['agy', 'antigravity'],
+    opencode: ['opencode'],
+    hermes: ['hermes'],
+    kiro: ['kiro', 'kiro-cli'],
+    openbot: ['openbot'],
+    grokbot: ['grokbot', 'grok'],
+  };
+
+  const ollamaModels = noOllama ? [] : scanOllamaModels();
+  const ollamaPrefixed = ollamaModels.map((m) => `ollama/${m}`);
+
+  const runtimes = {};
+  const detectedRuntimes = [];
+
+  // 1. Claude Code
+  {
+    const base = baseRegistry.runtimes?.['claude-code'] || {};
+    const bin = findBinary(cliSpecs['claude-code']);
+    const settingsPaths = [
+      path.join(projectDir, '.claude', 'settings.local.json'),
+      path.join(projectDir, '.claude', 'settings.json'),
+      path.join(home, '.claude', 'settings.json'),
+    ];
+    const configuredModels = [];
+    let defaultModel = null;
+    if (process.env.ANTHROPIC_MODEL && process.env.ANTHROPIC_MODEL.trim()) {
+      defaultModel = process.env.ANTHROPIC_MODEL.trim();
+      configuredModels.push(defaultModel);
+    }
+    for (const sp of settingsPaths) {
+      const data = readJsonSafe(sp);
+      if (!data) continue;
+      if (typeof data.model === 'string' && data.model.trim()) {
+        if (!defaultModel) defaultModel = data.model.trim();
+        configuredModels.push(data.model.trim());
+      }
+      if (Array.isArray(data.availableModels)) {
+        configuredModels.push(...data.availableModels);
+      }
+    }
+    const mdScan = scanMarkdownAgents([
+      path.join(projectDir, '.claude', 'agents'),
+      path.join(home, '.claude', 'agents'),
+    ]);
+    const detected = Boolean(bin || mdScan.agents.length > 0 || configuredModels.length > 0);
+    if (detected) detectedRuntimes.push('claude-code');
+    runtimes['claude-code'] = {
+      detected,
+      binary: bin,
+      defaultModel: defaultModel || base.defaultModel || 'sonnet',
+      models: uniqueStrings([...configuredModels, ...mdScan.models, ...(base.models || [])]),
+      agents: mdScan.agents,
+    };
+  }
+
+  // 2. OpenAI Codex CLI
+  {
+    const base = baseRegistry.runtimes?.codex || {};
+    const bin = findBinary(cliSpecs.codex);
+    const tomlModels = [];
+    let defaultModel = null;
+    for (const cp of [path.join(projectDir, '.codex', 'config.toml'), path.join(home, '.codex', 'config.toml')]) {
+      const parsed = parseSimpleTomlModels(readTextSafe(cp));
+      if (parsed.defaultModel && !defaultModel) defaultModel = parsed.defaultModel;
+      tomlModels.push(...parsed.models);
+    }
+    const agentNames = [];
+    const agentModels = [];
+    for (const dir of [path.join(projectDir, '.codex', 'agents'), path.join(home, '.codex', 'agents')]) {
+      for (const entry of listDirSafe(dir)) {
+        if (!entry.isFile() || !entry.name.endsWith('.toml')) continue;
+        agentNames.push(entry.name.replace(/\.toml$/i, ''));
+        const parsed = parseSimpleTomlModels(readTextSafe(path.join(dir, entry.name)));
+        agentModels.push(...parsed.models);
+      }
+    }
+    const detected = Boolean(bin || agentNames.length > 0 || tomlModels.length > 0);
+    if (detected) detectedRuntimes.push('codex');
+    runtimes.codex = {
+      detected,
+      binary: bin,
+      defaultModel: defaultModel || base.defaultModel || 'gpt-5.6-sol',
+      models: uniqueStrings([...tomlModels, ...agentModels, ...(base.models || [])]),
+      agents: uniqueStrings(agentNames),
+    };
+  }
+
+  // 3. Antigravity
+  {
+    const base = baseRegistry.runtimes?.antigravity || {};
+    const bin = findBinary(cliSpecs.antigravity);
+    const agyDirExists =
+      fs.existsSync(path.join(home, '.gemini', 'antigravity-cli')) ||
+      fs.existsSync(path.join(projectDir, '.agents', 'skills'));
+    const skills = scanSkillDirs([
+      path.join(projectDir, '.agents', 'skills'),
+      path.join(home, '.gemini', 'config', 'skills'),
+    ]);
+    const agySettings =
+      readJsonSafe(path.join(home, '.gemini', 'antigravity-cli', 'settings.json')) ||
+      readJsonSafe(path.join(home, '.gemini', 'settings.json'));
+    const configuredModels = [];
+    let defaultModel = null;
+    if (agySettings && typeof agySettings.model === 'string') {
+      // Normalize display string like "Gemini 4 Neon (Medium)" -> "gemini-4-neon"
+      const rawAgyModel = agySettings.model.replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const slug = rawAgyModel.toLowerCase().replace(/\s+/g, '-');
+      defaultModel = (base.models || []).includes(slug) ? slug : rawAgyModel;
+      if (defaultModel) configuredModels.push(defaultModel);
+    }
+    const detected = Boolean(bin || agyDirExists || skills.length > 0);
+    if (detected) detectedRuntimes.push('antigravity');
+    runtimes.antigravity = {
+      detected,
+      binary: bin,
+      defaultModel: defaultModel || base.defaultModel || 'gemini-4-neon',
+      models: uniqueStrings([...configuredModels, ...(base.models || [])]),
+      agents: uniqueStrings(['self', 'research', 'image-generator', ...skills]),
+    };
+  }
+
+  // 4. OpenCode
+  {
+    const base = baseRegistry.runtimes?.opencode || {};
+    const bin = findBinary(cliSpecs.opencode);
+    const ocModels = [];
+    const ocAgents = [];
+    let defaultModel = null;
+    for (const cp of [
+      path.join(projectDir, 'opencode.json'),
+      path.join(home, '.config', 'opencode', 'opencode.json'),
+    ]) {
+      const cfg = readJsonSafe(cp);
+      if (!cfg) continue;
+      if (typeof cfg.model === 'string') {
+        if (!defaultModel) defaultModel = cfg.model;
+        ocModels.push(cfg.model);
+      }
+      if (typeof cfg.small_model === 'string') ocModels.push(cfg.small_model);
+      if (cfg.agent && typeof cfg.agent === 'object') {
+        Object.entries(cfg.agent).forEach(([name, aCfg]) => {
+          ocAgents.push(name);
+          if (aCfg && typeof aCfg.model === 'string') ocModels.push(aCfg.model);
+        });
+      }
+      if (cfg.provider && typeof cfg.provider === 'object') {
+        Object.entries(cfg.provider).forEach(([provName, provCfg]) => {
+          if (provCfg && provCfg.models && typeof provCfg.models === 'object') {
+            Object.keys(provCfg.models).forEach((mKey) => {
+              ocModels.push(mKey.includes('/') ? mKey : `${provName}/${mKey}`);
+            });
+          }
+        });
+      }
+    }
+    const mdScan = scanMarkdownAgents([
+      path.join(projectDir, '.opencode', 'agents'),
+      path.join(home, '.config', 'opencode', 'agents'),
+    ]);
+    const detected = Boolean(bin || ocAgents.length > 0 || mdScan.agents.length > 0 || ocModels.length > 0);
+    if (detected) detectedRuntimes.push('opencode');
+    runtimes.opencode = {
+      detected,
+      binary: bin,
+      defaultModel: defaultModel || base.defaultModel || 'anthropic/claude-sonnet',
+      models: uniqueStrings([...ocModels, ...mdScan.models, ...ollamaPrefixed, ...(base.models || [])]),
+      agents: uniqueStrings([...ocAgents, ...mdScan.agents]),
+    };
+  }
+
+  // 5. Hermes
+  {
+    const base = baseRegistry.runtimes?.hermes || {};
+    const bin = findBinary(cliSpecs.hermes);
+    const skills = scanSkillDirs([path.join(projectDir, '.hermes', 'skills'), path.join(home, '.hermes', 'skills')]);
+    const hermesCfgText = readTextSafe(path.join(home, '.hermes', 'config.yaml'));
+    const hermesModelMatch = hermesCfgText?.match(/^\s*model\s*:\s*["']?([^\s"'#]+)["']?/m);
+    const hermesDefaultModel = hermesModelMatch ? hermesModelMatch[1].trim() : null;
+    const detected = Boolean(bin || skills.length > 0 || hermesDefaultModel || fs.existsSync(path.join(home, '.hermes')));
+    if (detected) detectedRuntimes.push('hermes');
+    runtimes.hermes = {
+      detected,
+      binary: bin,
+      defaultModel: hermesDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
+      models: uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed, ...(base.models || [])]),
+      agents: skills,
+    };
+  }
+
+  // 6. Kiro
+  {
+    const base = baseRegistry.runtimes?.kiro || {};
+    const bin = findBinary(cliSpecs.kiro);
+    const kiroAgents = [];
+    const kiroModels = [];
+    for (const dir of [path.join(projectDir, '.kiro', 'agents'), path.join(home, '.kiro', 'agents')]) {
+      for (const entry of listDirSafe(dir)) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const data = readJsonSafe(path.join(dir, entry.name));
+        kiroAgents.push(data?.name || entry.name.replace(/\.json$/i, ''));
+        if (data?.model) kiroModels.push(data.model);
+      }
+    }
+    const kiroCliCfg = readJsonSafe(path.join(home, '.kiro', 'settings', 'cli.json'));
+    const kiroDefaultModel = typeof kiroCliCfg?.model === 'string' && kiroCliCfg.model.trim() ? kiroCliCfg.model.trim() : null;
+    if (kiroDefaultModel) kiroModels.unshift(kiroDefaultModel);
+    const detected = Boolean(bin || kiroAgents.length > 0 || kiroDefaultModel || fs.existsSync(path.join(projectDir, '.kiro')) || fs.existsSync(path.join(home, '.kiro')));
+    if (detected) detectedRuntimes.push('kiro');
+    runtimes.kiro = {
+      detected,
+      binary: bin,
+      defaultModel: kiroDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
+      models: uniqueStrings([...kiroModels, ...(base.models || [])]),
+      agents: uniqueStrings(kiroAgents),
+    };
+  }
+
+  // 7. Openbot & Grokbot
+  for (const rtId of ['openbot', 'grokbot']) {
+    const base = baseRegistry.runtimes?.[rtId] || {};
+    const bin = findBinary(cliSpecs[rtId]);
+    const detected = Boolean(bin);
+    if (detected) detectedRuntimes.push(rtId);
+    runtimes[rtId] = {
+      detected,
+      binary: bin,
+      defaultModel: base.defaultModel,
+      models: uniqueStrings(base.models || []),
+      agents: [],
+    };
+  }
+
+  // 8. Portable (aggregates local Ollama models + all discovered agents)
+  {
+    const base = baseRegistry.runtimes?.portable || {};
+    const allAgents = uniqueStrings(Object.values(runtimes).flatMap((r) => r.agents || []));
+    runtimes.portable = {
+      detected: true,
+      binary: null,
+      defaultModel: base.defaultModel || 'claude-sonnet',
+      models: uniqueStrings([...ollamaPrefixed, ...(base.models || [])]),
+      agents: allAgents,
+    };
+  }
+
+  // Optional user override file: agentworkflow.config.json
+  const resolvedConfigPath = configPath || path.join(projectDir, 'agentworkflow.config.json');
+  const userConfig = readJsonSafe(resolvedConfigPath);
+  if (userConfig && typeof userConfig === 'object') {
+    if (userConfig.runtimes && typeof userConfig.runtimes === 'object') {
+      for (const [rtId, override] of Object.entries(userConfig.runtimes)) {
+        if (!override || typeof override !== 'object') continue;
+        const current = runtimes[rtId] || { detected: true, binary: null, models: [], agents: [] };
+        runtimes[rtId] = {
+          ...current,
+          ...override,
+          detected: override.detected !== undefined ? Boolean(override.detected) : true,
+          models: uniqueStrings([...(override.models || []), ...(current.models || [])]),
+          agents: uniqueStrings([...(override.agents || []), ...(current.agents || [])]),
+        };
+        if (runtimes[rtId].detected && rtId !== 'portable' && !detectedRuntimes.includes(rtId)) {
+          detectedRuntimes.push(rtId);
+        }
+      }
+    }
+    if (Array.isArray(userConfig.models) && userConfig.models.length > 0) {
+      runtimes.portable.models = uniqueStrings([...userConfig.models, ...runtimes.portable.models]);
+    }
+    if (Array.isArray(userConfig.agents) && userConfig.agents.length > 0) {
+      runtimes.portable.agents = uniqueStrings([...userConfig.agents, ...runtimes.portable.agents]);
+    }
+  }
+
+  const defaultRuntime =
+    (userConfig?.defaultRuntime && runtimes[userConfig.defaultRuntime] ? userConfig.defaultRuntime : null) ||
+    detectedRuntimes[0] ||
+    'portable';
+
+  return {
+    schemaVersion: '0.4',
+    generatedAt: new Date().toISOString(),
+    projectName: path.basename(projectDir),
+    detectedRuntimes,
+    defaultRuntime,
+    localModels: {
+      ollama: ollamaModels,
+    },
+    runtimes,
+  };
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    printHelp();
+    process.exit(0);
+  }
+
+  const profile = detectEnvironment({
+    projectDir: args.project,
+    configPath: args.config,
+    noOllama: args.noOllama,
+  });
+
+  const json = JSON.stringify(profile, null, 2) + '\n';
+  if (args.stdout) {
+    process.stdout.write(json);
+    return;
+  }
+
+  fs.mkdirSync(path.dirname(args.out), { recursive: true });
+  fs.writeFileSync(args.out, json, 'utf8');
+
+  console.log(`\nAgentWorkflow v0.4 Environment Profile Generated`);
+  console.log(`Output           : ${args.out}`);
+  console.log(`Detected runtimes: ${profile.detectedRuntimes.length ? profile.detectedRuntimes.join(', ') : 'none (using portable)'}`);
+  console.log(`Default runtime  : ${profile.defaultRuntime}`);
+  if (profile.localModels.ollama.length > 0) {
+    console.log(`Ollama models    : ${profile.localModels.ollama.join(', ')}`);
+  }
+  for (const rtId of profile.detectedRuntimes) {
+    const rt = profile.runtimes[rtId];
+    console.log(
+      `  - ${rtId.padEnd(13)} default=${rt.defaultModel || '-'} | models=${rt.models.length} | local agents=${rt.agents.length}`
+    );
+  }
+  console.log(`\nServe this directory with any static web server (Nginx, Caddy, Docker, or python3 -m http.server 9090).`);
+}
+
+main();

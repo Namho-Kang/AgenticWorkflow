@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "0.4",
+  "projectName": "my-service",
+  "detectedRuntimes": ["claude-code", "codex"],
+  "defaultRuntime": "claude-code",
+  "localModels": {
+    "ollama": ["qwen3:32b"]
+  },
+  "runtimes": {
+    "claude-code": {
+      "detected": true,
+      "defaultModel": "sonnet",
+      "models": ["sonnet", "opus", "haiku", "sonnet[1m]", "opus[1m]"],
+      "agents": ["architect-agent", "coding-agent", "review-agent", "tester-agent"]
+    },
+    "codex": {
+      "detected": true,
+      "defaultModel": "gpt-5.6-sol",
+      "models": ["gpt-5.6-sol", "gpt-5.2-codex", "gpt-5.6-terra"],
+      "agents": ["backend-coder", "qa-runner"]
+    }
+  }
+}
