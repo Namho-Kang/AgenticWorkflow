@@ -1,6 +1,6 @@
-# AgentWorkflow v0.4 Runtime Event Protocol
+# AgenticWorkflow v0.4 Runtime Event Protocol
 
-Real-time wire protocol between workflow executors (orchestrator agents or CLI runners) and dashboards (such as AgentWorkflow Studio).
+Real-time wire protocol between workflow executors (orchestrator agents or CLI runners) and dashboards (such as AgenticWorkflow Studio).
 
 Schema: [spec/events.schema.json](../spec/events.schema.json)
 

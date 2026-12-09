@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * AgentWorkflow v0.4 -> A2UI & OpenUI Converter (Zero-Dependency)
+ * AgenticWorkflow v0.4 -> A2UI & OpenUI Converter (Zero-Dependency)
  *
- * Converts any AgentWorkflow v0.4 YAML into:
+ * Converts any AgenticWorkflow v0.4 YAML into:
  *   - A2UI (Google Agent-to-User Interface): createSurface + updateComponents + updateDataModel (JSON or JSONL)
  *   - OpenUI Lang (Thesys): line-oriented declarative UI tree (.openui)
  *   - OpenUI LibrarySpec: JSON Schema component catalog (.spec.json)
@@ -321,7 +321,7 @@ export function convertWorkflowToOpenUILang(doc) {
   layers.forEach((_, i) => rootItems.push(`stage_${i + 1}`));
 
   lines.push(`root = Stack([${rootItems.join(', ')}])`);
-  lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgentWorkflow v0.4 · ${wfId}`)})`);
+  lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow v0.4 · ${wfId}`)})`);
 
   if (variables.length > 0) {
     const vNames = variables.map((v) => `var_${v}`);
@@ -375,7 +375,7 @@ export function buildOpenUILibrarySpec(doc) {
   const wfId = String(doc?.metadata?.id || 'workflow').replace(/[^a-zA-Z0-9_-]/g, '-');
   return {
     $schema: 'http://json-schema.org/draft-07/schema#',
-    id: `agentworkflow-${wfId}`,
+    id: `agenticworkflow-${wfId}`,
     version: doc?.metadata?.version || '0.4.0',
     root: 'Stack',
     components: {

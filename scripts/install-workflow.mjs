@@ -8,7 +8,7 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_PROFILES_PATH = path.resolve(__dirname, '..', 'spec', 'runtime-profiles.json');
 
 // ---------------------------------------------------------------------------
-// Minimal zero-dependency YAML parser tailored for AgentWorkflow v0.4 files
+// Minimal zero-dependency YAML parser tailored for AgenticWorkflow v0.4 files
 // ---------------------------------------------------------------------------
 
 function stripInlineComment(raw) {
@@ -438,7 +438,7 @@ function buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepResolutio
 
   const hasUltracode = stepResolutions.some((r) => r.effort.value === 'ultracode');
   const lines = [
-    `## AgentWorkflow: ${wfName} (\`${wfId}\`)`,
+    `## AgenticWorkflow: ${wfName} (\`${wfId}\`)`,
     '',
     `- Source of truth: \`${workflowPath}\``,
     `- Runtime profile: **${profile.name}** (\`${profile.id}\`)`,
@@ -507,7 +507,7 @@ export function generateInstallPlan(doc, rawYaml, profile) {
     files.push({
       path: profile.install.entrypointFile,
       mode: 'merge-section',
-      markerId: `agentworkflow:${wfId}`,
+      markerId: `agenticworkflow:${wfId}`,
       content: `${overviewMd}\n\n## Step Contracts\n\n${stepDetails}\n`,
     });
   } else if (strategy === 'antigravity') {
@@ -516,7 +516,7 @@ export function generateInstallPlan(doc, rawYaml, profile) {
     const skillMd = [
       '---',
       `name: ${wfId}`,
-      `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgentWorkflow v0.4 pipeline.`)}`,
+      `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgenticWorkflow v0.4 pipeline.`)}`,
       '---',
       '',
       overviewMd,
@@ -563,7 +563,7 @@ export function generateInstallPlan(doc, rawYaml, profile) {
   } else if (strategy === 'bot-adapter') {
     const adapterPath = profile.install.adapterPath.replace(/\{workflowId\}/g, wfId);
     const adapterYaml = [
-      `# ${profile.name} adapter generated from AgentWorkflow v0.4`,
+      `# ${profile.name} adapter generated from AgenticWorkflow v0.4`,
       `runtime: ${profile.id}`,
       `workflow: ${workflowPath}`,
       `workflowId: ${wfId}`,
@@ -640,7 +640,7 @@ function parseArgs(argv) {
 }
 
 function printHelp(runtimes) {
-  console.log(`AgentWorkflow v0.4 Local Runtime Installer
+  console.log(`AgenticWorkflow v0.4 Local Runtime Installer
 
 Usage:
   node scripts/install-workflow.mjs --runtime <id> [options]
@@ -659,7 +659,7 @@ Options:
 }
 
 function printRuntimes(runtimes) {
-  console.log('Supported AgentWorkflow v0.4 Runtimes:\n');
+  console.log('Supported AgenticWorkflow v0.4 Runtimes:\n');
   for (const r of Object.values(runtimes)) {
     console.log(`  ${r.id.padEnd(13)} ${r.name}`);
     console.log(`    Models : ${r.models.join(', ')}`);
@@ -724,7 +724,7 @@ async function main() {
   const plan = generateInstallPlan(doc, rawYaml, profile);
   const targetRoot = path.resolve(opts.target);
 
-  console.log(`\nAgentWorkflow v0.4 Installer → ${profile.name} (${profile.id})`);
+  console.log(`\nAgenticWorkflow v0.4 Installer → ${profile.name} (${profile.id})`);
   console.log(`Workflow : ${plan.wfName} (${plan.wfId})`);
   console.log(`Target   : ${targetRoot}${opts.dryRun ? ' [DRY RUN]' : ''}\n`);
 

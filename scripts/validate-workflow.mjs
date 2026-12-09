@@ -29,7 +29,7 @@ function getAllKnownEfforts(registry) {
 }
 
 /**
- * Full static + semantic + graph validator for AgentWorkflow v0.4 documents.
+ * Full static + semantic + graph validator for AgenticWorkflow v0.4 documents.
  * Catches syntax/schema issues, cross-step reference errors, type mismatches,
  * infinite loop hazards, orphan retry slots, and unreachable steps.
  */
@@ -53,8 +53,8 @@ export function validateWorkflowDoc(doc, { registry = null, runtimeId = null } =
   if (String(doc.specVersion ?? '') !== '0.4') {
     add('error', 'E_SPEC_VERSION', 'specVersion', `Expected specVersion "0.4", got "${doc.specVersion ?? 'missing'}".`);
   }
-  if (doc.kind !== 'AgentWorkflow') {
-    add('error', 'E_KIND', 'kind', `Expected kind "AgentWorkflow", got "${doc.kind ?? 'missing'}".`);
+  if (doc.kind !== 'AgenticWorkflow') {
+    add('error', 'E_KIND', 'kind', `Expected kind "AgenticWorkflow", got "${doc.kind ?? 'missing'}".`);
   }
   if (!doc.metadata || typeof doc.metadata !== 'object' || !doc.metadata.id) {
     add('error', 'E_METADATA_ID', 'metadata.id', 'Missing required metadata.id field.');
@@ -572,7 +572,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`AgentWorkflow v0.4 Static & Semantic Graph Validator
+  console.log(`AgenticWorkflow v0.4 Static & Semantic Graph Validator
 
 Usage:
   node scripts/validate-workflow.mjs [workflow.yaml ...] [options]

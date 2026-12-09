@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentWorkflow v0.4 Static Publisher (Zero-Dependency)
+ * AgenticWorkflow v0.4 Static Publisher (Zero-Dependency)
  *
  * 1. Runs scripts/detect-env.mjs to generate fresh env-profile.json (unless --no-detect)
  * 2. Serves index.html and static assets on 0.0.0.0:9090 (ready for LAN / Nginx Proxy Manager)
@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -242,6 +243,35 @@ async function handleRunStepApi(req, res) {
     let gateFailed = false;
     let waitingHuman = null;
     const gateResults = [];
+    let herdrResult = null;
+
+    // Stage 2 Herdr Live Bridge: if mode === 'live' and a Herdr server is running,
+    // execute the step's real AI agent inside an isolated Herdr pane first!
+    if (mode === 'live' && body.useHerdr !== false) {
+      const hStatus = getHerdrStatus({ session: body.herdrSession || null });
+      if (hStatus.running) {
+        herdrResult = runStepInHerdr({
+          step,
+          cwd,
+          resolvedPrompt,
+          runtimeId: body.runtimeId || 'claude-code',
+          session: body.herdrSession || null,
+          workspaceId: body.herdrWorkspaceId || null,
+          onLog: (msg) => {
+            logs.push(msg);
+            emitProtocolEvent({ runId, workflowId, stepId: step.id, type: 'step.log', payload: { level: 'info', message: msg } });
+          },
+        });
+        if (herdrResult.blocked) {
+          waitingHuman = { id: 'herdr_agent_blocked', message: `Herdr agent "${herdrResult.agentName}" is waiting for input in pane ${herdrResult.paneId}` };
+        } else if (!herdrResult.ok && !herdrResult.skipped) {
+          gateFailed = true;
+          logs.push(`  [Herdr] Error: ${herdrResult.error || 'Agent execution failed'}`);
+        }
+      } else {
+        logs.push(`  [Herdr] ${hStatus.installed ? 'No active Herdr server session (start `herdr` to spawn live agent panes); running local gates only.' : 'Herdr CLI not installed; running local gates only.'}`);
+      }
+    }
 
     for (const v of gates) {
       if (!v) continue;
@@ -318,6 +348,7 @@ async function handleRunStepApi(req, res) {
       mode,
       durationMs,
       waitingHuman,
+      herdr: herdrResult,
       inputChecks,
       outputChecks,
       gateResults,
@@ -376,7 +407,7 @@ function handleEventsSseApi(rawUrl, req, res) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  res.write(`: AgentWorkflow Runtime Event Protocol v0.4\n\n`);
+  res.write(`: AgenticWorkflow Runtime Event Protocol v0.4\n\n`);
   const client = { res, runId };
   sseClients.add(client);
   const heartbeat = setInterval(() => {
@@ -465,6 +496,12 @@ const server = http.createServer((req, res) => {
   const rawUrl = req.url || '/';
   const urlPath = decodeURIComponent(rawUrl.split('?')[0]);
 
+  if (urlPath === '/api/herdr/status') {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const session = parsed.searchParams.get('session') || null;
+    sendJson(res, 200, getHerdrStatus({ session }));
+    return;
+  }
   if (urlPath === '/api/events') {
     handleEventsSseApi(rawUrl, req, res);
     return;
@@ -525,7 +562,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(args.port, args.host, () => {
   const lanIps = getLanIps();
-  console.log(`\nAgentWorkflow v0.4 Studio is live:`);
+  console.log(`\nAgenticWorkflow v0.4 Studio is live:`);
   console.log(`  Local : http://127.0.0.1:${args.port}`);
   for (const ip of lanIps) {
     console.log(`  LAN   : http://${ip}:${args.port}`);

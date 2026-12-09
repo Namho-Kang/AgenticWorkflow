@@ -1,6 +1,6 @@
-# AgentWorkflow v0.4 — Runtime Profiles & Installation Guide
+# AgenticWorkflow v0.4 — Runtime Profiles & Installation Guide
 
-`workflow.v0.4.yaml` is a **portable, environment-neutral workflow specification**. Because each agent runtime exposes different model names, effort scales, and native file formats, AgentWorkflow separates:
+`workflow.v0.4.yaml` is a **portable, environment-neutral workflow specification**. Because each agent runtime exposes different model names, effort scales, and native file formats, AgenticWorkflow separates:
 
 1. **Workflow Spec (`workflow.v0.4.yaml`)** — steps, inputs, verification gates, outputs, and bounded transitions.
 2. **Runtime Profiles (`runtime-profiles.json`)** — exact supported `models`, `efforts`, fallback rules, and install paths per runtime.
@@ -24,7 +24,7 @@ node scripts/install-workflow.mjs --runtime codex --workflow workflow.v0.4.yaml 
 node scripts/install-workflow.mjs --runtime claude-code --workflow workflow.v0.4.yaml --target .
 ```
 
-You can also click **Install** in **AgentWorkflow Studio (`index.html`)** to pick a target runtime, inspect every generated file, copy the CLI command, or download a self-contained `install-*.sh` script.
+You can also click **Install** in **AgenticWorkflow Studio (`index.html`)** to pick a target runtime, inspect every generated file, copy the CLI command, or download a self-contained `install-*.sh` script.
 
 ---
 
@@ -49,7 +49,7 @@ Defined in [`runtime-profiles.json`](./runtime-profiles.json):
 ## 3. Runtime-Specific Notes
 
 ### Claude Code (`--runtime claude-code`)
-- Generates `.claude/agents/<step>.md` with YAML frontmatter (`name`, `description`, `model`, `effort`) and safely merges an idempotent workflow section into `CLAUDE.md` using marker comments (`<!-- agentworkflow:<id>:start -->`).
+- Generates `.claude/agents/<step>.md` with YAML frontmatter (`name`, `description`, `model`, `effort`) and safely merges an idempotent workflow section into `CLAUDE.md` using marker comments (`<!-- agenticworkflow:<id>:start -->`).
 - Supports `xhigh`, `max`, and `ultracode` (`xhigh` reasoning + autonomous multi-subagent orchestration via `/effort ultracode`).
 
 ### OpenAI Codex CLI (`--runtime codex`)

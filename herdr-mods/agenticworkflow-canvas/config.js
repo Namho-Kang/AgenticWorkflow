@@ -1,0 +1,3 @@
+// Overwritten at install time by scripts/install-herdr-mods.mjs with the host repo & node paths.
+export const REPO_ROOT = ".";
+export const NODE_BIN = "node";

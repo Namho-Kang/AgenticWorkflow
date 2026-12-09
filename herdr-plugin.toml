@@ -1,0 +1,42 @@
+id = "agenticworkflow.studio"
+name = "AgenticWorkflow Studio"
+version = "0.4.0"
+min_herdr_version = "0.7.0"
+description = "Visual YAML workflow builder, runtime event monitor, and live Herdr agent step runner for AgenticWorkflow v0.4"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "start"
+title = "Start AgenticWorkflow Studio"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "start"]
+
+[[actions]]
+id = "stop"
+title = "Stop AgenticWorkflow Studio"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "stop"]
+
+[[actions]]
+id = "status"
+title = "Studio & Herdr bridge status"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "status"]
+
+[[actions]]
+id = "url"
+title = "Show Studio URL"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "url"]
+
+[[actions]]
+id = "open"
+title = "Open Studio in browser"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "open"]
+
+[[actions]]
+id = "install-skills"
+title = "Install author & runner skills"
+contexts = ["workspace"]
+command = ["node", "scripts/herdr-plugin.mjs", "install-skills"]

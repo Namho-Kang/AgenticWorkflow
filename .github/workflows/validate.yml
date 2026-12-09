@@ -1,4 +1,4 @@
-name: Validate AgentWorkflow
+name: Validate AgenticWorkflow
 
 on:
   push:

@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
-  <meta name="description" content="AgentWorkflow v0.4 Studio — visual workflow builder, YAML validator, multi-engine UML diagrams, and runtime protocol installer." />
-  <title>AgentWorkflow v0.4 Studio — Visual Builder, Multi-UML &amp; Runtime Installer</title>
+  <meta name="description" content="AgenticWorkflow v0.4 Studio — visual workflow builder, YAML validator, multi-engine UML diagrams, and runtime protocol installer." />
+  <title>AgenticWorkflow v0.4 Studio — Visual Builder, Multi-UML &amp; Runtime Installer</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
@@ -315,8 +315,8 @@
     #mermaid-stage > .zoom-sizer > svg .edgeLabel,
     #mermaid-stage > svg .label,
     #mermaid-stage > .zoom-sizer > svg .label,
-    #mermaid-stage > svg .actor,
-    #mermaid-stage > .zoom-sizer > svg .actor,
+    #mermaid-stage > svg text.actor,
+    #mermaid-stage > .zoom-sizer > svg text.actor,
     #mermaid-stage > svg .messageText,
     #mermaid-stage > .zoom-sizer > svg .messageText,
     #mermaid-stage > svg .noteText,
@@ -808,7 +808,7 @@
         </svg>
       </div>
       <div class="flex items-baseline gap-1.5 min-w-0 shrink-0">
-        <h1 class="text-[15px] font-bold tracking-[-0.025em] truncate" style="color: var(--ink);">AgentWorkflow</h1>
+        <h1 class="text-[15px] font-bold tracking-[-0.025em] truncate" style="color: var(--ink);">AgenticWorkflow</h1>
         <span class="hidden sm:inline font-mono text-[11px] font-medium px-1.5 py-0.5 rounded-full shrink-0" style="background-color: var(--panel-subtle); color: var(--muted);">v0.4</span>
       </div>
 
@@ -1086,7 +1086,7 @@
     const PRESETS = {
       "dev-review-test-loop": `# yaml-language-server: $schema=./spec/workflow.schema.json
 specVersion: "0.4"
-kind: AgentWorkflow
+kind: AgenticWorkflow
 metadata:
   id: dev-review-test-loop
   name: "Feature Dev, Review & Test Feedback Loop"
@@ -1311,7 +1311,7 @@ steps:
 `,
       "incident-triage-hotfix": `# yaml-language-server: $schema=./spec/workflow.schema.json
 specVersion: "0.4"
-kind: AgentWorkflow
+kind: AgenticWorkflow
 metadata:
   id: incident-triage-hotfix
   name: "Incident Triage & Emergency Hotfix"
@@ -1610,6 +1610,7 @@ steps:
       diagramDirection: 'TD',
       authorMode: 'builder',
       mobileTab: 'builder',
+      soloPane: null, // 'canvas' | 'builder' | null
       targetRuntime: 'portable',
       activeInstallFileIdx: 0,
       lastInstallPlan: null,
@@ -2085,8 +2086,8 @@ steps:
       if (doc.specVersion !== '0.4') {
         diagnostics.push({ severity: 'error', path: 'specVersion', message: `Expected specVersion "0.4", got "${doc.specVersion ?? 'missing'}".` });
       }
-      if (doc.kind !== 'AgentWorkflow') {
-        diagnostics.push({ severity: 'error', path: 'kind', message: `Expected kind "AgentWorkflow", got "${doc.kind ?? 'missing'}".` });
+      if (doc.kind !== 'AgenticWorkflow') {
+        diagnostics.push({ severity: 'error', path: 'kind', message: `Expected kind "AgenticWorkflow", got "${doc.kind ?? 'missing'}".` });
       }
       if (!doc.metadata || !doc.metadata.id) {
         diagnostics.push({ severity: 'error', path: 'metadata.id', message: 'Missing required metadata.id field.' });
@@ -2489,11 +2490,8 @@ steps:
           diagnostics.push({ severity: 'warning', path: step.id, message: `Step "${step.id}" is unreachable from any entry step.` });
         }
         const activeInjects = injectedSlotsByStep.get(step.id) || new Set();
-        (Array.isArray(step.inputs) ? step.inputs : []).forEach((inp) => {
-          if (inp && inp.name && inp.required === false && !inp.from && !inp.source && !activeInjects.has(inp.name)) {
-            diagnostics.push({ severity: 'warning', path: `${step.id}.inputs.${inp.name}`, message: `Optional input "${inp.name}" has no source/from and is not injected by any retry loop.` });
-          }
-        });
+        // Optional inputs (required: false) without a source are valid ("read if present, skip if missing") — do not falsely treat them as orphan retry slots.
+        void activeInjects;
       });
 
       return diagnostics;
@@ -4583,6 +4581,7 @@ steps:
 
     function highlightStep(stepId, scrollToBuilder = false) {
       state.selectedStepId = stepId;
+      if (typeof broadcastStepSelect === 'function') broadcastStepSelect(stepId);
 
       document.querySelectorAll('.vb-step-item').forEach((item) => {
         if (item.dataset.vbStepId === stepId) {
@@ -4941,11 +4940,9 @@ steps:
         const nextNum = hasVers ? 5 : 4;
         step.instructions = extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
 
-        const hasIncomingRetry =
-          (incomingMap.get(step.id) || []).some((d) => d.kind === 'fail') ||
-          (step.inputs || []).some((i) => i && i.required === false && !i.from && !i.source);
+        const hasIncomingRetry = (incomingMap.get(step.id) || []).some((d) => d.kind === 'fail');
         if (hasIncomingRetry) {
-          step.retry_instruction = getDefaultRetryAppendix(step);
+          step.retry_instruction = getDefaultRetryAppendix(step, doc);
         } else {
           delete step.retry_instruction;
         }
@@ -4974,6 +4971,7 @@ steps:
         }
 
         renderActiveDiagram();
+        if (typeof broadcastYamlSync === 'function') broadcastYamlSync();
       } catch (err) {
         showToast(`Sync error: ${err.message}`, true);
       }
@@ -4983,7 +4981,7 @@ steps:
       if (!state.currentWorkflow || typeof state.currentWorkflow !== 'object') {
         state.currentWorkflow = {
           specVersion: '0.4',
-          kind: 'AgentWorkflow',
+          kind: 'AgenticWorkflow',
           metadata: { id: 'custom-workflow', name: 'Custom Workflow' },
           steps: [],
         };
@@ -5043,14 +5041,15 @@ steps:
             }
           : { type: 'manual' };
 
+      const isDashMode = state.currentWorkflow?.orchestration === 'dashboard';
       const newStep = {
         id: newId,
         name: 'New Step',
         trigger: newTrigger,
         inputs: [],
         executor: {
-          agent: activeProfile.agents?.[0] || 'orchestrator',
-          model: activeProfile.defaultModel || 'orchestrator',
+          agent: isDashMode ? (activeProfile.agents?.[0] || '') : 'orchestrator',
+          model: isDashMode ? (activeProfile.defaultModel || '') : 'orchestrator',
           effort: activeProfile.defaultEffort || 'medium',
         },
         verification: [],
@@ -5363,9 +5362,13 @@ steps:
       sections.push('   - Produce every required deliverable and verify all criteria before finishing.');
 
       const wfDir = doc?.workspace?.dir || '';
+      const injectedSlotsForPrompt = getIncomingInjectMap(doc).get(step.id) || new Map();
+      const optInputs = (Array.isArray(step.inputs) ? step.inputs : []).filter(
+        (i) => i && i.name && i.required === false && !injectedSlotsForPrompt.has(i.name)
+      );
       sections.push('');
       sections.push('2. Inputs to Read');
-      if (reqInputs.length > 0) {
+      if (reqInputs.length > 0 || optInputs.length > 0) {
         reqInputs.forEach((inp) => {
           const origin = inp.from
             ? humanizeReferencePath(inp.from, dict)
@@ -5374,6 +5377,15 @@ steps:
             : 'provided at start';
           const loc = inp.path ? `, file: \`${inp.path}\`` : inp.dir || wfDir ? `, dir: \`${inp.dir || wfDir}\`` : '';
           sections.push(`   - Read \`${inp.name}\` (${origin}${loc}).`);
+        });
+        optInputs.forEach((inp) => {
+          const origin = inp.from
+            ? humanizeReferencePath(inp.from, dict)
+            : inp.source
+            ? `source: ${inp.source}`
+            : 'optional';
+          const loc = inp.path ? `, file: \`${inp.path}\`` : inp.dir || wfDir ? `, dir: \`${inp.dir || wfDir}\`` : '';
+          sections.push(`   - Optional: read \`${inp.name}\` if present, skip if missing (${origin}${loc}).`);
         });
       } else {
         sections.push('   - Read the trigger payload and workflow context.');
@@ -5424,12 +5436,11 @@ steps:
       return sections.join('\n');
     }
 
-    function getDefaultRetryAppendix(step) {
-      const retryInputs = (Array.isArray(step?.inputs) ? step.inputs : []).filter(
-        (i) => i && i.name && i.required === false && !i.from && !i.source
-      );
-      if (retryInputs.length > 0) {
-        const names = retryInputs.map((i) => `\`${i.name}\``).join(', ');
+    function getDefaultRetryAppendix(step, doc = state.currentWorkflow) {
+      const injectedMap = doc ? getIncomingInjectMap(doc).get(step?.id) : null;
+      const retrySlotNames = injectedMap ? Array.from(injectedMap.keys()) : [];
+      if (retrySlotNames.length > 0) {
+        const names = retrySlotNames.map((n) => `\`${n}\``).join(', ');
         return `On retry: inspect the injected feedback (${names}), fix the root cause without regressions, and re-verify all gates before finishing.`;
       }
       return 'On retry: inspect the previous failure feedback, fix the root cause without regressions, and re-verify all gates before finishing.';
@@ -6900,7 +6911,7 @@ steps:
                   ? `<div class="p-2.5 rounded-[10px] space-y-1.5" style="background-color: var(--panel-subtle);">
                       <label class="block text-[11.5px] font-semibold" style="color: var(--ink);">Workflow to call</label>
                       <input type="text" data-step-idx="${idx}" value="${escapeHtml(step.uses || '')}" class="vb-uses-path st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" style="background-color: var(--panel);" placeholder="./workflows/qa-pipeline.v0.4.yaml" />
-                      <div class="text-[10.5px]" style="color: var(--muted);">Reuses another AgentWorkflow YAML file or workflow ID as a single step.</div>
+                      <div class="text-[10.5px]" style="color: var(--muted);">Reuses another AgenticWorkflow YAML file or workflow ID as a single step.</div>
                     </div>`
                   : ''
               }
@@ -7573,14 +7584,14 @@ steps:
           if (!Array.isArray(step.verification)) step.verification = [];
           const vIdx = step.verification.length + 1;
           if (vtype === 'deterministic') {
-            step.verification.push({ id: `${step.id}_check_${vIdx}`, type: 'deterministic', command: 'npm test', expectExitCode: 0 });
+            step.verification.push({ id: `${step.id}_check_${vIdx}`, type: 'deterministic', command: '', expectExitCode: 0 });
           } else if (vtype === 'judge') {
-            step.verification.push({ id: `${step.id}_judge_${vIdx}`, type: 'judge', rubric: 'Verify output quality and accuracy.' });
+            step.verification.push({ id: `${step.id}_judge_${vIdx}`, type: 'judge', rubric: '' });
           } else {
             step.verification.push({
               id: `${step.id}_approval_${vIdx}`,
               type: 'human',
-              message: 'Approve this step output?',
+              message: '',
               decisions: {
                 approve: { outcome: 'pass' },
                 reject: { outcome: 'fail' },
@@ -7814,16 +7825,21 @@ steps:
           const step = state.currentWorkflow?.steps?.[sIdx];
           if (!step) return;
           if (sel.value === 'subworkflow') {
-            step.uses = step.uses || './workflows/sub-workflow.v0.4.yaml';
+            step.uses = step.uses || '';
           } else {
             delete step.uses;
             delete step.with;
             if (!step.executor) {
               const p = getActiveRuntimeProfile();
-              step.executor = { agent: p.agents?.[0] || 'coding-agent', model: p.defaultModel || 'claude-sonnet', effort: p.defaultEffort || 'medium' };
+              const isDash = state.currentWorkflow?.orchestration === 'dashboard';
+              step.executor = {
+                agent: isDash ? (p.agents?.[0] || '') : 'orchestrator',
+                model: isDash ? (p.defaultModel || '') : 'orchestrator',
+                effort: p.defaultEffort || 'medium',
+              };
             }
-            if (!Array.isArray(step.verification) || step.verification.length === 0) {
-              step.verification = [{ id: `${step.id}_check`, type: 'deterministic', command: 'npm test', expectExitCode: 0 }];
+            if (!Array.isArray(step.verification)) {
+              step.verification = [];
             }
           }
           syncBuilderToYAML(true);
@@ -8422,6 +8438,37 @@ steps:
     }
 
     function applyResponsiveLayout() {
+      const mobileBar = document.getElementById('mobile-tab-bar');
+      if (state.soloPane === 'canvas') {
+        el.paneEditor.classList.add('hidden');
+        el.paneEditor.classList.remove('flex');
+        el.paneResizer?.classList.add('hidden');
+        mobileBar?.classList.add('hidden');
+        el.paneVisuals.classList.remove('hidden');
+        el.paneVisuals.classList.add('flex');
+        el.paneVisuals.style.width = '100%';
+        return;
+      }
+      if (state.soloPane === 'builder') {
+        el.paneVisuals.classList.add('hidden');
+        el.paneVisuals.classList.remove('flex');
+        el.paneResizer?.classList.add('hidden');
+        mobileBar?.classList.add('hidden');
+        el.paneEditor.classList.remove('hidden');
+        el.paneEditor.classList.add('flex');
+        el.paneEditor.style.width = '100%';
+        if (state.authorMode === 'builder') {
+          el.visualBuilderContainer.classList.remove('hidden');
+          el.yamlEditorContainer.classList.add('hidden');
+          el.yamlEditorContainer.classList.remove('flex');
+        } else {
+          el.visualBuilderContainer.classList.add('hidden');
+          el.yamlEditorContainer.classList.remove('hidden');
+          el.yamlEditorContainer.classList.add('flex');
+        }
+        return;
+      }
+
       const isDesktop = window.innerWidth >= 900;
 
       if (isDesktop) {
@@ -8917,7 +8964,7 @@ steps:
       const profile = getActiveRuntimeProfile();
       state.currentWorkflow = {
         specVersion: '0.4',
-        kind: 'AgentWorkflow',
+        kind: 'AgenticWorkflow',
         metadata: {
           id: 'new-workflow',
           name: 'Untitled Workflow',
@@ -9328,7 +9375,7 @@ steps:
 
       const hasUltracode = stepResolutions.some((r) => r.effort.value === 'ultracode');
       const overviewLines = [
-        `## AgentWorkflow: ${wfName} (\`${wfId}\`)`,
+        `## AgenticWorkflow: ${wfName} (\`${wfId}\`)`,
         '',
         `- Source of truth: \`${workflowPath}\``,
         `- Runtime profile: **${profile.name}** (\`${profile.id}\`)`,
@@ -9362,7 +9409,7 @@ steps:
         files.push({
           path: profile.install.entrypointFile,
           mode: 'merge-section',
-          markerId: `agentworkflow:${wfId}`,
+          markerId: `agenticworkflow:${wfId}`,
           content: `${overviewMd}\n\n## Step Contracts\n\n${stepDetails}\n`,
         });
       } else if (strategy === 'antigravity') {
@@ -9371,7 +9418,7 @@ steps:
         files.push({
           path: `${skillDir}/SKILL.md`,
           mode: 'write',
-          content: ['---', `name: ${wfId}`, `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgentWorkflow v0.4 pipeline.`)}`, '---', '', overviewMd, '', '## Step Contracts', '', stepDetails, ''].join('\n'),
+          content: ['---', `name: ${wfId}`, `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgenticWorkflow v0.4 pipeline.`)}`, '---', '', overviewMd, '', '## Step Contracts', '', stepDetails, ''].join('\n'),
         });
       } else if (strategy === 'hermes') {
         const skillDir = profile.install.skillDir.replace(/\{workflowId\}/g, wfId);
@@ -9395,7 +9442,7 @@ steps:
           path: adapterPath,
           mode: 'write',
           content: [
-            `# ${profile.name} adapter generated from AgentWorkflow v0.4`,
+            `# ${profile.name} adapter generated from AgenticWorkflow v0.4`,
             `runtime: ${profile.id}`,
             `workflow: ${workflowPath}`,
             `workflowId: ${wfId}`,
@@ -9420,7 +9467,7 @@ steps:
         '#!/usr/bin/env bash',
         'set -euo pipefail',
         '',
-        `# AgentWorkflow v0.4 Installer for ${profile.name} (${profile.id})`,
+        `# AgenticWorkflow v0.4 Installer for ${profile.name} (${profile.id})`,
         `# Workflow: ${plan.wfName} (${plan.wfId})`,
         '',
       ];
@@ -9574,7 +9621,7 @@ steps:
       const lines = [];
       const rootItems = ['header', ...(variables.length > 0 ? ['variables_bar'] : []), ...layers.map((_, i) => `stage_${i + 1}`)];
       lines.push(`root = Stack([${rootItems.join(', ')}])`);
-      lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgentWorkflow v0.4 · ${wfId}`)})`);
+      lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow v0.4 · ${wfId}`)})`);
       if (variables.length > 0) {
         lines.push(`variables_bar = Row([${variables.map((v) => `var_${v}`).join(', ')}])`);
         variables.forEach((v) => lines.push(`var_${v} = VariableInput(${q(v)}, ${q(`Enter {${v}}`)})`));
@@ -9609,7 +9656,7 @@ steps:
       const wfId = String(doc?.metadata?.id || 'workflow').replace(/[^a-zA-Z0-9_-]/g, '-');
       return {
         $schema: 'http://json-schema.org/draft-07/schema#',
-        id: `agentworkflow-${wfId}`,
+        id: `agenticworkflow-${wfId}`,
         version: doc?.metadata?.version || '0.4.0',
         root: 'Stack',
         components: {
@@ -9982,6 +10029,7 @@ steps:
         step,
         workflowMeta: state.currentWorkflow?.metadata || {},
         workspace: state.currentWorkflow?.workspace || {},
+        runtimeId: state.targetRuntime || 'claude-code',
         mode: state.runState.mode,
         variables: state.runState.varValues || {},
       };
@@ -10030,6 +10078,29 @@ steps:
       };
     }
 
+    function scrollCanvasToStep(stepId) {
+      if (!stepId || state.diagramType !== 'flow') return;
+      requestAnimationFrame(() => {
+        const container = document.getElementById('mermaid-canvas-container');
+        const card = container?.querySelector(`.ob-node-card[data-ob-step-id="${CSS.escape(stepId)}"]`);
+        if (!container || !card) return;
+        const cRect = container.getBoundingClientRect();
+        const nRect = card.getBoundingClientRect();
+        const isLR = state.direction === 'LR';
+        const targetLeft = isLR
+          ? Math.max(0, container.scrollLeft + (nRect.left - cRect.left) - (cRect.width - nRect.width) / 2)
+          : container.scrollLeft;
+        const targetTop = !isLR
+          ? Math.max(0, container.scrollTop + (nRect.top - cRect.top) - (cRect.height - nRect.height) / 2)
+          : container.scrollTop;
+        container.scrollTo({
+          left: targetLeft,
+          top: targetTop,
+          behavior: 'smooth',
+        });
+      });
+    }
+
     async function runSingleStep(stepId, { fromWorkflow = false } = {}) {
       const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
       const step = steps.find((s) => s && s.id === stepId);
@@ -10040,6 +10111,7 @@ steps:
       state.runState.stepStatus.set(stepId, 'running');
       if (!fromWorkflow) state.runState.status = 'running';
       refreshFlowCardsStatus();
+      scrollCanvasToStep(stepId);
       appendRunLog('info', stepId, `Starting "${step.name || stepId}" (${state.runState.mode})…`);
 
       const result = await executeStepViaApi(step);
@@ -10083,6 +10155,7 @@ steps:
       if (finalStatus === 'waiting_human') {
         if (!fromWorkflow) state.runState.status = 'paused';
         refreshFlowCardsStatus();
+        scrollCanvasToStep(stepId);
         showToast(`"${step.name || stepId}" waiting for Human Approval`);
         return 'waiting_human';
       }
@@ -10301,6 +10374,7 @@ steps:
             state.runState.status = 'running';
             state.runState.stepStatus.set(sid, 'running');
             appendRunLog('info', sid, `[SSE ${ev.runId}] Step started (${p.agent || 'agent'})`);
+            scrollCanvasToStep(sid);
           } else if (ev.type === 'step.log' && sid) {
             appendRunLog(p.level || 'info', sid, p.message || '');
           } else if (ev.type === 'gate.waiting_human' && sid) {
@@ -10308,6 +10382,7 @@ steps:
             state.runState.status = 'paused';
             state.runState.stepStatus.set(sid, 'waiting_human');
             appendRunLog('warn', sid, `[SSE ${ev.runId}] Waiting for Human Approval: ${p.message || 'Approve?'}`);
+            scrollCanvasToStep(sid);
           } else if (ev.type === 'step.passed' && sid) {
             state.runState.stepStatus.set(sid, 'passed');
             appendRunLog('ok', sid, `[SSE ${ev.runId}] Step passed${p.durationMs ? ` (${p.durationMs}ms)` : ''}`);
@@ -10338,8 +10413,52 @@ steps:
       } catch (_) {}
     }
 
+    // Cross-pane real-time sync (for ?pane=builder <-> ?pane=canvas split views)
+    const STUDIO_SYNC_ID = `tab_${Math.random().toString(36).slice(2, 10)}`;
+    const studioSyncChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('agenticworkflow-studio-sync') : null;
+    let suppressSyncBroadcast = false;
+
+    function broadcastYamlSync() {
+      if (!studioSyncChannel || suppressSyncBroadcast || !el.yamlInput) return;
+      try {
+        studioSyncChannel.postMessage({ type: 'yaml-sync', yaml: el.yamlInput.value, sender: STUDIO_SYNC_ID });
+      } catch (_) {}
+    }
+
+    function broadcastStepSelect(stepId) {
+      if (!studioSyncChannel || suppressSyncBroadcast || !stepId) return;
+      try {
+        studioSyncChannel.postMessage({ type: 'select-step', stepId, sender: STUDIO_SYNC_ID });
+      } catch (_) {}
+    }
+
+    if (studioSyncChannel) {
+      studioSyncChannel.onmessage = (e) => {
+        const msg = e?.data;
+        if (!msg || msg.sender === STUDIO_SYNC_ID) return;
+        suppressSyncBroadcast = true;
+        try {
+          if (msg.type === 'yaml-sync' && typeof msg.yaml === 'string' && el.yamlInput && el.yamlInput.value !== msg.yaml) {
+            el.yamlInput.value = msg.yaml;
+            processYAML();
+          } else if (msg.type === 'select-step' && msg.stepId) {
+            state.expandedBuilderSteps.add(msg.stepId);
+            if (state.soloPane === 'builder' || !state.soloPane) renderVisualBuilder();
+            highlightStep(msg.stepId, true);
+          }
+        } finally {
+          suppressSyncBroadcast = false;
+        }
+      };
+    }
+
     window.addEventListener('DOMContentLoaded', async () => {
       connectLiveEventStream();
+      const earlyParams = new URLSearchParams(window.location.search);
+      const paneParam = (earlyParams.get('pane') || '').toLowerCase();
+      if (paneParam === 'canvas' || paneParam === 'builder') {
+        state.soloPane = paneParam;
+      }
       populateRuntimeSelectors();
       applyResponsiveLayout();
       const urlParams = new URLSearchParams(window.location.search);
@@ -10385,12 +10504,12 @@ steps:
       }
 
       // 2. Hosting-agnostic host environment discovery:
-      //    window.__AGENTWORKFLOW_ENV__ -> ?env=<url> -> ./env-profile.json
+      //    window.__AGENTICWORKFLOW_ENV__ -> ?env=<url> -> ./env-profile.json
       let loadedEnv = null;
       let loadedSource = null;
-      if (window.__AGENTWORKFLOW_ENV__ && typeof window.__AGENTWORKFLOW_ENV__ === 'object') {
-        loadedEnv = window.__AGENTWORKFLOW_ENV__;
-        loadedSource = 'window.__AGENTWORKFLOW_ENV__';
+      if (window.__AGENTICWORKFLOW_ENV__ && typeof window.__AGENTICWORKFLOW_ENV__ === 'object') {
+        loadedEnv = window.__AGENTICWORKFLOW_ENV__;
+        loadedSource = 'window.__AGENTICWORKFLOW_ENV__';
       } else if (customEnvUrl) {
         try {
           const res = await fetch(customEnvUrl);

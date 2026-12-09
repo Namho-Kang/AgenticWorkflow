@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Namho-Kang/AgenticWorkflow/blob/main/workflow.schema.json",
-  "title": "AgentWorkflow v0.4 Specification",
+  "title": "AgenticWorkflow v0.4 Specification",
   "description": "Portable YAML workflow specification for multi-step AI agent pipelines with verification gates, bounded retry/rollback loops, and multi-runtime adapters.",
   "type": "object",
   "required": ["specVersion", "kind", "metadata", "steps"],
@@ -12,8 +12,8 @@
       "description": "Protocol specification version. Must be \"0.4\"."
     },
     "kind": {
-      "const": "AgentWorkflow",
-      "description": "Resource kind. Must be \"AgentWorkflow\"."
+      "const": "AgenticWorkflow",
+      "description": "Resource kind. Must be \"AgenticWorkflow\"."
     },
     "orchestration": {
       "type": "string",

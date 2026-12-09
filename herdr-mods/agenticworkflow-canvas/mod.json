@@ -1,0 +1,27 @@
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "AgenticWorkflow: Open Canvas Tab",
+      "command": "tab.new",
+      "args": { "name": "Workflow Canvas", "mod": "agenticworkflow-canvas" },
+      "group": "AgenticWorkflow",
+      "words": "workflow canvas dag agent"
+    },
+    {
+      "title": "AgenticWorkflow: Split Canvas Right",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "agenticworkflow-canvas" },
+      "group": "AgenticWorkflow",
+      "words": "workflow canvas split pane"
+    },
+    {
+      "title": "AgenticWorkflow: Split Builder Right",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "agenticworkflow-builder" },
+      "group": "AgenticWorkflow",
+      "words": "workflow builder editor split"
+    }
+  ]
+}

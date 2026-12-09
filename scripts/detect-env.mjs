@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgentWorkflow v0.4 Environment Detector (Zero-Dependency)
+ * AgenticWorkflow v0.4 Environment Detector (Zero-Dependency)
  *
  * Scans the current machine & project directory for installed AI coding runtimes,
  * configured models, and local agents/skills, then writes `env-profile.json`
@@ -47,7 +47,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`AgentWorkflow v0.4 Environment Detector
+  console.log(`AgenticWorkflow v0.4 Environment Detector
 
 Scans installed CLIs, local agents/skills, and model settings on this host,
 and writes a static env-profile.json file that index.html loads automatically
@@ -59,7 +59,7 @@ Usage:
 Options:
   --project <dir>   Project directory to scan (default: current directory)
   --out <file>      Output JSON path (default: ./env-profile.json)
-  --config <file>   Optional agentworkflow.config.json override file
+  --config <file>   Optional agenticworkflow.config.json override file
   --stdout          Print JSON to stdout instead of writing a file
   --no-ollama       Skip probing local Ollama models
   -h, --help        Show this help
@@ -367,7 +367,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       defaultModel: defaultModel || base.defaultModel || 'gemini-4-neon',
       models: uniqueStrings([...configuredModels, ...(base.models || [])]),
-      agents: uniqueStrings(['self', 'research', 'image-generator', ...skills]),
+      agents: [],
+      skills,
     };
   }
 
@@ -435,7 +436,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       defaultModel: hermesDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
       models: uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed, ...(base.models || [])]),
-      agents: skills,
+      agents: [],
+      skills,
     };
   }
 
@@ -495,8 +497,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     };
   }
 
-  // Optional user override file: agentworkflow.config.json
-  const resolvedConfigPath = configPath || path.join(projectDir, 'agentworkflow.config.json');
+  // Optional user override file: agenticworkflow.config.json
+  const resolvedConfigPath = configPath || path.join(projectDir, 'agenticworkflow.config.json');
   const userConfig = readJsonSafe(resolvedConfigPath);
   if (userConfig && typeof userConfig === 'object') {
     if (userConfig.runtimes && typeof userConfig.runtimes === 'object') {
@@ -563,7 +565,7 @@ function main() {
   fs.mkdirSync(path.dirname(args.out), { recursive: true });
   fs.writeFileSync(args.out, json, 'utf8');
 
-  console.log(`\nAgentWorkflow v0.4 Environment Profile Generated`);
+  console.log(`\nAgenticWorkflow v0.4 Environment Profile Generated`);
   console.log(`Output           : ${args.out}`);
   console.log(`Detected runtimes: ${profile.detectedRuntimes.length ? profile.detectedRuntimes.join(', ') : 'none (using portable)'}`);
   console.log(`Default runtime  : ${profile.defaultRuntime}`);

@@ -1,4 +1,4 @@
-# AgentWorkflow
+# AgenticWorkflow
 
 Build, visualize, and run multi-step AI agent workflows in plain YAML.
 
@@ -22,9 +22,9 @@ node scripts/serve.mjs --port 9090
 
 Open `http://127.0.0.1:9090` in your browser. Running locally detects your installed agent CLIs, lets you pick local folders, and runs shell verification gates on your machine.
 
-## Let your AI agent run AgentWorkflow files
+## Let your AI agent author and run workflows
 
-Install the universal `agentworkflow` skill so your coding agent knows how to read and execute any `AgentWorkflow v0.4` YAML file:
+Install the `agenticworkflow-author` and `agenticworkflow-runner` skills so your coding agent can both create and execute `AgenticWorkflow v0.4` YAML files:
 
 ```bash
 # Project-local install for all detected providers

@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../spec/workflow.schema.json
 specVersion: "0.4"
-kind: AgentWorkflow
+kind: AgenticWorkflow
 metadata:
   id: dev-review-test-loop
   name: "Feature Dev, Review & Test Feedback Loop"
