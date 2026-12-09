@@ -433,68 +433,70 @@ export default class AgenticWorkflowBuilder extends View {
     });
 
     if (!checking()) {
-      cx.spawn(async (cx) => {
-        try {
-          // Load full runtime provider catalog from spec/runtime-profiles.json + merge host env-profile.json
-          let regRuntimes = {};
-          try {
-            const regRaw = await readTextFile(`${REPO_ROOT}/spec/runtime-profiles.json`);
-            regRuntimes = JSON.parse(regRaw).runtimes || {};
-          } catch (_) {}
-          let envProf = {};
-          try {
-            const raw = await readTextFile(`${REPO_ROOT}/env-profile.json`);
-            envProf = JSON.parse(raw);
-          } catch (_) {}
-
-          const merged = {};
-          const allIds = [...new Set([...Object.keys(regRuntimes), ...Object.keys(envProf.runtimes || {})])];
-          allIds.forEach((rtId) => {
-            const base = regRuntimes[rtId] || {};
-            const ov = envProf.runtimes?.[rtId] || {};
-            merged[rtId] = {
-              id: rtId,
-              name: ov.name || base.name || rtId,
-              shortName: ov.shortName || base.shortName || base.name || rtId,
-              detected: Boolean(ov.detected),
-              ready: ov.ready !== undefined ? Boolean(ov.ready) : Boolean(ov.detected),
-              binary: ov.resolvedPath || ov.binary || null,
-              version: ov.version || null,
-              defaultModel: ov.defaultModel || base.defaultModel || "",
-              defaultEffort: ov.defaultEffort || base.defaultEffort || "medium",
-              models: [...new Set([...(ov.models || []), ...(ov.models?.length ? [] : base.models || [])])],
-              agents: [...new Set([...(ov.agents || [])])],
-              efforts: [...new Set((ov.efforts?.length ? ov.efforts : base.efforts || FALLBACK_EFFORTS).filter((e) => e && e !== "orchestrator" && e !== "auto"))],
-            };
-          });
-          // Sort: detected host providers first, then remaining catalog providers
-          const order = allIds.sort((a, b) => {
-            const da = merged[a]?.detected ? 0 : 1;
-            const db = merged[b]?.detected ? 0 : 1;
-            if (da !== db) return da - db;
-            return allIds.indexOf(a) - allIds.indexOf(b);
-          });
-
-          this.runtimeProfiles = merged;
-          this.runtimeOrder = order;
-          const curSt = getState();
-          const defaultId = curSt.selectedRuntime && merged[curSt.selectedRuntime]
-            ? curSt.selectedRuntime
-            : envProf.defaultRuntime && merged[envProf.defaultRuntime]
-            ? envProf.defaultRuntime
-            : order[0] || "portable";
-          if (!curSt.selectedRuntime) setState({ selectedRuntime: defaultId });
-          const active = merged[defaultId];
-          if (active) {
-            this.installedAgents = active.agents || [];
-            this.detectedModels = active.models || [];
-            this.detectedEfforts = active.efforts || FALLBACK_EFFORTS;
-            this.defaultModel = active.defaultModel || active.models?.[0] || "";
-          }
-          cx.notify();
-        } catch (_) {}
-      });
+      this.reloadEnvProfiles(cx);
     }
+  }
+
+  reloadEnvProfiles(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        let regRuntimes = {};
+        try {
+          const regRaw = await readTextFile(`${REPO_ROOT}/spec/runtime-profiles.json`);
+          regRuntimes = JSON.parse(regRaw).runtimes || {};
+        } catch (_) {}
+        let envProf = {};
+        try {
+          const raw = await readTextFile(`${REPO_ROOT}/env-profile.json`);
+          envProf = JSON.parse(raw);
+        } catch (_) {}
+
+        const merged = {};
+        const allIds = [...new Set([...Object.keys(regRuntimes), ...Object.keys(envProf.runtimes || {})])];
+        allIds.forEach((rtId) => {
+          const base = regRuntimes[rtId] || {};
+          const ov = envProf.runtimes?.[rtId] || {};
+          merged[rtId] = {
+            id: rtId,
+            name: ov.name || base.name || rtId,
+            shortName: ov.shortName || base.shortName || base.name || rtId,
+            detected: Boolean(ov.detected),
+            ready: ov.ready !== undefined ? Boolean(ov.ready) : Boolean(ov.detected),
+            binary: ov.resolvedPath || ov.binary || null,
+            version: ov.version || null,
+            defaultModel: ov.defaultModel || base.defaultModel || "",
+            defaultEffort: ov.defaultEffort || base.defaultEffort || "medium",
+            models: [...new Set([...(ov.models || []), ...(ov.models?.length ? [] : base.models || [])])],
+            agents: [...new Set([...(ov.agents || [])])],
+            efforts: [...new Set((ov.efforts?.length ? ov.efforts : base.efforts || FALLBACK_EFFORTS).filter((e) => e && e !== "orchestrator" && e !== "auto"))],
+          };
+        });
+        const order = allIds.sort((a, b) => {
+          const da = merged[a]?.detected ? 0 : 1;
+          const db = merged[b]?.detected ? 0 : 1;
+          if (da !== db) return da - db;
+          return allIds.indexOf(a) - allIds.indexOf(b);
+        });
+
+        this.runtimeProfiles = merged;
+        this.runtimeOrder = order;
+        const curSt = getState();
+        const defaultId = curSt.selectedRuntime && merged[curSt.selectedRuntime]
+          ? curSt.selectedRuntime
+          : envProf.defaultRuntime && merged[envProf.defaultRuntime]
+          ? envProf.defaultRuntime
+          : order[0] || "portable";
+        if (!curSt.selectedRuntime) setState({ selectedRuntime: defaultId });
+        const active = merged[defaultId];
+        if (active) {
+          this.installedAgents = active.agents || [];
+          this.detectedModels = active.models || [];
+          this.detectedEfforts = active.efforts || FALLBACK_EFFORTS;
+          this.defaultModel = active.defaultModel || active.models?.[0] || "";
+        }
+        cx.notify();
+      } catch (_) {}
+    });
   }
 
   selectStep(step, cx) {
@@ -1229,6 +1231,7 @@ export default class AgenticWorkflowBuilder extends View {
                         this.defaultModel = chosen.defaultModel || chosen.models?.[0] || "";
                       }
                       setState({ selectedRuntime: val });
+                      this.reloadEnvProfiles(cx);
                       cx.notify();
                     },
                     { placeholder: "Provider…", minW: 132, anchor: "top_right" }

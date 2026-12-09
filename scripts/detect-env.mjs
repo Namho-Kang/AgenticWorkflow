@@ -239,11 +239,12 @@ function probeClaudeLive(binPath) {
         const msg = JSON.parse(line);
         if (msg.type === 'control_response' && msg.response?.response?.models) {
           for (const m of msg.response.response.models) {
-            // Skip overflow legacy snapshots and strip -YYYYMMDD date suffixes
-            const rawId = m.resolvedModel || (m.value && m.value !== 'default' ? m.value : null);
+            // Skip synthetic "default" entry (in `claude -p` it resolves to legacy fallback e.g. claude-sonnet-4-6)
+            // and skip overflow legacy snapshots; strip any -YYYYMMDD date suffix
+            if (m.value === 'default') continue;
+            const rawId = m.resolvedModel || m.value || null;
             const cleanId = stripDateSnapshot(rawId);
             if (cleanId && !m.overflow) models.push(cleanId);
-            if (m.value === 'default' && cleanId && !defaultModel) defaultModel = cleanId;
             if (Array.isArray(m.supportedEffortLevels)) {
               m.supportedEffortLevels.forEach((e) => efforts.push(e));
             }
