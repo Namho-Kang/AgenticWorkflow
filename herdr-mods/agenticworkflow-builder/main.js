@@ -472,6 +472,8 @@ export default class AgenticWorkflowBuilder extends View {
           };
         });
         const order = allIds.sort((a, b) => {
+          if (a === "portable" && b !== "portable") return 1;
+          if (b === "portable" && a !== "portable") return -1;
           const da = merged[a]?.detected ? 0 : 1;
           const db = merged[b]?.detected ? 0 : 1;
           if (da !== db) return da - db;

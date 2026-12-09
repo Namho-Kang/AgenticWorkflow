@@ -123,7 +123,10 @@ export default class AgenticWorkflowCanvas extends View {
     this.viewH = 680;
     this.liveCliBinary = "";
     this.runtimeBinaries = {};
+    this.runtimeProfiles = {};
+    this.runtimeOrder = [];
     this.fileMenuOpen = false;
+    this.providerMenuOpen = false;
     this.logHeight = 136;
     this.dragLogResize = null;
     this.dragScroll = null;
@@ -136,15 +139,46 @@ export default class AgenticWorkflowCanvas extends View {
 
     if (checking()) return;
 
-    // Detect host CLI binaries per runtime from env-profile.json for Live mode
-    cx.spawn(async () => {
+    // Load runtime provider catalog + host env-profile.json for Provider switcher & Live CLI binary
+    cx.spawn(async (cx) => {
       try {
-        const raw = await readTextFile(`${REPO_ROOT}/env-profile.json`);
-        const prof = JSON.parse(raw);
+        let regRuntimes = {};
+        try {
+          const regRaw = await readTextFile(`${REPO_ROOT}/spec/runtime-profiles.json`);
+          regRuntimes = JSON.parse(regRaw).runtimes || {};
+        } catch (_) {}
+        let prof = {};
+        try {
+          const raw = await readTextFile(`${REPO_ROOT}/env-profile.json`);
+          prof = JSON.parse(raw);
+        } catch (_) {}
+
+        const merged = {};
         const bins = {};
-        Object.entries(prof.runtimes || {}).forEach(([id, rt]) => {
-          if (rt?.resolvedPath || rt?.binary) bins[id] = rt.resolvedPath || rt.binary;
+        const allIds = [...new Set([...Object.keys(regRuntimes), ...Object.keys(prof.runtimes || {})])];
+        allIds.forEach((id) => {
+          const base = regRuntimes[id] || {};
+          const ov = prof.runtimes?.[id] || {};
+          const bin = ov.resolvedPath || ov.binary || null;
+          if (bin) bins[id] = bin;
+          merged[id] = {
+            id,
+            shortName: ov.shortName || base.shortName || base.name || id,
+            detected: Boolean(ov.detected),
+            binary: bin,
+          };
         });
+        const order = allIds.sort((a, b) => {
+          if (a === "portable" && b !== "portable") return 1;
+          if (b === "portable" && a !== "portable") return -1;
+          const da = merged[a]?.detected ? 0 : 1;
+          const db = merged[b]?.detected ? 0 : 1;
+          if (da !== db) return da - db;
+          return allIds.indexOf(a) - allIds.indexOf(b);
+        });
+
+        this.runtimeProfiles = merged;
+        this.runtimeOrder = order;
         this.runtimeBinaries = bins;
         const defRt = prof.runtimes?.[prof.defaultRuntime];
         if (defRt?.resolvedPath || defRt?.binary) this.liveCliBinary = defRt.resolvedPath || defRt.binary;
@@ -152,6 +186,12 @@ export default class AgenticWorkflowCanvas extends View {
           const firstWithBin = Object.values(prof.runtimes || {}).find((rt) => rt?.detected && (rt?.resolvedPath || rt?.binary));
           if (firstWithBin?.resolvedPath || firstWithBin?.binary) this.liveCliBinary = firstWithBin.resolvedPath || firstWithBin.binary;
         }
+        const cur = getOrInitSharedState();
+        if (!cur.selectedRuntime) {
+          const defaultId = prof.defaultRuntime && merged[prof.defaultRuntime] ? prof.defaultRuntime : order[0] || "claude-code";
+          updateSharedState({ selectedRuntime: defaultId });
+        }
+        cx.notify();
       } catch (_) {}
     });
 
@@ -772,6 +812,48 @@ export default class AgenticWorkflowCanvas extends View {
           )
           .child(
             h_flex().items_center().gap(5).flex_wrap()
+              // Synced Provider Dropdown (Claude Code, Antigravity, Codex, OpenCode, etc.)
+              .when((this.runtimeOrder || []).length > 0, (el) => {
+                const activeRtId = st.selectedRuntime || this.runtimeOrder[0];
+                const activeRt = this.runtimeProfiles?.[activeRtId];
+                const label = activeRt ? `${activeRt.shortName}${activeRt.detected ? " · host" : ""}` : "Provider…";
+                const trigger = h_flex().id("c-prov-btn").px(7).py(3).rounded(6).bg("#1d2027").border_1()
+                  .border_color(this.providerMenuOpen ? "#3b82f6" : "#2d323e").gap(5).items_center().text_size(10.5).text_color("#f3f4f6").cursor_pointer().flex_none()
+                  .hover((s) => s.bg("#242832"))
+                  .on_click((_, cx) => {
+                    this.providerMenuOpen = !this.providerMenuOpen;
+                    cx.notify();
+                  })
+                  .child(div().truncate().child(label))
+                  .child(div().text_size(9).text_color("#848c99").child(this.providerMenuOpen ? "▴" : "▾"));
+
+                const optEls = this.runtimeOrder.map((id, i) => {
+                  const p = this.runtimeProfiles[id];
+                  const isAct = id === activeRtId;
+                  return h_flex().id(`c-prov-opt-${i}`).px(8).py(5).rounded(5).items_center().justify_between().gap(6).text_size(10.5).cursor_pointer().flex_none()
+                    .bg(isAct ? "#3b82f62e" : "#181b22")
+                    .text_color(isAct ? "#93c5fd" : "#d1d5db")
+                    .hover((s) => s.bg("#252a36"))
+                    .on_click((_, cx) => {
+                      this.providerMenuOpen = false;
+                      updateSharedState({ selectedRuntime: id });
+                      cx.notify();
+                    })
+                    .child(div().truncate().child(`${p.shortName}${p.detected ? " · host" : ""}`))
+                    .when(isAct, (r) => r.child(div().text_size(10).text_color("#60a5fa").child("✓")));
+                });
+                const listBody = optEls.length > 9
+                  ? div().relative().w_full().h(260)
+                      .child(v_flex().id("c-prov-scroll").size_full().overflow_y_scroll().gap(1).pr(8).children(optEls))
+                      .child(Scrollbar.vertical("c-prov-scroll").absolute().inset_0())
+                  : v_flex().id("c-prov-scroll").w_full().gap(1).children(optEls);
+                const menu = div().id("c-prov-menu").min_w(170).max_w(260).mt(4).p(4).rounded(8).bg("#181b22").border_1().border_color("#3b82f688").shadow_lg()
+                  .on_mouse_down_out((_, cx) => {
+                    if (this.providerMenuOpen) { this.providerMenuOpen = false; cx.notify(); }
+                  })
+                  .child(listBody);
+                return el.child(Popup.new("c-prov-pop", trigger).anchor("top_right").when(this.providerMenuOpen, (p) => p.content(menu)));
+              })
               // TD / LR Direction Toggle (exact 1:1 with Web Studio)
               .child(
                 h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)

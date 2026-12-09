@@ -308,6 +308,97 @@ function probeClaudeLive(binPath) {
   };
 }
 
+function probeCodexLive(binPath, home) {
+  const models = [];
+  const efforts = [];
+  let defaultModel = null;
+
+  const extractFromCodexList = (list) => {
+    for (const m of list || []) {
+      if (!m || typeof m !== 'object') continue;
+      if (m.hidden === true) continue;
+      const id = m.id || m.slug || m.model;
+      if (typeof id === 'string' && id.trim()) {
+        models.push(id.trim());
+        if (m.isDefault && !defaultModel) defaultModel = id.trim();
+      }
+      const effs = m.supportedReasoningEfforts || m.supported_reasoning_levels || [];
+      for (const e of effs) {
+        const effId = typeof e === 'string' ? e : e?.reasoningEffort || e?.effort || e?.id;
+        if (effId) efforts.push(String(effId));
+      }
+    }
+  };
+
+  // 1. Live `codex app-server` JSON-RPC `initialize` + `model/list` (same protocol as Paseo)
+  if (binPath) {
+    try {
+      const rpcInput =
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'agenticworkflow', version: '0.4.0' } } }) +
+        '\n' +
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} }) +
+        '\n';
+      const out = execFileSync(binPath, ['app-server'], {
+        input: rpcInput,
+        encoding: 'utf8',
+        timeout: 6000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      for (const line of out.split(/\r?\n/)) {
+        if (!line.startsWith('{')) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 2 && msg.result) {
+            const list = Array.isArray(msg.result.data) ? msg.result.data : Array.isArray(msg.result.models) ? msg.result.models : [];
+            extractFromCodexList(list);
+            break;
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } catch {
+      // ignore if codex app-server is unavailable or times out
+    }
+  }
+
+  // 2. Fallback: Codex CLI's own local cache (`~/.codex/models_cache.json`)
+  if (models.length === 0) {
+    const cache = readJsonSafe(path.join(home, '.codex', 'models_cache.json'));
+    if (cache) {
+      const list = Array.isArray(cache.models) ? cache.models : Array.isArray(cache.data) ? cache.data : [];
+      extractFromCodexList(list);
+    }
+  }
+
+  return {
+    models: uniqueStrings(models),
+    efforts: uniqueStrings(efforts),
+    defaultModel,
+  };
+}
+
+function probeOpenCodeLive(binPath) {
+  if (!binPath) return [];
+  const models = [];
+  try {
+    const out = execFileSync(binPath, ['models'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const clean = out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+    for (const raw of clean.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || /\s/.test(line) || !line.includes('/')) continue;
+      models.push(line);
+    }
+  } catch {
+    // ignore
+  }
+  return uniqueStrings(models);
+}
+
 function probeAgyLive(binPath) {
   if (!binPath) return { models: [], efforts: [], agents: [] };
   const models = [];
@@ -537,6 +628,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
+    const codexLive = probeCodexLive(resolvedPath, home);
     const tomlModels = [];
     let defaultModel = null;
     for (const cp of [path.join(projectDir, '.codex', 'config.toml'), path.join(home, '.codex', 'config.toml')]) {
@@ -562,8 +654,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: defaultModel || base.defaultModel || 'gpt-5.6-sol',
-      models: uniqueStrings([...tomlModels, ...agentModels, ...(base.models || [])]),
+      defaultModel: defaultModel || codexLive.defaultModel || base.defaultModel || 'gpt-5.6-sol',
+      models: uniqueStrings([...codexLive.models, ...tomlModels, ...agentModels, ...(codexLive.models.length === 0 ? base.models || [] : [])]),
+      efforts: codexLive.efforts.length > 0 ? codexLive.efforts : undefined,
       agents: uniqueStrings(agentNames),
     };
   }
@@ -614,7 +707,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
-    const ocModels = [];
+    const ocLiveModels = probeOpenCodeLive(resolvedPath);
+    const ocModels = [...ocLiveModels];
     const ocAgents = [];
     let defaultModel = null;
     for (const cp of [
@@ -743,12 +837,12 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     };
   }
 
-  // 8. Portable (aggregates local Ollama models + all discovered agents)
+  // 8. Portable (generic fallback; not a host-installed CLI)
   {
     const base = baseRegistry.runtimes?.portable || {};
     const allAgents = uniqueStrings(Object.values(runtimes).flatMap((r) => r.agents || []));
     runtimes.portable = {
-      detected: true,
+      detected: false,
       binary: null,
       defaultModel: base.defaultModel || 'claude-sonnet',
       models: uniqueStrings([...ollamaPrefixed, ...(base.models || [])]),
