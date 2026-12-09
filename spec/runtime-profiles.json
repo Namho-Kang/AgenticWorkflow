@@ -50,9 +50,6 @@
       "defaultModel": "sonnet",
       "defaultEffort": "medium",
       "models": [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
         "opus",
         "sonnet",
         "haiku",

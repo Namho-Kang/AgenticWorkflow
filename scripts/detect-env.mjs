@@ -205,32 +205,6 @@ function probeClaudeAuth(binPath) {
   }
 }
 
-function parseSemverTuple(versionStr) {
-  const m = String(versionStr || '').match(/(\d+)\.(\d+)\.(\d+)/);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-
-function semverGte(versionStr, minStr) {
-  const a = parseSemverTuple(versionStr);
-  const b = parseSemverTuple(minStr);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return true;
-}
-
-function getClaudeManifestModelsForVersion(versionStr) {
-  // Primary non-legacy models available in Claude Code CLI by minimum CLI version
-  const manifest = [
-    { id: 'claude-opus-5-5', minVersion: '2.1.280' },
-    { id: 'claude-sonnet-5-5', minVersion: '2.1.280' },
-    { id: 'claude-haiku-5-5', minVersion: '2.1.280' },
-    { id: 'claude-fable-5-2', minVersion: '2.1.320' },
-  ];
-  return manifest.filter((m) => semverGte(versionStr, m.minVersion)).map((m) => m.id);
-}
-
 function probeClaudeLive(binPath) {
   if (!binPath) return { models: [], efforts: [], defaultModel: null };
   const models = [];
@@ -501,16 +475,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       path.join(projectDir, '.claude', 'agents'),
       path.join(home, '.claude', 'agents'),
     ]);
-    const versionModels = getClaudeManifestModelsForVersion(version);
     const detected = Boolean(resolvedPath);
     const ready = detected && (auth ? auth.loggedIn : true);
     if (detected) detectedRuntimes.push('claude-code');
-    const resolvedDefault =
-      defaultModel === 'opus' && versionModels.includes('claude-opus-5-5')
-        ? 'claude-opus-5-5'
-        : defaultModel === 'sonnet' && versionModels.includes('claude-sonnet-5-5')
-        ? 'claude-sonnet-5-5'
-        : defaultModel || versionModels[0] || claudeLive.defaultModel || base.defaultModel || 'sonnet';
     runtimes['claude-code'] = {
       detected,
       ready,
@@ -518,8 +485,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       auth,
-      defaultModel: resolvedDefault,
-      models: uniqueStrings([...versionModels, ...claudeLive.models, ...configuredModels, ...mdScan.models, ...(base.models || [])]),
+      defaultModel: defaultModel || claudeLive.defaultModel || base.defaultModel || 'sonnet',
+      models: uniqueStrings([...configuredModels, ...claudeLive.models, ...mdScan.models, ...(base.models || [])]),
       efforts: claudeLive.efforts.length > 0 ? claudeLive.efforts : undefined,
       agents: mdScan.agents,
     };
