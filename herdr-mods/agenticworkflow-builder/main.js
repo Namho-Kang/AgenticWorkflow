@@ -1340,8 +1340,50 @@ export default class AgenticWorkflowBuilder extends View {
             // [2..] Direct step rows (cardRow + betweenRow) so ScrollHandle.scroll_to_item(2 + idx*2) scrolls to the exact top of any step!
             .children(
               (() => {
-                // Compute right-gutter retry loops & left-gutter skip/bypass arrows (exact 1:1 match to index.html drawVisualBuilderLoopArrows)
+                // Compute right-gutter retry loops & left-gutter true transitive-path skip/bypass arrows
+                // (exact 1:1 match to index.html drawVisualBuilderLoopArrows & computeWorkflowStepRanks)
                 const stepIdxMap = new Map(steps.map((s, i) => [s.id, i]));
+                const forwardAdj = new Map(steps.map((s) => [s.id, new Set()]));
+                steps.forEach((s, idx) => {
+                  getEdges(s.transitions?.on_pass).forEach((pe) => {
+                    if (!pe) return;
+                    if (Array.isArray(pe.parallel) && pe.parallel.length >= 2) {
+                      pe.parallel.forEach((tid) => {
+                        if (stepIdxMap.has(tid)) forwardAdj.get(s.id).add(tid);
+                      });
+                    } else if (pe.goto && stepIdxMap.has(pe.goto)) {
+                      const dIdx = stepIdxMap.get(pe.goto);
+                      if (dIdx > idx) forwardAdj.get(s.id).add(pe.goto);
+                    }
+                  });
+                });
+                const canReach = (start, target, blockedEdge = null) => {
+                  const visited = new Set([start]);
+                  const queue = [start];
+                  while (queue.length > 0) {
+                    const cur = queue.shift();
+                    for (const nxt of forwardAdj.get(cur) || []) {
+                      if (blockedEdge && cur === blockedEdge[0] && nxt === blockedEdge[1]) continue;
+                      if (nxt === target) return true;
+                      if (!visited.has(nxt)) {
+                        visited.add(nxt);
+                        queue.push(nxt);
+                      }
+                    }
+                  }
+                  return false;
+                };
+                const isTrueBypass = (srcId, dstId) => {
+                  if (!canReach(srcId, dstId, [srcId, dstId])) return false;
+                  return steps.some(
+                    (mid) =>
+                      mid.id !== srcId &&
+                      mid.id !== dstId &&
+                      canReach(srcId, mid.id, [srcId, dstId]) &&
+                      canReach(mid.id, dstId, [srcId, dstId])
+                  );
+                };
+
                 const builderLoops = [];
                 const builderSkips = [];
                 steps.forEach((s, srcIdx) => {
@@ -1355,7 +1397,9 @@ export default class AgenticWorkflowBuilder extends View {
                   getEdges(s.transitions?.on_pass).forEach((pe) => {
                     if (!pe?.goto || TERMINAL_STATES.has(pe.goto)) return;
                     const dstIdx = stepIdxMap.get(pe.goto);
-                    if (typeof dstIdx === "number" && dstIdx > srcIdx + 1) {
+                    if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+                      builderLoops.push({ srcIdx, dstIdx, max: pe.bounds?.max ?? 1 });
+                    } else if (typeof dstIdx === "number" && isTrueBypass(s.id, pe.goto)) {
                       builderSkips.push({ srcIdx, dstIdx });
                     }
                   });
