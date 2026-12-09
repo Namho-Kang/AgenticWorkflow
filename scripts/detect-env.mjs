@@ -205,6 +205,48 @@ function probeClaudeAuth(binPath) {
   }
 }
 
+function probeClaudeLive(binPath) {
+  if (!binPath) return { models: [], efforts: [], defaultModel: null };
+  const models = [];
+  const efforts = [];
+  let defaultModel = null;
+  try {
+    const initMsg = '{"type":"control_request","request_id":"init1","request":{"subtype":"initialize"}}\n';
+    const out = execFileSync(binPath, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'], {
+      input: initMsg,
+      encoding: 'utf8',
+      timeout: 6000,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    for (const line of out.split(/\r?\n/)) {
+      if (!line.startsWith('{')) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'control_response' && msg.response?.response?.models) {
+          for (const m of msg.response.response.models) {
+            const concreteId = m.resolvedModel || (m.value && m.value !== 'default' ? m.value : null);
+            if (concreteId) models.push(concreteId);
+            if (m.value === 'default' && concreteId && !defaultModel) defaultModel = concreteId;
+            if (Array.isArray(m.supportedEffortLevels)) {
+              m.supportedEffortLevels.forEach((e) => efforts.push(e));
+            }
+          }
+          break;
+        }
+      } catch {
+        // ignore malformed line
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    models: uniqueStrings(models),
+    efforts: uniqueStrings(efforts),
+    defaultModel,
+  };
+}
+
 function probeAgyLive(binPath) {
   if (!binPath) return { models: [], efforts: [], agents: [] };
   const models = [];
@@ -382,6 +424,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
     const auth = probeClaudeAuth(resolvedPath);
+    const claudeLive = probeClaudeLive(resolvedPath);
     const settingsPaths = [
       path.join(projectDir, '.claude', 'settings.local.json'),
       path.join(projectDir, '.claude', 'settings.json'),
@@ -418,8 +461,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       auth,
-      defaultModel: defaultModel || base.defaultModel || 'sonnet',
-      models: uniqueStrings([...configuredModels, ...mdScan.models, ...(base.models || [])]),
+      defaultModel: claudeLive.defaultModel || defaultModel || base.defaultModel || 'sonnet',
+      models: uniqueStrings([...claudeLive.models, ...configuredModels, ...mdScan.models, ...(base.models || [])]),
+      efforts: claudeLive.efforts.length > 0 ? claudeLive.efforts : undefined,
       agents: mdScan.agents,
     };
   }
