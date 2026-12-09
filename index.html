@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
-  <meta name="description" content="AgenticWorkflow v0.4 Studio — visual workflow builder, YAML validator, multi-engine UML diagrams, and runtime protocol installer." />
-  <title>AgenticWorkflow v0.4 Studio — Visual Builder, Multi-UML &amp; Runtime Installer</title>
+  <meta name="description" content="AgenticWorkflow Studio — visual workflow builder, YAML validator, multi-engine UML diagrams, and runtime protocol installer." />
+  <title>AgenticWorkflow Studio — Visual Builder, Multi-UML &amp; Runtime Installer</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
@@ -809,7 +809,6 @@
       </div>
       <div class="flex items-baseline gap-1.5 min-w-0 shrink-0">
         <h1 class="text-[15px] font-bold tracking-[-0.025em] truncate" style="color: var(--ink);">AgenticWorkflow</h1>
-        <span class="hidden sm:inline font-mono text-[11px] font-medium px-1.5 py-0.5 rounded-full shrink-0" style="background-color: var(--panel-subtle); color: var(--muted);">v0.4</span>
       </div>
 
       <span class="hidden md:inline-block w-px h-5 mx-0.5 shrink-0" style="background-color: var(--line);"></span>
@@ -876,7 +875,7 @@
   <div id="diagnostic-drawer" class="st-bar hidden border-b px-4 py-3 text-xs shrink-0 max-h-48 overflow-y-auto z-20">
     <div class="max-w-7xl mx-auto flex items-start justify-between gap-3">
       <div class="space-y-1.5 flex-1 min-w-0">
-        <div class="font-semibold" style="color: var(--ink);">Workflow diagnostics (v0.4)</div>
+        <div class="font-semibold" style="color: var(--ink);">Workflow diagnostics</div>
         <ul id="diagnostic-list" class="space-y-1.5 font-mono text-[11.5px] break-words"></ul>
       </div>
       <button id="btn-close-diagnostics" type="button" aria-label="Close diagnostics" class="st-btn p-1 shrink-0">
@@ -1082,6 +1081,8 @@
 
   <script>
     const TERMINAL_STATES = new Set(['END', 'ABORT', 'HUMAN_ESCALATION']);
+    const SPEC_VERSION_PATTERN = /^\d+\.\d+$/;
+    let SPEC_VERSION = '0.4';
 
     const PRESETS = {
       "dev-review-test-loop": `# yaml-language-server: $schema=./spec/workflow.schema.json
@@ -1447,7 +1448,6 @@ steps:
     };
 
     const FALLBACK_RUNTIME_REGISTRY = {
-      schemaVersion: '0.4',
       standardEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       runtimes: {
         portable: {
@@ -1463,7 +1463,7 @@ steps:
           effortFallbackMap: { ultracode: 'xhigh' },
           modelTierMap: { fast: 'claude-haiku', balanced: 'claude-sonnet', reasoning: 'claude-opus' },
           modelAliasMap: {},
-          install: { strategy: 'portable', summary: '.workflows/<workflow-id>.v0.4.yaml', workflowPath: '.workflows/{workflowId}.v0.4.yaml' },
+          install: { strategy: 'portable', summary: '.workflows/<workflow-id>.yaml', workflowPath: '.workflows/{workflowId}.yaml' },
         },
         'claude-code': {
           id: 'claude-code',
@@ -1481,7 +1481,7 @@ steps:
           effortFallbackMap: { none: 'low', minimal: 'low' },
           modelTierMap: { fast: 'haiku', balanced: 'sonnet', reasoning: 'opus' },
           modelAliasMap: { 'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-haiku': 'haiku', 'gpt-5.6-sol': 'opus', 'gpt-5.2-codex': 'sonnet', 'gemini-2.5-pro': 'opus', 'gemini-2.5-flash': 'haiku', 'grok-4': 'opus' },
-          install: { strategy: 'claude-code', summary: '.workflows/<id>.v0.4.yaml + CLAUDE.md', workflowPath: '.workflows/{workflowId}.v0.4.yaml', entrypointFile: 'CLAUDE.md' },
+          install: { strategy: 'claude-code', summary: '.workflows/<id>.yaml + CLAUDE.md', workflowPath: '.workflows/{workflowId}.yaml', entrypointFile: 'CLAUDE.md' },
         },
         codex: {
           id: 'codex',
@@ -1496,7 +1496,7 @@ steps:
           effortFallbackMap: { max: 'xhigh', ultracode: 'xhigh' },
           modelTierMap: { fast: 'gpt-5.6-terra', balanced: 'gpt-5.2-codex', reasoning: 'gpt-5.6-sol' },
           modelAliasMap: { 'claude-opus': 'gpt-5.6-sol', opus: 'gpt-5.6-sol', 'claude-sonnet': 'gpt-5.2-codex', sonnet: 'gpt-5.2-codex', 'claude-haiku': 'gpt-5.6-terra', haiku: 'gpt-5.6-terra' },
-          install: { strategy: 'codex', summary: '.workflows/<id>.v0.4.yaml + AGENTS.md', workflowPath: '.workflows/{workflowId}.v0.4.yaml', entrypointFile: 'AGENTS.md' },
+          install: { strategy: 'codex', summary: '.workflows/<id>.yaml + AGENTS.md', workflowPath: '.workflows/{workflowId}.yaml', entrypointFile: 'AGENTS.md' },
         },
         antigravity: {
           id: 'antigravity',
@@ -1511,7 +1511,7 @@ steps:
           effortFallbackMap: { none: 'low', minimal: 'low', xhigh: 'high', max: 'high', ultracode: 'high' },
           modelTierMap: { fast: 'gemini-4-hydrogen', balanced: 'gemini-4-neon', reasoning: 'claude-opus-5.5' },
           modelAliasMap: { 'claude-opus': 'claude-opus-5.5', opus: 'claude-opus-5.5', 'claude-sonnet': 'claude-sonnet-5.5', sonnet: 'claude-sonnet-5.5', 'claude-haiku': 'gemini-4-hydrogen', haiku: 'gemini-4-hydrogen' },
-          install: { strategy: 'antigravity', summary: '.agents/skills/<id>/SKILL.md + references/workflow.v0.4.yaml', workflowPath: '.agents/skills/{workflowId}/references/workflow.v0.4.yaml', skillDir: '.agents/skills/{workflowId}', entrypointFile: '.agents/skills/{workflowId}/SKILL.md' },
+          install: { strategy: 'antigravity', summary: '.agents/skills/<id>/SKILL.md + references/workflow.yaml', workflowPath: '.agents/skills/{workflowId}/references/workflow.yaml', skillDir: '.agents/skills/{workflowId}', entrypointFile: '.agents/skills/{workflowId}/SKILL.md' },
         },
         opencode: {
           id: 'opencode',
@@ -1526,7 +1526,7 @@ steps:
           effortFallbackMap: { none: 'low', minimal: 'low', ultracode: 'xhigh' },
           modelTierMap: { fast: 'anthropic/claude-haiku', balanced: 'anthropic/claude-sonnet', reasoning: 'anthropic/claude-opus' },
           modelAliasMap: { 'claude-opus': 'anthropic/claude-opus', opus: 'anthropic/claude-opus', 'claude-sonnet': 'anthropic/claude-sonnet', sonnet: 'anthropic/claude-sonnet', 'claude-haiku': 'anthropic/claude-haiku', haiku: 'anthropic/claude-haiku' },
-          install: { strategy: 'opencode', summary: '.workflows/<id>.v0.4.yaml + AGENTS.md', workflowPath: '.workflows/{workflowId}.v0.4.yaml', entrypointFile: 'AGENTS.md' },
+          install: { strategy: 'opencode', summary: '.workflows/<id>.yaml + AGENTS.md', workflowPath: '.workflows/{workflowId}.yaml', entrypointFile: 'AGENTS.md' },
         },
         hermes: {
           id: 'hermes',
@@ -1541,7 +1541,7 @@ steps:
           effortFallbackMap: { minimal: 'low', ultracode: 'xhigh' },
           modelTierMap: { fast: 'claude-haiku', balanced: 'claude-sonnet', reasoning: 'claude-opus' },
           modelAliasMap: {},
-          install: { strategy: 'hermes', summary: '.workflows/<id>.v0.4.yaml + .hermes/skills/<id>/SKILL.md + .hermes/workflow-profile.yaml', workflowPath: '.workflows/{workflowId}.v0.4.yaml', skillDir: '.hermes/skills/{workflowId}', configPath: '.hermes/workflow-profile.yaml' },
+          install: { strategy: 'hermes', summary: '.workflows/<id>.yaml + .hermes/skills/<id>/SKILL.md + .hermes/workflow-profile.yaml', workflowPath: '.workflows/{workflowId}.yaml', skillDir: '.hermes/skills/{workflowId}', configPath: '.hermes/workflow-profile.yaml' },
         },
         kiro: {
           id: 'kiro',
@@ -1558,13 +1558,13 @@ steps:
           effortFallbackMap: { none: 'low', minimal: 'low', ultracode: 'xhigh' },
           modelTierMap: { fast: 'claude-haiku-5.5', balanced: 'claude-sonnet-5.5', reasoning: 'claude-opus-5.5' },
           modelAliasMap: { opus: 'claude-opus-5.5', 'claude-opus': 'claude-opus-5.5', sonnet: 'claude-sonnet-5.5', 'claude-sonnet': 'claude-sonnet-5.5', haiku: 'claude-haiku-5.5', 'claude-haiku': 'claude-haiku-5.5' },
-          install: { strategy: 'kiro', summary: '.workflows/<id>.v0.4.yaml + .kiro/steering/<id>.md', workflowPath: '.workflows/{workflowId}.v0.4.yaml', steeringPath: '.kiro/steering/{workflowId}.md' },
+          install: { strategy: 'kiro', summary: '.workflows/<id>.yaml + .kiro/steering/<id>.md', workflowPath: '.workflows/{workflowId}.yaml', steeringPath: '.kiro/steering/{workflowId}.md' },
         },
         openbot: {
           id: 'openbot',
           name: 'Openbot',
           shortName: 'Openbot',
-          description: 'Openbot harness using .workflows/<id>.v0.4.yaml and a portable adapter profile.',
+          description: 'Openbot harness using .workflows/<id>.yaml and a portable adapter profile.',
           defaultModel: 'balanced',
           defaultEffort: 'medium',
           models: ['fast', 'balanced', 'reasoning', 'claude-sonnet', 'gpt-5'],
@@ -1573,7 +1573,7 @@ steps:
           effortFallbackMap: { minimal: 'low', ultracode: 'xhigh' },
           modelTierMap: { fast: 'fast', balanced: 'balanced', reasoning: 'reasoning' },
           modelAliasMap: {},
-          install: { strategy: 'bot-adapter', summary: '.workflows/<id>.v0.4.yaml + .openbot/workflows/<id>.adapter.yaml', workflowPath: '.workflows/{workflowId}.v0.4.yaml', adapterPath: '.openbot/workflows/{workflowId}.adapter.yaml' },
+          install: { strategy: 'bot-adapter', summary: '.workflows/<id>.yaml + .openbot/workflows/<id>.adapter.yaml', workflowPath: '.workflows/{workflowId}.yaml', adapterPath: '.openbot/workflows/{workflowId}.adapter.yaml' },
         },
         grokbot: {
           id: 'grokbot',
@@ -1588,7 +1588,7 @@ steps:
           effortFallbackMap: { none: 'low', minimal: 'low', max: 'xhigh', ultracode: 'xhigh' },
           modelTierMap: { fast: 'grok-3-mini', balanced: 'grok-4-fast', reasoning: 'grok-4' },
           modelAliasMap: { 'claude-opus': 'grok-4', opus: 'grok-4', 'claude-sonnet': 'grok-4-fast', sonnet: 'grok-4-fast', 'claude-haiku': 'grok-3-mini', haiku: 'grok-3-mini' },
-          install: { strategy: 'bot-adapter', summary: '.workflows/<id>.v0.4.yaml + .grokbot/workflows/<id>.adapter.yaml', workflowPath: '.workflows/{workflowId}.v0.4.yaml', adapterPath: '.grokbot/workflows/{workflowId}.adapter.yaml' },
+          install: { strategy: 'bot-adapter', summary: '.workflows/<id>.yaml + .grokbot/workflows/<id>.adapter.yaml', workflowPath: '.workflows/{workflowId}.yaml', adapterPath: '.grokbot/workflows/{workflowId}.adapter.yaml' },
         },
       },
     };
@@ -2083,8 +2083,8 @@ steps:
         return diagnostics;
       }
 
-      if (doc.specVersion !== '0.4') {
-        diagnostics.push({ severity: 'error', path: 'specVersion', message: `Expected specVersion "0.4", got "${doc.specVersion ?? 'missing'}".` });
+      if (!SPEC_VERSION_PATTERN.test(String(doc.specVersion ?? ''))) {
+        diagnostics.push({ severity: 'error', path: 'specVersion', message: `Expected semantic specVersion (e.g. "${SPEC_VERSION}"), got "${doc.specVersion ?? 'missing'}".` });
       }
       if (doc.kind !== 'AgenticWorkflow') {
         diagnostics.push({ severity: 'error', path: 'kind', message: `Expected kind "AgenticWorkflow", got "${doc.kind ?? 'missing'}".` });
@@ -4980,7 +4980,7 @@ steps:
     function insertStepAt(insertIndex) {
       if (!state.currentWorkflow || typeof state.currentWorkflow !== 'object') {
         state.currentWorkflow = {
-          specVersion: '0.4',
+          specVersion: SPEC_VERSION,
           kind: 'AgenticWorkflow',
           metadata: { id: 'custom-workflow', name: 'Custom Workflow' },
           steps: [],
@@ -6910,7 +6910,7 @@ steps:
                 isSubworkflow
                   ? `<div class="p-2.5 rounded-[10px] space-y-1.5" style="background-color: var(--panel-subtle);">
                       <label class="block text-[11.5px] font-semibold" style="color: var(--ink);">Workflow to call</label>
-                      <input type="text" data-step-idx="${idx}" value="${escapeHtml(step.uses || '')}" class="vb-uses-path st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" style="background-color: var(--panel);" placeholder="./workflows/qa-pipeline.v0.4.yaml" />
+                      <input type="text" data-step-idx="${idx}" value="${escapeHtml(step.uses || '')}" class="vb-uses-path st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" style="background-color: var(--panel);" placeholder="./workflows/qa-pipeline.yaml" />
                       <div class="text-[10.5px]" style="color: var(--muted);">Reuses another AgenticWorkflow YAML file or workflow ID as a single step.</div>
                     </div>`
                   : ''
@@ -8423,7 +8423,7 @@ steps:
       }
 
       if (diagnostics.length === 0) {
-        el.diagnosticList.innerHTML = `<li style="color: var(--ok);">✓ Passed all v0.4 schema &amp; semantic graph checks (edge bounds, inject slots, producer outputs).</li>`;
+        el.diagnosticList.innerHTML = `<li style="color: var(--ok);">✓ Passed all schema &amp; semantic graph checks (edge bounds, inject slots, producer outputs).</li>`;
       } else {
         el.diagnosticList.innerHTML = diagnostics
           .map((d) => {
@@ -8963,7 +8963,7 @@ steps:
     function startBlankWorkflow({ focusName = true, toastMsg = 'Started a new blank workflow' } = {}) {
       const profile = getActiveRuntimeProfile();
       state.currentWorkflow = {
-        specVersion: '0.4',
+        specVersion: SPEC_VERSION,
         kind: 'AgenticWorkflow',
         metadata: {
           id: 'new-workflow',
@@ -9127,10 +9127,10 @@ steps:
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${id}.v0.4.yaml`;
+      a.download = `${id}.yaml`;
       a.click();
       URL.revokeObjectURL(url);
-      showToast(`Downloaded ${id}.v0.4.yaml`);
+      showToast(`Downloaded ${id}.yaml`);
     });
 
     el.validationBadge.addEventListener('click', () => {
@@ -9206,7 +9206,7 @@ steps:
               modelTierMap: override.modelTierMap || {},
               modelAliasMap: override.modelAliasMap || {},
               detected: override.detected !== undefined ? Boolean(override.detected) : true,
-              install: override.install || { strategy: 'portable', summary: '.workflows/<workflow-id>.v0.4.yaml', workflowPath: '.workflows/{workflowId}.v0.4.yaml' },
+              install: override.install || { strategy: 'portable', summary: '.workflows/<workflow-id>.yaml', workflowPath: '.workflows/{workflowId}.yaml' },
             };
           }
         });
@@ -9414,11 +9414,11 @@ steps:
         });
       } else if (strategy === 'antigravity') {
         const skillDir = profile.install.skillDir.replace(/\{workflowId\}/g, wfId);
-        const stepDetails = buildStepContractsMd('references/workflow.v0.4.yaml');
+        const stepDetails = buildStepContractsMd('references/workflow.yaml');
         files.push({
           path: `${skillDir}/SKILL.md`,
           mode: 'write',
-          content: ['---', `name: ${wfId}`, `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgenticWorkflow v0.4 pipeline.`)}`, '---', '', overviewMd, '', '## Step Contracts', '', stepDetails, ''].join('\n'),
+          content: ['---', `name: ${wfId}`, `description: ${escapeYamlScalar(doc.metadata?.description || `Executes the ${wfName} AgenticWorkflow pipeline.`)}`, '---', '', overviewMd, '', '## Step Contracts', '', stepDetails, ''].join('\n'),
         });
       } else if (strategy === 'hermes') {
         const skillDir = profile.install.skillDir.replace(/\{workflowId\}/g, wfId);
@@ -9442,7 +9442,7 @@ steps:
           path: adapterPath,
           mode: 'write',
           content: [
-            `# ${profile.name} adapter generated from AgenticWorkflow v0.4`,
+            `# ${profile.name} adapter generated from AgenticWorkflow`,
             `runtime: ${profile.id}`,
             `workflow: ${workflowPath}`,
             `workflowId: ${wfId}`,
@@ -9467,7 +9467,7 @@ steps:
         '#!/usr/bin/env bash',
         'set -euo pipefail',
         '',
-        `# AgenticWorkflow v0.4 Installer for ${profile.name} (${profile.id})`,
+        `# AgenticWorkflow Installer for ${profile.name} (${profile.id})`,
         `# Workflow: ${plan.wfName} (${plan.wfId})`,
         '',
       ];
@@ -9621,7 +9621,7 @@ steps:
       const lines = [];
       const rootItems = ['header', ...(variables.length > 0 ? ['variables_bar'] : []), ...layers.map((_, i) => `stage_${i + 1}`)];
       lines.push(`root = Stack([${rootItems.join(', ')}])`);
-      lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow v0.4 · ${wfId}`)})`);
+      lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow · ${wfId}`)})`);
       if (variables.length > 0) {
         lines.push(`variables_bar = Row([${variables.map((v) => `var_${v}`).join(', ')}])`);
         variables.forEach((v) => lines.push(`var_${v} = VariableInput(${q(v)}, ${q(`Enter {${v}}`)})`));
@@ -9657,7 +9657,7 @@ steps:
       return {
         $schema: 'http://json-schema.org/draft-07/schema#',
         id: `agenticworkflow-${wfId}`,
-        version: doc?.metadata?.version || '0.4.0',
+        version: doc?.metadata?.version || `${SPEC_VERSION}.0`,
         root: 'Stack',
         components: {
           Stack: { props: ['children'], description: 'Vertical layout container for sequential workflow stages.' },
@@ -9699,7 +9699,7 @@ steps:
           .join('');
         descEl.textContent = 'Google A2UI declarative protocol (createSurface + updateComponents + updateDataModel). Parallel workflow tracks map to Row containers; variables map to TextField; Manual & Human Approval actions map to @call buttons.';
         previewEl.textContent = content;
-        cliEl.textContent = `node scripts/export-ui.mjs --format ${isJsonl ? 'a2ui-jsonl' : 'a2ui'} --workflow ./${wfId}.v0.4.yaml --out ./${filename}`;
+        cliEl.textContent = `node scripts/export-ui.mjs --format ${isJsonl ? 'a2ui-jsonl' : 'a2ui'} --workflow ./${wfId}.yaml --out ./${filename}`;
       } else if (activeExportTab === 'openui') {
         if (activeUiSubTab !== 'openui-lang' && activeUiSubTab !== 'openui-spec') activeUiSubTab = 'openui-lang';
         const isSpec = activeUiSubTab === 'openui-spec';
@@ -9715,7 +9715,7 @@ steps:
           .join('');
         descEl.textContent = 'Thesys OpenUI Lang + LibrarySpec JSON schema for @openuidev/lang-core streaming renderers. Parallel tracks map to Row([...]), variables to VariableInput, and interactive controls to @Run actions.';
         previewEl.textContent = content;
-        cliEl.textContent = `node scripts/export-ui.mjs --format ${isSpec ? 'openui-spec' : 'openui'} --workflow ./${wfId}.v0.4.yaml --out ./${filename}`;
+        cliEl.textContent = `node scripts/export-ui.mjs --format ${isSpec ? 'openui-spec' : 'openui'} --workflow ./${wfId}.yaml --out ./${filename}`;
       }
 
       subTabsEl.querySelectorAll('.ui-sub-btn').forEach((btn) => {
@@ -9830,10 +9830,10 @@ steps:
 
       el.installCliCmd.textContent = [
         `# 1. Preview mapping & files without writing`,
-        `node scripts/install-workflow.mjs --runtime ${profile.id} --workflow ./${plan.wfId}.v0.4.yaml --dry-run`,
+        `node scripts/install-workflow.mjs --runtime ${profile.id} --workflow ./${plan.wfId}.yaml --dry-run`,
         '',
         `# 2. Install into current project directory`,
-        `node scripts/install-workflow.mjs --runtime ${profile.id} --workflow ./${plan.wfId}.v0.4.yaml --target .`,
+        `node scripts/install-workflow.mjs --runtime ${profile.id} --workflow ./${plan.wfId}.yaml --target .`,
       ].join('\n');
     }
 
@@ -10359,7 +10359,7 @@ steps:
           } catch (_) {
             return;
           }
-          if (!ev || ev.protocolVersion !== '0.4') return;
+          if (!ev || !SPEC_VERSION_PATTERN.test(String(ev.protocolVersion ?? ''))) return;
           // Ignore self-emitted studio events when local runner is already driving UI
           if (ev.runId === 'studio' && state.runState.status === 'running') return;
           state.runState.externalRunId = ev.runId;
@@ -10489,8 +10489,18 @@ steps:
       updateDiagramDirectionVisibility();
       loadPreset('dev-review-test-loop');
 
-      // 1. Load latest static base registry (spec/runtime-profiles.json)
+      // 1. Load latest static base registry (spec/runtime-profiles.json) & spec version (spec/workflow.schema.json)
       if (window.location.protocol !== 'file:') {
+        try {
+          const schemaRes = await fetch('./spec/workflow.schema.json');
+          if (schemaRes.ok) {
+            const schemaData = await schemaRes.json();
+            const ver = schemaData?.properties?.specVersion?.default || schemaData?.properties?.specVersion?.const;
+            if (typeof ver === 'string' && SPEC_VERSION_PATTERN.test(ver)) {
+              SPEC_VERSION = ver;
+            }
+          }
+        } catch (_) {}
         try {
           const res = await fetch('./spec/runtime-profiles.json');
           if (res.ok) {

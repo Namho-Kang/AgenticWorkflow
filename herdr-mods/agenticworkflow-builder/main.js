@@ -14,7 +14,7 @@ import {
   checking,
 } from "herdr";
 
-import { REPO_ROOT, NODE_BIN } from "./config.js";
+import { REPO_ROOT, NODE_BIN, SPEC_VERSION } from "./config.js";
 
 const STATE_KEY = "agenticworkflow.state";
 
@@ -160,7 +160,7 @@ function validateDoc(doc) {
 function serializeYaml(doc) {
   const esc = (s) => JSON.stringify(String(s ?? ""));
   const out = [];
-  out.push(`specVersion: "0.4"`);
+  out.push(`specVersion: ${JSON.stringify(doc.specVersion || SPEC_VERSION)}`);
   out.push(`kind: AgenticWorkflow`);
   out.push(`metadata:`);
   out.push(`  id: ${doc.metadata?.id || "workflow"}`);
@@ -613,7 +613,7 @@ export default class AgenticWorkflowBuilder extends View {
 
   async importYaml(cx) {
     if (checking()) return;
-    const picked = await pickFiles({ prompt: "Import AgenticWorkflow v0.4 YAML", multiple: false });
+    const picked = await pickFiles({ prompt: "Import AgenticWorkflow YAML", multiple: false });
     const fp = Array.isArray(picked) ? picked[0] : null;
     if (!fp) return;
     await this.openWorkflowByPath(fp, cx);
@@ -635,7 +635,7 @@ export default class AgenticWorkflowBuilder extends View {
 
   newBlankWorkflow(cx) {
     const doc = {
-      specVersion: "0.4",
+      specVersion: SPEC_VERSION,
       kind: "AgenticWorkflow",
       orchestration: "orchestrator",
       metadata: { id: "new-workflow", name: "Untitled Workflow", version: "0.1.0" },
@@ -970,7 +970,7 @@ export default class AgenticWorkflowBuilder extends View {
       baseDir = baseDir.replace(/\/+$/, "");
       const saveDir = baseDir.endsWith("/.agenticWorkflows") ? baseDir : `${baseDir}/.agenticWorkflows`;
       const slug = slugify(doc.metadata?.id || doc.metadata?.name || "workflow").replace(/_/g, "-");
-      targetPath = `${saveDir}/${slug}.v0.4.yaml`;
+      targetPath = `${saveDir}/${slug}.yaml`;
     }
     try {
       const yamlText = serializeYaml(doc);
@@ -1268,7 +1268,7 @@ export default class AgenticWorkflowBuilder extends View {
               fileOpts.length > 0
                 ? this.dropdown("b-wf-file", curPath, fileOpts, (val, cx) => cx.spawn((cx) => this.openWorkflowByPath(val, cx, { folder: curFolder, files })), { placeholder: curFileName || "Select workflow…", minW: 190, anchor: "top_right" })
                 : div().px(7).py(3).rounded(6).bg("#16181d").border_1().border_color(t.border).text_size(10.5).text_color(curFileName ? "#f3f4f6" : "#64748b").flex_none()
-                    .child(curFileName || `${slugify(doc.metadata?.id || doc.metadata?.name || "workflow").replace(/_/g, "-")}.v0.4.yaml`)
+                    .child(curFileName || `${slugify(doc.metadata?.id || doc.metadata?.name || "workflow").replace(/_/g, "-")}.yaml`)
             );
         })()
       )
@@ -1862,7 +1862,7 @@ export default class AgenticWorkflowBuilder extends View {
                           box.child(
                             v_flex().gap(4).p(8).rounded(8).bg("#0f1116")
                               .child(this.sectionLabel("Workflow to call"))
-                              .child(this.inlineField(`uses-${step.id}`, "uses", step.id, 0, step.uses || "", "./workflows/qa-pipeline.v0.4.yaml"))
+                              .child(this.inlineField(`uses-${step.id}`, "uses", step.id, 0, step.uses || "", "./workflows/qa-pipeline.yaml"))
                           )
                         )
                         // 1. Start trigger

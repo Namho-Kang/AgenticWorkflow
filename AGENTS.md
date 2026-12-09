@@ -4,7 +4,7 @@ Instructions for AI coding agents entering this repository.
 
 ## Overview
 
-AgenticWorkflow v0.4 is a zero-dependency YAML workflow specification, browser studio (`index.html`), CLI validator/installer, and two universal agent skills (`skills/agenticworkflow-author/SKILL.md` for creating/editing YAML and `skills/agenticworkflow-runner/SKILL.md` for executing it).
+AgenticWorkflow is a zero-dependency YAML workflow specification, browser studio (`index.html`), CLI validator/installer, and two universal agent skills (`skills/agenticworkflow-author/SKILL.md` for creating/editing YAML and `skills/agenticworkflow-runner/SKILL.md` for executing it).
 
 All Node.js scripts use built-in modules only. Do not run `npm install` or add third-party packages.
 
@@ -13,15 +13,15 @@ All Node.js scripts use built-in modules only. Do not run `npm install` or add t
 ```text
 index.html                         Single-file web studio (GitHub Pages entry)
 spec/
-  workflow.schema.json             JSON Schema (Draft 2020-12) for AgenticWorkflow v0.4
-  events.schema.json               JSON Schema for the v0.4 Runtime Event Protocol (SSE / NDJSON)
+  workflow.schema.json             JSON Schema (Draft 2020-12) for AgenticWorkflow (single source of truth for specVersion)
+  events.schema.json               JSON Schema for the Runtime Event Protocol (SSE / NDJSON)
   runtime-profiles.json            Runtime capabilities, model/effort mappings, install paths
 examples/
-  workflow.v0.4.yaml               Reference v0.4 workflow (design -> implement -> review -> test)
+  workflow.yaml                    Reference workflow (design -> implement -> review -> test)
   env-profile.example.json         Sample static host environment profile
 skills/
-  agenticworkflow-author/SKILL.md    Skill for authoring, editing, and validating v0.4 YAML files
-  agenticworkflow-runner/SKILL.md    Skill for executing and orchestrating any v0.4 workflow YAML
+  agenticworkflow-author/SKILL.md    Skill for authoring, editing, and validating workflow YAML files
+  agenticworkflow-runner/SKILL.md    Skill for executing and orchestrating any workflow YAML
 scripts/
   serve.mjs                        Local HTTP server (/api/fs, /api/run-step, /api/events, /api/local-workflows)
   detect-env.mjs                   Scans installed agent CLIs and models into env-profile.json
@@ -36,7 +36,7 @@ docs/
 
 ## Installing the AgenticWorkflow skills
 
-Install `agenticworkflow-author` and `agenticworkflow-runner` so you (or other agents in the workspace) can both create and run any `AgenticWorkflow v0.4` YAML file:
+Install `agenticworkflow-author` and `agenticworkflow-runner` so you (or other agents in the workspace) can both create and run any `AgenticWorkflow` YAML file:
 
 ```bash
 # Auto-detect installed providers and install both skills into the current project
@@ -71,27 +71,27 @@ Provider install paths (`<skill>` = `agenticworkflow-author` and `agenticworkflo
 node scripts/install-workflow.mjs --list-runtimes
 
 # Dry run
-node scripts/install-workflow.mjs --runtime claude-code --workflow examples/workflow.v0.4.yaml --dry-run
+node scripts/install-workflow.mjs --runtime claude-code --workflow examples/workflow.yaml --dry-run
 
 # Install into a target repository
-node scripts/install-workflow.mjs --runtime claude-code --workflow examples/workflow.v0.4.yaml --target /path/to/project
+node scripts/install-workflow.mjs --runtime claude-code --workflow examples/workflow.yaml --target /path/to/project
 ```
 
 ## Validation, UI export, and local server
 
 ```bash
 # Validate a workflow file (strict mode checks schema, refs, loop bounds, orphan slots)
-node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml --strict
+node scripts/validate-workflow.mjs examples/workflow.yaml --strict
 
 # Export a workflow to Google A2UI or Thesys OpenUI
-node scripts/export-ui.mjs --format a2ui --workflow examples/workflow.v0.4.yaml --out ./workflow.a2ui.json
-node scripts/export-ui.mjs --format openui --workflow examples/workflow.v0.4.yaml --out ./workflow.openui
+node scripts/export-ui.mjs --format a2ui --workflow examples/workflow.yaml --out ./workflow.a2ui.json
+node scripts/export-ui.mjs --format openui --workflow examples/workflow.yaml --out ./workflow.openui
 
 # Start the local Studio server
 node scripts/serve.mjs --port 9090
 ```
 
-## Authoring & executing an AgenticWorkflow v0.4 file
+## Authoring & executing an AgenticWorkflow file
 
 - To create or edit a workflow YAML: read `skills/agenticworkflow-author/SKILL.md`.
 - To run or resume a workflow YAML: read `skills/agenticworkflow-runner/SKILL.md`. Key rules:
@@ -105,4 +105,4 @@ node scripts/serve.mjs --port 9090
 
 - Keep `env-profile.json` and `local-workflows/` untracked (both are in `.gitignore`).
 - After editing `index.html`, check inline script syntax with `node -e` and test the local server.
-- After editing `spec/` or `scripts/`, run `node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml --strict` and dry-run `scripts/install-workflow.mjs` and `scripts/install-skill.mjs`.
+- After editing `spec/` or `scripts/`, run `node scripts/validate-workflow.mjs examples/workflow.yaml --strict` and dry-run `scripts/install-workflow.mjs` and `scripts/install-skill.mjs`.

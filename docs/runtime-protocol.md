@@ -1,4 +1,4 @@
-# AgenticWorkflow v0.4 Runtime Event Protocol
+# AgenticWorkflow Runtime Event Protocol
 
 Real-time wire protocol between workflow executors (orchestrator agents or CLI runners) and dashboards (such as AgenticWorkflow Studio).
 

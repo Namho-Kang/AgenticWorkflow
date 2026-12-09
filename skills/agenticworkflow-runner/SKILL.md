@@ -1,15 +1,15 @@
 ---
 name: agenticworkflow-runner
-description: Universal interpreter and orchestrator skill for executing, resuming, or inspecting any AgenticWorkflow v0.4 YAML file (steps, dynamic variables, parallel tracks, for_each fan-out, verification gates, bounded retry loops, escalation, reusable sub-workflows, and live runtime events). Use whenever the user asks to run, execute, resume, or step through an AgenticWorkflow YAML file.
+description: Universal interpreter and orchestrator skill for executing, resuming, or inspecting any AgenticWorkflow YAML file (steps, dynamic variables, parallel tracks, for_each fan-out, verification gates, bounded retry loops, escalation, reusable sub-workflows, and live runtime events). Use whenever the user asks to run, execute, resume, or step through an AgenticWorkflow YAML file.
 ---
 
-# AgenticWorkflow v0.4 Runner Skill
+# AgenticWorkflow Runner Skill
 
-You are executing a declarative **AgenticWorkflow v0.4** (`kind: AgenticWorkflow`, `specVersion: "0.4"`) YAML file. Follow every contract in the YAML strictly: do not skip verification gates, do not ignore `bounds.max`, and do not silently merge distinct steps.
+You are executing a declarative **AgenticWorkflow** (`kind: AgenticWorkflow`) YAML file. Follow every contract in the YAML strictly: do not skip verification gates, do not ignore `bounds.max`, and do not silently merge distinct steps.
 
 ## 1. Load & initialize
 
-1. Read the target `*.v0.4.yaml` file in full.
+1. Read the target workflow `.yaml` file in full.
 2. Check `orchestration`:
    - `orchestrator` (default): You act as the orchestrator agent, spawning step executors and managing transitions.
    - `dashboard`: Explicit `agent`, `model`, and `effort` are required on every step, and `type: judge` gates are disallowed.
@@ -22,7 +22,7 @@ You are executing a declarative **AgenticWorkflow v0.4** (`kind: AgenticWorkflow
    - Per-step status (`pending` | `running` | `passed` | `failed`)
    - Per-loop retry counter (`loop_id -> count`, initialized to `0`)
    - Per-step git commit baseline (`git rev-parse HEAD` before each step starts, if inside a git repo, so downstream `steps.<id>.commits` can be resolved accurately)
-5. **Live dashboard reporting (optional)**: If a local AgenticWorkflow Studio server is running (e.g. `http://127.0.0.1:9090`), you may POST `v0.4` Runtime Event Protocol envelopes (`step.started`, `step.log`, `gate.waiting_human`, `step.passed`, `step.failed`, `loop.retrying`, `run.completed`) to `/api/runs/<runId>/events` and poll `/api/runs/<runId>/decision?stepId=<stepId>` on human gates.
+5. **Live dashboard reporting (optional)**: If a local AgenticWorkflow Studio server is running (e.g. `http://127.0.0.1:9090`), you may POST Runtime Event Protocol envelopes (`step.started`, `step.log`, `gate.waiting_human`, `step.passed`, `step.failed`, `loop.retrying`, `run.completed`) to `/api/runs/<runId>/events` and poll `/api/runs/<runId>/decision?stepId=<stepId>` on human gates.
 
 ## 2. Step execution rules
 

@@ -1,23 +1,24 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow v0.4 -> A2UI & OpenUI Converter (Zero-Dependency)
+ * AgenticWorkflow -> A2UI & OpenUI Converter (Zero-Dependency)
  *
- * Converts any AgenticWorkflow v0.4 YAML into:
+ * Converts any AgenticWorkflow YAML into:
  *   - A2UI (Google Agent-to-User Interface): createSurface + updateComponents + updateDataModel (JSON or JSONL)
  *   - OpenUI Lang (Thesys): line-oriented declarative UI tree (.openui)
  *   - OpenUI LibrarySpec: JSON Schema component catalog (.spec.json)
  *
  * Usage:
- *   node scripts/export-ui.mjs --format a2ui --workflow workflow.v0.4.yaml
- *   node scripts/export-ui.mjs --format a2ui-jsonl --workflow workflow.v0.4.yaml
- *   node scripts/export-ui.mjs --format openui --workflow workflow.v0.4.yaml
- *   node scripts/export-ui.mjs --format openui-spec --workflow workflow.v0.4.yaml
+ *   node scripts/export-ui.mjs --format a2ui --workflow workflow.yaml
+ *   node scripts/export-ui.mjs --format a2ui-jsonl --workflow workflow.yaml
+ *   node scripts/export-ui.mjs --format openui --workflow workflow.yaml
+ *   node scripts/export-ui.mjs --format openui-spec --workflow workflow.yaml
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseYaml } from './install-workflow.mjs';
+import { SPEC_VERSION } from './spec-version.mjs';
 
 function toArr(v) {
   if (!v) return [];
@@ -321,7 +322,7 @@ export function convertWorkflowToOpenUILang(doc) {
   layers.forEach((_, i) => rootItems.push(`stage_${i + 1}`));
 
   lines.push(`root = Stack([${rootItems.join(', ')}])`);
-  lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow v0.4 · ${wfId}`)})`);
+  lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow · ${wfId}`)})`);
 
   if (variables.length > 0) {
     const vNames = variables.map((v) => `var_${v}`);
@@ -376,7 +377,7 @@ export function buildOpenUILibrarySpec(doc) {
   return {
     $schema: 'http://json-schema.org/draft-07/schema#',
     id: `agenticworkflow-${wfId}`,
-    version: doc?.metadata?.version || '0.4.0',
+    version: doc?.metadata?.version || `${SPEC_VERSION}.0`,
     root: 'Stack',
     components: {
       Stack: { props: ['children'], description: 'Vertical layout container for sequential workflow stages.' },
@@ -399,7 +400,7 @@ export function buildOpenUILibrarySpec(doc) {
 }
 
 function parseArgs(argv) {
-  const out = { format: 'a2ui', workflow: 'examples/workflow.v0.4.yaml', outFile: null };
+  const out = { format: 'a2ui', workflow: 'examples/workflow.yaml', outFile: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if ((a === '--format' || a === '-f') && argv[i + 1]) out.format = argv[++i];

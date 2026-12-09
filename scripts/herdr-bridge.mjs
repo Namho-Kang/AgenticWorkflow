@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow v0.4 — Herdr Live Agent Execution Bridge (Zero-Dependency)
+ * AgenticWorkflow — Herdr Live Agent Execution Bridge (Zero-Dependency)
  *
  * Supports BOTH:
  *   1. Herdr Desktop App / Herdr Core (`hc`, preferred when running)

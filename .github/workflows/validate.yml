@@ -23,7 +23,7 @@ jobs:
           node -e "JSON.parse(require('fs').readFileSync('spec/workflow.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/events.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/runtime-profiles.json', 'utf8')); console.log('JSON valid');"
 
       - name: Validate sample workflow (strict)
-        run: node scripts/validate-workflow.mjs examples/workflow.v0.4.yaml --strict
+        run: node scripts/validate-workflow.mjs examples/workflow.yaml --strict
 
       - name: Verify Studio inline JS syntax
         run: |
@@ -39,6 +39,6 @@ jobs:
       - name: Dry-run installer across all runtimes
         run: |
           for r in portable claude-code codex antigravity opencode hermes kiro openbot grokbot; do
-            node scripts/install-workflow.mjs --runtime "$r" --workflow examples/workflow.v0.4.yaml --dry-run > /dev/null
+            node scripts/install-workflow.mjs --runtime "$r" --workflow examples/workflow.yaml --dry-run > /dev/null
           done
           echo "All 9 runtimes dry-run passed!"

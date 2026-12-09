@@ -1,5 +1,4 @@
 {
-  "schemaVersion": "0.4",
   "standardEfforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   "runtimes": {
     "portable": {
@@ -38,8 +37,8 @@
       },
       "install": {
         "strategy": "portable",
-        "summary": ".workflows/<workflow-id>.v0.4.yaml",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml"
+        "summary": ".workflows/<workflow-id>.yaml",
+        "workflowPath": ".workflows/{workflowId}.yaml"
       }
     },
     "claude-code": {
@@ -91,8 +90,8 @@
       },
       "install": {
         "strategy": "claude-code",
-        "summary": ".workflows/<id>.v0.4.yaml + CLAUDE.md",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + CLAUDE.md",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "agentDir": ".claude/agents",
         "entrypointFile": "CLAUDE.md"
       }
@@ -132,8 +131,8 @@
       },
       "install": {
         "strategy": "codex",
-        "summary": ".workflows/<id>.v0.4.yaml + AGENTS.md",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + AGENTS.md",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "agentDir": ".codex/agents",
         "entrypointFile": "AGENTS.md"
       }
@@ -176,8 +175,8 @@
       },
       "install": {
         "strategy": "antigravity",
-        "summary": ".agents/skills/<id>/SKILL.md + references/workflow.v0.4.yaml",
-        "workflowPath": ".agents/skills/{workflowId}/references/workflow.v0.4.yaml",
+        "summary": ".agents/skills/<id>/SKILL.md + references/workflow.yaml",
+        "workflowPath": ".agents/skills/{workflowId}/references/workflow.yaml",
         "skillDir": ".agents/skills/{workflowId}",
         "entrypointFile": ".agents/skills/{workflowId}/SKILL.md"
       }
@@ -224,8 +223,8 @@
       },
       "install": {
         "strategy": "opencode",
-        "summary": ".workflows/<id>.v0.4.yaml + AGENTS.md",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + AGENTS.md",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "agentDir": ".opencode/agents",
         "entrypointFile": "AGENTS.md"
       }
@@ -261,8 +260,8 @@
       },
       "install": {
         "strategy": "hermes",
-        "summary": ".workflows/<id>.v0.4.yaml + .hermes/skills/<id>/SKILL.md",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + .hermes/skills/<id>/SKILL.md",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "skillDir": ".hermes/skills/{workflowId}",
         "configPath": ".hermes/workflow-profile.yaml"
       }
@@ -308,8 +307,8 @@
       },
       "install": {
         "strategy": "kiro",
-        "summary": ".workflows/<id>.v0.4.yaml + .kiro/steering/<id>.md",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + .kiro/steering/<id>.md",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "steeringPath": ".kiro/steering/{workflowId}.md",
         "agentDir": ".kiro/agents"
       }
@@ -318,7 +317,7 @@
       "id": "openbot",
       "name": "Openbot",
       "shortName": "Openbot",
-      "description": "Openbot harness using .workflows/<id>.v0.4.yaml and a portable adapter profile.",
+      "description": "Openbot harness using .workflows/<id>.yaml and a portable adapter profile.",
       "defaultModel": "claude-sonnet-5.5",
       "defaultEffort": "medium",
       "models": ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-5.6-sol", "gemini-4-neon"],
@@ -336,8 +335,8 @@
       "modelAliasMap": {},
       "install": {
         "strategy": "bot-adapter",
-        "summary": ".workflows/<id>.v0.4.yaml + .openbot/workflows/<id>.adapter.yaml",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + .openbot/workflows/<id>.adapter.yaml",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "adapterPath": ".openbot/workflows/{workflowId}.adapter.yaml"
       }
     },
@@ -372,8 +371,8 @@
       },
       "install": {
         "strategy": "bot-adapter",
-        "summary": ".workflows/<id>.v0.4.yaml + .grokbot/workflows/<id>.adapter.yaml",
-        "workflowPath": ".workflows/{workflowId}.v0.4.yaml",
+        "summary": ".workflows/<id>.yaml + .grokbot/workflows/<id>.adapter.yaml",
+        "workflowPath": ".workflows/{workflowId}.yaml",
         "adapterPath": ".grokbot/workflows/{workflowId}.adapter.yaml"
       }
     }

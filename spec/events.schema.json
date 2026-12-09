@@ -1,14 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://namho-kang.github.io/AgenticWorkflow/spec/events.schema.json",
-  "title": "AgenticWorkflow v0.4 Runtime Event Protocol",
+  "title": "AgenticWorkflow Runtime Event Protocol",
   "description": "Transport-agnostic JSON event envelope (SSE, NDJSON stdout, or WebSocket) for real-time communication between AgenticWorkflow executors and dashboards.",
   "type": "object",
   "additionalProperties": false,
   "required": ["protocolVersion", "runId", "seq", "timestamp", "type"],
   "properties": {
     "protocolVersion": {
-      "const": "0.4"
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$"
     },
     "runId": {
       "type": "string",

@@ -24,7 +24,7 @@ Open `http://127.0.0.1:9090` in your browser. Running locally detects your insta
 
 ## Let your AI agent author and run workflows
 
-Install the `agenticworkflow-author` and `agenticworkflow-runner` skills so your coding agent can both create and execute `AgenticWorkflow v0.4` YAML files:
+Install the `agenticworkflow-author` and `agenticworkflow-runner` skills so your coding agent can both create and execute AgenticWorkflow YAML files:
 
 ```bash
 # Project-local install for all detected providers

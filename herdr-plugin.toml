@@ -2,7 +2,7 @@ id = "agenticworkflow.studio"
 name = "AgenticWorkflow Studio"
 version = "0.4.0"
 min_herdr_version = "0.7.0"
-description = "Visual YAML workflow builder, runtime event monitor, and live Herdr agent step runner for AgenticWorkflow v0.4"
+description = "Visual YAML workflow builder, runtime event monitor, and live Herdr agent step runner for AgenticWorkflow"
 platforms = ["linux", "macos"]
 
 [[actions]]

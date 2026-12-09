@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Lossless YAML <-> JSON CLI helper for Herdr GPUI mods (Zero-Dependency).
- * Reuses validate-workflow.mjs's tested YAML parser and emits clean v0.4 YAML.
+ * Reuses validate-workflow.mjs's tested YAML parser and emits clean AgenticWorkflow YAML.
  *
  * Usage:
  *   node scripts/yaml-json.mjs parse <file.yaml>     # stdout: JSON

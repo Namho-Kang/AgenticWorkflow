@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseYaml, resolveEffortForRuntime } from './install-workflow.mjs';
+import { SPEC_VERSION, SPEC_VERSION_PATTERN } from './spec-version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +30,7 @@ function getAllKnownEfforts(registry) {
 }
 
 /**
- * Full static + semantic + graph validator for AgenticWorkflow v0.4 documents.
+ * Full static + semantic + graph validator for AgenticWorkflow documents.
  * Catches syntax/schema issues, cross-step reference errors, type mismatches,
  * infinite loop hazards, orphan retry slots, and unreachable steps.
  */
@@ -50,8 +51,9 @@ export function validateWorkflowDoc(doc, { registry = null, runtimeId = null } =
       add('warning', 'W_UNKNOWN_TOP_KEY', k, `Unknown top-level key "${k}".`);
     }
   });
-  if (String(doc.specVersion ?? '') !== '0.4') {
-    add('error', 'E_SPEC_VERSION', 'specVersion', `Expected specVersion "0.4", got "${doc.specVersion ?? 'missing'}".`);
+  const specVer = String(doc.specVersion ?? '');
+  if (!SPEC_VERSION_PATTERN.test(specVer)) {
+    add('error', 'E_SPEC_VERSION', 'specVersion', `Expected semantic specVersion (e.g. "${SPEC_VERSION}"), got "${doc.specVersion ?? 'missing'}".`);
   }
   if (doc.kind !== 'AgenticWorkflow') {
     add('error', 'E_KIND', 'kind', `Expected kind "AgenticWorkflow", got "${doc.kind ?? 'missing'}".`);
@@ -567,12 +569,12 @@ function parseArgs(argv) {
       opts.files.push(a);
     }
   }
-  if (opts.files.length === 0) opts.files.push('examples/workflow.v0.4.yaml');
+  if (opts.files.length === 0) opts.files.push('examples/workflow.yaml');
   return opts;
 }
 
 function printHelp() {
-  console.log(`AgenticWorkflow v0.4 Static & Semantic Graph Validator
+  console.log(`AgenticWorkflow Static & Semantic Graph Validator
 
 Usage:
   node scripts/validate-workflow.mjs [workflow.yaml ...] [options]

@@ -1,11 +1,11 @@
 ---
 name: agenticworkflow-author
-description: Author, design, edit, and validate AgenticWorkflow v0.4 YAML files (steps, dynamic variables, parallel tracks, for_each fan-out, verification gates, bounded retry loops, and sub-workflows). Use whenever the user asks to create, write, design, convert, modify, or fix an AgenticWorkflow YAML file.
+description: Author, design, edit, and validate AgenticWorkflow YAML files (steps, dynamic variables, parallel tracks, for_each fan-out, verification gates, bounded retry loops, and sub-workflows). Use whenever the user asks to create, write, design, convert, modify, or fix an AgenticWorkflow YAML file.
 ---
 
-# AgenticWorkflow v0.4 Authoring Skill
+# AgenticWorkflow Authoring Skill
 
-Write clean, valid **AgenticWorkflow v0.4** (`specVersion: "0.4"`, `kind: AgenticWorkflow`) YAML files that pass strict schema/graph validation and open cleanly in AgenticWorkflow Studio.
+Write clean, valid **AgenticWorkflow** (`kind: AgenticWorkflow`) YAML files that pass strict schema/graph validation and open cleanly in AgenticWorkflow Studio. Use the current `specVersion` from `spec/workflow.schema.json`.
 
 ## 1. Required top-level skeleton
 
@@ -74,7 +74,7 @@ steps:
    - Every `{var}` placeholder used in filenames must be declared in `workspace.variables`.
 4. **Instructions (`instructions`)**:
    - Every non-sub-workflow step MUST have non-empty `instructions` (use YAML block scalar `|-`).
-   - If a step uses `uses: ./path/to/sub-workflow.v0.4.yaml` (reusable sub-workflow), omit `executor` and `instructions`, and pass parameters via `with: {}`.
+   - If a step uses `uses: ./path/to/sub-workflow.yaml` (reusable sub-workflow), omit `executor` and `instructions`, and pass parameters via `with: {}`.
 5. **Parallel tracks & Joins**:
    - Fork concurrently with `transitions.on_pass.parallel: [step_a, step_b]`.
    - Combine conditional branches with a default parallel fork using a list:
@@ -113,7 +113,7 @@ steps:
 
 Before finishing, verify all of the following (and run `node scripts/validate-workflow.mjs <file> --strict` if inside the AgenticWorkflow repo):
 
-- [ ] `specVersion: "0.4"` and `kind: AgenticWorkflow` are set.
+- [ ] `specVersion` (matching `spec/workflow.schema.json`) and `kind: AgenticWorkflow` are set.
 - [ ] Every step has a unique `id`, non-empty `instructions` (unless `uses`), and valid `transitions.on_pass` (`goto`, `parallel`, or conditional list).
 - [ ] Every `from: steps.<id>.outputs.<name>` references an existing step and output name.
 - [ ] Every non-terminal `on_fail` loop has `bounds.max >= 1` and `onExhausted.goto`.

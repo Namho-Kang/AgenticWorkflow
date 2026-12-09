@@ -19,12 +19,12 @@ import {
   notify,
 } from "herdr";
 import { buildFlowLayoutAndSvg } from "./flow-layout.js";
-import { REPO_ROOT, NODE_BIN } from "./config.js";
+import { REPO_ROOT, NODE_BIN, SPEC_VERSION } from "./config.js";
 
 const STATE_KEY = "agenticworkflow.state";
 
 const DEFAULT_DEMO_WORKFLOW = {
-  specVersion: "0.4",
+  specVersion: SPEC_VERSION,
   kind: "AgenticWorkflow",
   metadata: { id: "new-workflow", name: "Untitled Workflow", version: "0.1.0" },
   workspace: { dir: "", variables: [] },
@@ -208,7 +208,7 @@ export default class AgenticWorkflowCanvas extends View {
       if (st.filePath) return;
       const space = spaces().find((s) => s.active);
       const cwd = panes().find((p) => p.focused)?.cwd || space?.folder || "";
-      // Auto-discover workflows: <cwd>/.agenticWorkflows -> local-workflows -> workflow.v0.4.yaml -> examples
+      // Auto-discover workflows: <cwd>/.agenticWorkflows -> local-workflows -> workflow.yaml -> examples
       const scanDirs = [
         cwd ? `${cwd}/.agenticWorkflows` : null,
         cwd ? `${cwd}/local-workflows` : null,
@@ -224,9 +224,9 @@ export default class AgenticWorkflowCanvas extends View {
       }
       const candidates = [
         ...localCandidates,
-        cwd ? `${cwd}/workflow.v0.4.yaml` : null,
-        cwd ? `${cwd}/examples/workflow.v0.4.yaml` : null,
-        `${REPO_ROOT}/examples/workflow.v0.4.yaml`,
+        cwd ? `${cwd}/workflow.yaml` : null,
+        cwd ? `${cwd}/examples/workflow.yaml` : null,
+        `${REPO_ROOT}/examples/workflow.yaml`,
       ].filter(Boolean);
       for (const fp of candidates) {
         try {
@@ -294,7 +294,7 @@ export default class AgenticWorkflowCanvas extends View {
   }
 
   async openYamlFile(cx) {
-    const picked = await pickFiles({ prompt: "Select AgenticWorkflow v0.4 YAML", multiple: false });
+    const picked = await pickFiles({ prompt: "Select AgenticWorkflow YAML", multiple: false });
     const fp = Array.isArray(picked) ? picked[0] : null;
     if (!fp) return;
     await this.openWorkflowByPath(fp, cx);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow v0.4 Environment Detector (Zero-Dependency)
+ * AgenticWorkflow Environment Detector (Zero-Dependency)
  *
  * Scans the current machine & project directory for installed AI coding runtimes,
  * configured models, and local agents/skills, then writes `env-profile.json`
@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { SPEC_VERSION } from './spec-version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -47,7 +48,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`AgenticWorkflow v0.4 Environment Detector
+  console.log(`AgenticWorkflow Environment Detector
 
 Scans installed CLIs, local agents/skills, and model settings on this host,
 and writes a static env-profile.json file that index.html loads automatically
@@ -334,7 +335,7 @@ function probeCodexLive(binPath, home) {
   if (binPath) {
     try {
       const rpcInput =
-        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'agenticworkflow', version: '0.4.0' } } }) +
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'agenticworkflow', version: `${SPEC_VERSION}.0` } } }) +
         '\n' +
         JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} }) +
         '\n';
@@ -884,7 +885,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     'portable';
 
   return {
-    schemaVersion: '0.4',
+    schemaVersion: SPEC_VERSION,
     generatedAt: new Date().toISOString(),
     projectName: path.basename(projectDir),
     detectedRuntimes,
@@ -918,7 +919,7 @@ function main() {
   fs.mkdirSync(path.dirname(args.out), { recursive: true });
   fs.writeFileSync(args.out, json, 'utf8');
 
-  console.log(`\nAgenticWorkflow v0.4 Environment Profile Generated`);
+  console.log(`\nAgenticWorkflow Environment Profile Generated`);
   console.log(`Output           : ${args.out}`);
   console.log(`Detected runtimes: ${profile.detectedRuntimes.length ? profile.detectedRuntimes.join(', ') : 'none (using portable)'}`);
   console.log(`Default runtime  : ${profile.defaultRuntime}`);

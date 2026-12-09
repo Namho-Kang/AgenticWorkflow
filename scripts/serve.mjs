@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow v0.4 Static Publisher (Zero-Dependency)
+ * AgenticWorkflow Static Publisher (Zero-Dependency)
  *
  * 1. Runs scripts/detect-env.mjs to generate fresh env-profile.json (unless --no-detect)
  * 2. Serves index.html and static assets on 0.0.0.0:9090 (ready for LAN / Nginx Proxy Manager)
@@ -18,6 +18,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
+import { SPEC_VERSION } from './spec-version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -377,7 +378,7 @@ function emitProtocolEvent({ runId = 'studio', workflowId = '', stepId, type, pa
   const seq = (runSeqCounters.get(runId) || 0) + 1;
   runSeqCounters.set(runId, seq);
   const envelope = {
-    protocolVersion: '0.4',
+    protocolVersion: SPEC_VERSION,
     runId,
     seq,
     timestamp: new Date().toISOString(),
@@ -407,7 +408,7 @@ function handleEventsSseApi(rawUrl, req, res) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  res.write(`: AgenticWorkflow Runtime Event Protocol v0.4\n\n`);
+  res.write(`: AgenticWorkflow Runtime Event Protocol v${SPEC_VERSION}\n\n`);
   const client = { res, runId };
   sseClients.add(client);
   const heartbeat = setInterval(() => {
@@ -562,7 +563,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(args.port, args.host, () => {
   const lanIps = getLanIps();
-  console.log(`\nAgenticWorkflow v0.4 Studio is live:`);
+  console.log(`\nAgenticWorkflow Studio is live:`);
   console.log(`  Local : http://127.0.0.1:${args.port}`);
   for (const ip of lanIps) {
     console.log(`  LAN   : http://${ip}:${args.port}`);

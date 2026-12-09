@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow v0.4 Skill Installer (Zero-Dependency)
+ * AgenticWorkflow Skill Installer (Zero-Dependency)
  *
  * Installs the AgenticWorkflow authoring and execution skills:
- *   - skills/agenticworkflow-author/SKILL.md  (create, edit, validate v0.4 YAML)
- *   - skills/agenticworkflow-runner/SKILL.md  (execute, resume, orchestrate v0.4 YAML)
+ *   - skills/agenticworkflow-author/SKILL.md  (create, edit, validate workflow YAML)
+ *   - skills/agenticworkflow-runner/SKILL.md  (execute, resume, orchestrate workflow YAML)
  *
  * Usage:
  *   node scripts/install-skill.mjs                               # Auto-detect installed providers (project scope)
@@ -101,7 +101,7 @@ function parseArgs(argv) {
 
 function printHelp() {
   console.log(`
-AgenticWorkflow v0.4 Skill Installer
+AgenticWorkflow Skill Installer
 
 Installs agenticworkflow-author (create/edit/validate) and agenticworkflow-runner
 (execute/orchestrate) into your AI coding provider's native skill directory.
@@ -193,7 +193,7 @@ function main() {
     }
   }
 
-  console.log(`\nAgenticWorkflow v0.4 Skill Installer`);
+  console.log(`\nAgenticWorkflow Skill Installer`);
   console.log(`Skills   : ${selectedSkills.map((s) => s.id).join(', ')}`);
   console.log(`Scope    : ${args.scope}${args.scope === 'project' ? ` (${args.target})` : ` (${home})`}${args.dryRun ? ' [DRY RUN]' : ''}`);
   console.log(`Providers: ${selectedRuntimes.join(', ')}\n`);
@@ -210,7 +210,7 @@ function main() {
     }
   }
 
-  console.log(`\n${args.dryRun ? 'Dry run complete (no files written).' : 'Done! Your agent(s) can now author and run AgenticWorkflow v0.4 YAML files.'}`);
+  console.log(`\n${args.dryRun ? 'Dry run complete (no files written).' : 'Done! Your agent(s) can now author and run AgenticWorkflow YAML files.'}`);
 }
 
 main();
