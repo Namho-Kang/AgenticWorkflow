@@ -32,17 +32,17 @@ You can also click **Install** in **AgenticWorkflow Studio (`index.html`)** to p
 
 Defined in [`runtime-profiles.json`](./runtime-profiles.json):
 
-| Runtime ID | Name | Built-in Model Options *(custom allowed)* | Supported Efforts | Installed Files |
+| Runtime ID | Name | Model Discovery | Supported Efforts | Installed Files |
 | :--- | :--- | :--- | :--- | :--- |
-| `portable` | Portable / Custom | `claude-opus`, `claude-sonnet`, `claude-haiku`, `gpt-5.6-sol`, `gpt-5.2-codex`, `gemini-2.5-pro`, `gemini-2.5-flash`, `grok-4` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `.workflows/<id>.yaml` |
-| `claude-code` | Claude Code | `sonnet`, `opus`, `haiku`, `fable`, `best`, `opusplan`, `sonnet[1m]`, `opus[1m]` | `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` | `.workflows/<id>.yaml`, `.claude/agents/<step>.md`, `CLAUDE.md` |
-| `codex` | OpenAI Codex CLI | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.2-codex`, `gpt-5-codex`, `o3` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | `.workflows/<id>.yaml`, `.codex/agents/<step>.toml`, `AGENTS.md` |
-| `antigravity` | Antigravity | `inherit`, `pro`, `flash`, `flash_lite` | `low`, `medium`, `high` *(advisory)* | `.agents/skills/<id>/SKILL.md`, `.agents/skills/<id>/references/workflow.yaml` |
-| `opencode` | OpenCode | `anthropic/claude-opus`, `anthropic/claude-sonnet`, `anthropic/claude-haiku`, `openai/gpt-5`, `openai/gpt-5.2-codex`, `google/gemini-2.5-pro`, `deepseek/deepseek-r1` | `low`, `medium`, `high`, `xhigh`, `max` | `.workflows/<id>.yaml`, `.opencode/agents/<step>.md`, `AGENTS.md` |
-| `hermes` | Hermes Agent | `claude-opus`, `claude-sonnet`, `gpt-5`, `gemini-2.5-pro`, `local/custom` | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.workflows/<id>.yaml`, `.hermes/skills/<id>/SKILL.md`, `.hermes/workflow-profile.yaml` |
-| `kiro` | Kiro | `auto`, `claude-opus`, `claude-sonnet`, `claude-haiku` | `low`, `medium`, `high` | `.workflows/<id>.yaml`, `.kiro/steering/<id>.md`, `.kiro/agents/<step>.json` |
-| `openbot` | Openbot | `fast`, `balanced`, `reasoning`, `claude-sonnet`, `gpt-5` | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.workflows/<id>.yaml`, `.openbot/workflows/<id>.adapter.yaml` |
-| `grokbot` | Grokbot | `grok-4`, `grok-4-fast`, `grok-3`, `grok-3-mini` | `low`, `medium`, `high`, `xhigh` | `.workflows/<id>.yaml`, `.grokbot/workflows/<id>.adapter.yaml` |
+| `portable` | Portable / Custom | Aggregates live-detected host & Ollama models *(custom allowed)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml` |
+| `claude-code` | Claude Code | Live via `claude` CLI + `~/.claude.json` + evergreen aliases | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.claude/agents/<step>.md`, `CLAUDE.md` |
+| `codex` | OpenAI Codex CLI | Live via `codex app-server` + `~/.codex/models_cache.json` + `config.toml` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | `.agenticWorkflows/<id>.yaml`, `.codex/agents/<step>.toml`, `AGENTS.md` |
+| `antigravity` | Antigravity | Live via `agy models` + settings | `low`, `medium`, `high`, `xhigh` | `.agents/skills/<id>/SKILL.md`, `.agents/skills/<id>/references/workflow.yaml` |
+| `opencode` | OpenCode | Live via `opencode models` + `opencode.json` + Ollama | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.opencode/agents/<step>.md`, `AGENTS.md` |
+| `hermes` | Hermes Agent | Live via `~/.hermes/config.yaml` + Ollama | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.hermes/skills/<id>/SKILL.md`, `.hermes/workflow-profile.yaml` |
+| `kiro` | Kiro | Live via `~/.kiro/settings/cli.json` + `.kiro/agents/*.json` | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.kiro/steering/<id>.md`, `.kiro/agents/<step>.json` |
+| `openbot` | Openbot | Live / custom | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.openbot/workflows/<id>.adapter.yaml` |
+| `grokbot` | Grokbot | Live / custom | `low`, `medium`, `high`, `xhigh` | `.agenticWorkflows/<id>.yaml`, `.grokbot/workflows/<id>.adapter.yaml` |
 
 ---
 
@@ -70,7 +70,7 @@ Defined in [`runtime-profiles.json`](./runtime-profiles.json):
 - Generates `.kiro/steering/<id>.md` for persistent workflow rules and `.kiro/agents/<step>.json` per step.
 
 ### Openbot & Grokbot (`--runtime openbot` / `--runtime grokbot`)
-- Installs `.workflows/<id>.yaml` alongside `.<runtime>/workflows/<id>.adapter.yaml` with resolved step agent, model, and effort values.
+- Installs `.agenticWorkflows/<id>.yaml` alongside `.<runtime>/workflows/<id>.adapter.yaml` with resolved step agent, model, and effort values.
 
 ---
 

@@ -255,7 +255,7 @@ async function handleRunStepApi(req, res) {
           step,
           cwd,
           resolvedPrompt,
-          runtimeId: body.runtimeId || 'claude-code',
+          runtimeId: body.runtimeId || 'portable',
           session: body.herdrSession || null,
           workspaceId: body.herdrWorkspaceId || null,
           onLog: (msg) => {

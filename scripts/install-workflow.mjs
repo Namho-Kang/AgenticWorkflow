@@ -257,7 +257,7 @@ export function resolveModelForRuntime(step, profile) {
     return { value: 'orchestrator', mappedFrom: null, orchestratorManaged: true };
   }
   if (rawModel) {
-    if (profile.models.includes(rawModel)) {
+    if ((profile.models || []).includes(rawModel)) {
       return { value: rawModel, mappedFrom: null };
     }
     if (profile.modelAliasMap && profile.modelAliasMap[rawModel]) {
@@ -268,7 +268,7 @@ export function resolveModelForRuntime(step, profile) {
   if (policy && profile.modelTierMap && profile.modelTierMap[policy]) {
     return { value: profile.modelTierMap[policy], mappedFrom: `policy:${policy}` };
   }
-  return { value: profile.defaultModel, mappedFrom: 'default' };
+  return { value: profile.defaultModel || 'default', mappedFrom: 'default' };
 }
 
 export function resolveEffortForRuntime(step, profile, resolvedModel = null) {
@@ -352,7 +352,7 @@ function summarizeStepContract(step, resolvedModel, resolvedEffort, workflowPath
     lines.push('- Required: none');
   }
   if (retryInputs.length > 0) {
-    lines.push(`- Retry-only injected slots: ${retryInputs.map((i) => `\`${i.name}\``).join(', ')}`);
+    lines.push(`- Optional inputs (read if present, skip if missing): ${retryInputs.map((i) => `\`${i.name}\``).join(', ')}`);
   }
 
   if (verifications.length > 0) {

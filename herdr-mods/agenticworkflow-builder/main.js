@@ -1862,7 +1862,7 @@ export default class AgenticWorkflowBuilder extends View {
                           box.child(
                             v_flex().gap(4).p(8).rounded(8).bg("#0f1116")
                               .child(this.sectionLabel("Workflow to call"))
-                              .child(this.inlineField(`uses-${step.id}`, "uses", step.id, 0, step.uses || "", "./workflows/qa-pipeline.yaml"))
+                              .child(this.inlineField(`uses-${step.id}`, "uses", step.id, 0, step.uses || "", "./.agenticWorkflows/qa-pipeline.yaml"))
                           )
                         )
                         // 1. Start trigger

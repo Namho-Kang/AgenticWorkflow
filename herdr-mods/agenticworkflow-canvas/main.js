@@ -19,7 +19,7 @@ import {
   notify,
 } from "herdr";
 import { buildFlowLayoutAndSvg } from "./flow-layout.js";
-import { REPO_ROOT, NODE_BIN, SPEC_VERSION } from "./config.js";
+import { REPO_ROOT, NODE_BIN, SHELL_BIN, SPEC_VERSION } from "./config.js";
 
 const STATE_KEY = "agenticworkflow.state";
 
@@ -195,7 +195,7 @@ export default class AgenticWorkflowCanvas extends View {
         }
         const cur = getOrInitSharedState();
         if (!cur.selectedRuntime) {
-          const defaultId = prof.defaultRuntime && merged[prof.defaultRuntime] ? prof.defaultRuntime : order[0] || "claude-code";
+          const defaultId = prof.defaultRuntime && merged[prof.defaultRuntime] ? prof.defaultRuntime : order[0] || "portable";
           updateSharedState({ selectedRuntime: defaultId });
         }
         cx.notify();
@@ -796,7 +796,7 @@ export default class AgenticWorkflowCanvas extends View {
             const cmd = this.substituteVars(v.command, st.doc, st.varValues || {});
             appendLog(stepId, `[Verify] Running: ${cmd}`, "info");
             cx.notify();
-            const vRes = await exec("/bin/zsh", ["-lc", cmd], { cwd, timeout: 120000 });
+            const vRes = await exec(SHELL_BIN || "/bin/sh", ["-lc", cmd], { cwd, timeout: 120000 });
             if (vRes.code !== 0) {
               const snippet = (vRes.stderr || vRes.stdout || `exit ${vRes.code}`).trim().replace(/\s+/g, " ").slice(0, 180);
               appendLog(stepId, `[Verify] ✕ Failed (${vRes.code}): ${snippet}`, "error");

@@ -153,7 +153,7 @@ function findBinary(candidates) {
 
   // 2. Login shell fallback (`zsh -lc "command -v <bin>"`) for GUI-launched processes with minimal PATH
   if (process.platform !== 'win32') {
-    const shell = process.env.SHELL || '/bin/zsh';
+    const shell = process.env.SHELL || '/bin/sh';
     for (const bin of candidates) {
       try {
         const resolved = execFileSync(shell, ['-lc', `command -v ${bin}`], {
@@ -615,10 +615,12 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       auth,
-      defaultModel: defaultModel || latestFamilyModels[0] || base.defaultModel || 'sonnet',
-      models: uniqueStrings([...latestFamilyModels, ...configuredModels, ...mdScan.models, ...(base.models || [])]),
+      defaultModel: detected ? defaultModel || latestFamilyModels[0] || null : null,
+      models: detected
+        ? uniqueStrings([...latestFamilyModels, ...configuredModels, ...mdScan.models, ...(base.evergreenAliases || [])])
+        : [],
       efforts: claudeLive.efforts.length > 0 ? claudeLive.efforts : undefined,
-      agents: mdScan.agents,
+      agents: detected ? mdScan.agents : [],
     };
   }
 
@@ -655,10 +657,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: defaultModel || codexLive.defaultModel || base.defaultModel || 'gpt-5.6-sol',
-      models: uniqueStrings([...codexLive.models, ...tomlModels, ...agentModels, ...(codexLive.models.length === 0 ? base.models || [] : [])]),
+      defaultModel: detected ? defaultModel || codexLive.defaultModel || codexLive.models[0] || null : null,
+      models: detected ? uniqueStrings([...codexLive.models, ...tomlModels, ...agentModels]) : [],
       efforts: codexLive.efforts.length > 0 ? codexLive.efforts : undefined,
-      agents: uniqueStrings(agentNames),
+      agents: detected ? uniqueStrings(agentNames) : [],
     };
   }
 
@@ -693,11 +695,11 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: defaultModel || agyLive.models[0] || base.defaultModel || 'gemini-4-neon',
-      models: uniqueStrings([...configuredModels, ...agyLive.models, ...(agyLive.models.length === 0 ? base.models || [] : [])]),
+      defaultModel: detected ? defaultModel || agyLive.models[0] || null : null,
+      models: detected ? uniqueStrings([...configuredModels, ...agyLive.models]) : [],
       efforts: agyLive.efforts.length > 0 ? agyLive.efforts : undefined,
-      agents: agyLive.agents,
-      skills,
+      agents: detected ? agyLive.agents : [],
+      skills: detected ? skills : [],
     };
   }
 
@@ -751,9 +753,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: defaultModel || base.defaultModel || 'anthropic/claude-sonnet',
-      models: uniqueStrings([...ocModels, ...mdScan.models, ...ollamaPrefixed, ...(base.models || [])]),
-      agents: uniqueStrings([...ocAgents, ...mdScan.agents]),
+      defaultModel: detected ? defaultModel || ocModels[0] || null : null,
+      models: detected ? uniqueStrings([...ocModels, ...mdScan.models, ...ollamaPrefixed]) : [],
+      agents: detected ? uniqueStrings([...ocAgents, ...mdScan.agents]) : [],
     };
   }
 
@@ -776,10 +778,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: hermesDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
-      models: uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed, ...(base.models || [])]),
+      defaultModel: detected ? hermesDefaultModel || null : null,
+      models: detected ? uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed]) : [],
       agents: [],
-      skills,
+      skills: detected ? skills : [],
     };
   }
 
@@ -811,9 +813,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: kiroDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
-      models: uniqueStrings([...kiroModels, ...(base.models || [])]),
-      agents: uniqueStrings(kiroAgents),
+      defaultModel: detected ? kiroDefaultModel || kiroModels[0] || null : null,
+      models: detected ? uniqueStrings(kiroModels) : [],
+      agents: detected ? uniqueStrings(kiroAgents) : [],
     };
   }
 
@@ -832,21 +834,26 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: base.defaultModel,
-      models: uniqueStrings(base.models || []),
+      defaultModel: null,
+      models: [],
       agents: [],
     };
   }
 
-  // 8. Portable (generic fallback; not a host-installed CLI)
+  // 8. Portable (generic fallback; aggregates live-detected models + local Ollama models)
   {
-    const base = baseRegistry.runtimes?.portable || {};
+    const allLiveModels = uniqueStrings([
+      ...ollamaPrefixed,
+      ...Object.values(runtimes)
+        .filter((r) => r.detected)
+        .flatMap((r) => r.models || []),
+    ]);
     const allAgents = uniqueStrings(Object.values(runtimes).flatMap((r) => r.agents || []));
     runtimes.portable = {
       detected: false,
       binary: null,
-      defaultModel: base.defaultModel || 'claude-sonnet',
-      models: uniqueStrings([...ollamaPrefixed, ...(base.models || [])]),
+      defaultModel: allLiveModels[0] || null,
+      models: allLiveModels,
       agents: allAgents,
     };
   }
