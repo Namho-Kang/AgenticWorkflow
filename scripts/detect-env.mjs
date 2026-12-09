@@ -205,6 +205,42 @@ function probeClaudeAuth(binPath) {
   }
 }
 
+function probeClaudeLatestFamilyModels(home, liveModels = []) {
+  // Read Claude Code's own auto-synced model cache (~/.claude.json -> additionalModelCostsCache)
+  // merged with live stream-json models, and keep only the latest non-dated version per family
+  // (e.g. opus -> claude-opus-5-5, sonnet -> claude-sonnet-5-5, haiku -> claude-haiku-5-5, fable -> claude-fable-5-2).
+  // Automatically upgrades when Claude Code adds 5.6 / 6.0 without any hardcoded version numbers!
+  const candidates = [...liveModels];
+  const claudeJson = readJsonSafe(path.join(home, '.claude.json'));
+  if (claudeJson?.additionalModelCostsCache && typeof claudeJson.additionalModelCostsCache === 'object') {
+    candidates.push(...Object.keys(claudeJson.additionalModelCostsCache));
+  }
+
+  const bestByFamily = new Map();
+  for (const raw of candidates) {
+    const clean = String(raw || '').trim().replace(/-\d{8}$/, '');
+    const m = clean.match(/^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i);
+    if (!m) continue;
+    const family = m[1].toLowerCase();
+    const major = Number(m[2]);
+    const minor = m[3] !== undefined ? Number(m[3]) : 0;
+    const prev = bestByFamily.get(family);
+    if (!prev || major > prev.major || (major === prev.major && minor > prev.minor)) {
+      bestByFamily.set(family, { id: clean, major, minor });
+    }
+  }
+
+  const familyOrder = ['opus', 'sonnet', 'haiku', 'fable'];
+  const ordered = [];
+  for (const fam of familyOrder) {
+    if (bestByFamily.has(fam)) ordered.push(bestByFamily.get(fam).id);
+  }
+  for (const [fam, entry] of bestByFamily.entries()) {
+    if (!familyOrder.includes(fam)) ordered.push(entry.id);
+  }
+  return ordered;
+}
+
 function probeClaudeLive(binPath) {
   if (!binPath) return { models: [], efforts: [], defaultModel: null };
   const models = [];
@@ -476,6 +512,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       path.join(projectDir, '.claude', 'agents'),
       path.join(home, '.claude', 'agents'),
     ]);
+    const latestFamilyModels = probeClaudeLatestFamilyModels(home, claudeLive.models);
     const detected = Boolean(resolvedPath);
     const ready = detected && (auth ? auth.loggedIn : true);
     if (detected) detectedRuntimes.push('claude-code');
@@ -486,8 +523,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       auth,
-      defaultModel: defaultModel || claudeLive.defaultModel || base.defaultModel || 'sonnet',
-      models: uniqueStrings([...configuredModels, ...claudeLive.models, ...mdScan.models, ...(base.models || [])]),
+      defaultModel: defaultModel || latestFamilyModels[0] || base.defaultModel || 'sonnet',
+      models: uniqueStrings([...latestFamilyModels, ...configuredModels, ...mdScan.models, ...(base.models || [])]),
       efforts: claudeLive.efforts.length > 0 ? claudeLive.efforts : undefined,
       agents: mdScan.agents,
     };
