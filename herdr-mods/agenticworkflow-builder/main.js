@@ -1021,7 +1021,7 @@ export default class AgenticWorkflowBuilder extends View {
         }
       })
       .child(
-        v_flex().id(`dd-scroll-${ddId}`).w_full().max_h(240).overflow_y_scrollbar().gap(1)
+        v_flex().id(`dd-scroll-${ddId}`).w_full().max_h(300).overflow_y_scrollbar().gap(1).pb(2)
           .children(
             options.map((opt, i) => {
               const isActive = opt.value === currentVal;

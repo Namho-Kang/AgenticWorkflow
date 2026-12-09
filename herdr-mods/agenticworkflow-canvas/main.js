@@ -868,7 +868,7 @@ export default class AgenticWorkflowCanvas extends View {
               }
             })
             .child(
-              v_flex().id("c-wf-file-scroll").w_full().max_h(240).overflow_y_scrollbar().gap(2)
+              v_flex().id("c-wf-file-scroll").w_full().max_h(300).overflow_y_scrollbar().gap(2).pb(2)
                 .children(
                   files.map((f, fi) => {
                     const isActive = f.path === curPath;
