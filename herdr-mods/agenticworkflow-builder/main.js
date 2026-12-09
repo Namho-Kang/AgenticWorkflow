@@ -457,12 +457,14 @@ export default class AgenticWorkflowBuilder extends View {
               name: ov.name || base.name || rtId,
               shortName: ov.shortName || base.shortName || base.name || rtId,
               detected: Boolean(ov.detected),
-              binary: ov.binary || null,
+              ready: ov.ready !== undefined ? Boolean(ov.ready) : Boolean(ov.detected),
+              binary: ov.resolvedPath || ov.binary || null,
+              version: ov.version || null,
               defaultModel: ov.defaultModel || base.defaultModel || "",
               defaultEffort: ov.defaultEffort || base.defaultEffort || "medium",
-              models: [...new Set([...(ov.models || []), ...(base.models || [])])],
+              models: [...new Set([...(ov.models || []), ...(ov.models?.length ? [] : base.models || [])])],
               agents: [...new Set([...(ov.agents || [])])],
-              efforts: [...new Set((base.efforts || FALLBACK_EFFORTS).filter((e) => e && e !== "orchestrator" && e !== "auto"))],
+              efforts: [...new Set((ov.efforts?.length ? ov.efforts : base.efforts || FALLBACK_EFFORTS).filter((e) => e && e !== "orchestrator" && e !== "auto"))],
             };
           });
           // Sort: detected host providers first, then remaining catalog providers

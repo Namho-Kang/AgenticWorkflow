@@ -111,9 +111,10 @@ function findBinary(candidates) {
     process.platform === 'win32'
       ? []
       : [
+          path.join(home, '.local/agy/bin'),
+          path.join(home, '.local/bin'),
           '/opt/homebrew/bin',
           '/usr/local/bin',
-          path.join(home, '.local/bin'),
           path.join(home, '.npm-global/bin'),
           path.join(home, '.volta/bin'),
           path.join(home, '.bun/bin'),
@@ -122,12 +123,14 @@ function findBinary(candidates) {
         ];
   const pathDirs = uniqueStrings([...(process.env.PATH || '').split(path.delimiter), ...extraDirs]);
 
+  // 1. Direct PATH + well-known user bin dirs scan
   for (const bin of candidates) {
     for (const dir of pathDirs) {
+      if (!dir) continue;
       const full = path.join(dir, bin);
       try {
         if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-          return bin;
+          return { name: bin, path: full };
         }
       } catch {
         // ignore
@@ -137,7 +140,7 @@ function findBinary(candidates) {
           const fullExt = full + ext;
           try {
             if (fs.existsSync(fullExt) && fs.statSync(fullExt).isFile()) {
-              return bin;
+              return { name: bin, path: fullExt };
             }
           } catch {
             // ignore
@@ -146,7 +149,114 @@ function findBinary(candidates) {
       }
     }
   }
+
+  // 2. Login shell fallback (`zsh -lc "command -v <bin>"`) for GUI-launched processes with minimal PATH
+  if (process.platform !== 'win32') {
+    const shell = process.env.SHELL || '/bin/zsh';
+    for (const bin of candidates) {
+      try {
+        const resolved = execFileSync(shell, ['-lc', `command -v ${bin}`], {
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (resolved && resolved.startsWith('/') && fs.existsSync(resolved)) {
+          return { name: bin, path: resolved };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   return null;
+}
+
+function probeVersion(binPath) {
+  if (!binPath) return null;
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out.split(/\r?\n/)[0]?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function probeClaudeAuth(binPath) {
+  if (!binPath) return null;
+  try {
+    const out = execFileSync(binPath, ['auth', 'status'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const parsed = JSON.parse(out);
+    return {
+      loggedIn: Boolean(parsed.loggedIn),
+      authMethod: parsed.authMethod || null,
+      planTier: parsed.planTier || parsed.subscriptionType || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function probeAgyLive(binPath) {
+  if (!binPath) return { models: [], efforts: [], agents: [] };
+  const models = [];
+  const efforts = [];
+  const agents = [];
+  const effortSuffixRe = /-(none|minimal|low|medium|high|xhigh|max)$/;
+  try {
+    const out = execFileSync(binPath, ['models'], {
+      encoding: 'utf8',
+      timeout: 6000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const clean = out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '\n');
+    for (const rawLine of clean.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('Fetching') || /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
+      const m = line.match(/^([a-z0-9][a-z0-9._-]+)\s+/i);
+      if (!m) continue;
+      const fullId = m[1];
+      const effMatch = fullId.match(effortSuffixRe);
+      if (effMatch) {
+        const baseId = fullId.slice(0, -effMatch[0].length);
+        models.push(baseId);
+        efforts.push(effMatch[1]);
+      } else {
+        models.push(fullId);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const out = execFileSync(binPath, ['agents'], {
+      encoding: 'utf8',
+      timeout: 4000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const clean = out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+    if (clean) {
+      for (const line of clean.split(/\r?\n/)) {
+        const m = line.trim().match(/^([a-zA-Z0-9._-]+)\b/);
+        if (m && !/^(no|name|available|agents?)$/i.test(m[1])) agents.push(m[1]);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    models: uniqueStrings(models),
+    efforts: uniqueStrings(efforts),
+    agents: uniqueStrings(agents),
+  };
 }
 
 function parseFrontmatter(mdText) {
@@ -267,7 +377,11 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 1. Claude Code
   {
     const base = baseRegistry.runtimes?.['claude-code'] || {};
-    const bin = findBinary(cliSpecs['claude-code']);
+    const binInfo = findBinary(cliSpecs['claude-code']);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
+    const auth = probeClaudeAuth(resolvedPath);
     const settingsPaths = [
       path.join(projectDir, '.claude', 'settings.local.json'),
       path.join(projectDir, '.claude', 'settings.json'),
@@ -294,11 +408,16 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       path.join(projectDir, '.claude', 'agents'),
       path.join(home, '.claude', 'agents'),
     ]);
-    const detected = Boolean(bin || mdScan.agents.length > 0 || configuredModels.length > 0);
+    const detected = Boolean(resolvedPath);
+    const ready = detected && (auth ? auth.loggedIn : true);
     if (detected) detectedRuntimes.push('claude-code');
     runtimes['claude-code'] = {
       detected,
+      ready,
       binary: bin,
+      resolvedPath,
+      version,
+      auth,
       defaultModel: defaultModel || base.defaultModel || 'sonnet',
       models: uniqueStrings([...configuredModels, ...mdScan.models, ...(base.models || [])]),
       agents: mdScan.agents,
@@ -308,7 +427,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 2. OpenAI Codex CLI
   {
     const base = baseRegistry.runtimes?.codex || {};
-    const bin = findBinary(cliSpecs.codex);
+    const binInfo = findBinary(cliSpecs.codex);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
     const tomlModels = [];
     let defaultModel = null;
     for (const cp of [path.join(projectDir, '.codex', 'config.toml'), path.join(home, '.codex', 'config.toml')]) {
@@ -326,11 +448,14 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
         agentModels.push(...parsed.models);
       }
     }
-    const detected = Boolean(bin || agentNames.length > 0 || tomlModels.length > 0);
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('codex');
     runtimes.codex = {
       detected,
+      ready: detected,
       binary: bin,
+      resolvedPath,
+      version,
       defaultModel: defaultModel || base.defaultModel || 'gpt-5.6-sol',
       models: uniqueStrings([...tomlModels, ...agentModels, ...(base.models || [])]),
       agents: uniqueStrings(agentNames),
@@ -340,10 +465,11 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 3. Antigravity
   {
     const base = baseRegistry.runtimes?.antigravity || {};
-    const bin = findBinary(cliSpecs.antigravity);
-    const agyDirExists =
-      fs.existsSync(path.join(home, '.gemini', 'antigravity-cli')) ||
-      fs.existsSync(path.join(projectDir, '.agents', 'skills'));
+    const binInfo = findBinary(cliSpecs.antigravity);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
+    const agyLive = probeAgyLive(resolvedPath);
     const skills = scanSkillDirs([
       path.join(projectDir, '.agents', 'skills'),
       path.join(home, '.gemini', 'config', 'skills'),
@@ -354,20 +480,23 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const configuredModels = [];
     let defaultModel = null;
     if (agySettings && typeof agySettings.model === 'string') {
-      // Normalize display string like "Gemini 4 Neon (Medium)" -> "gemini-4-neon"
       const rawAgyModel = agySettings.model.replace(/\s*\([^)]*\)\s*$/, '').trim();
       const slug = rawAgyModel.toLowerCase().replace(/\s+/g, '-');
-      defaultModel = (base.models || []).includes(slug) ? slug : rawAgyModel;
+      defaultModel = (agyLive.models.length > 0 ? agyLive.models : base.models || []).includes(slug) ? slug : rawAgyModel;
       if (defaultModel) configuredModels.push(defaultModel);
     }
-    const detected = Boolean(bin || agyDirExists || skills.length > 0);
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('antigravity');
     runtimes.antigravity = {
       detected,
+      ready: detected,
       binary: bin,
-      defaultModel: defaultModel || base.defaultModel || 'gemini-4-neon',
-      models: uniqueStrings([...configuredModels, ...(base.models || [])]),
-      agents: [],
+      resolvedPath,
+      version,
+      defaultModel: defaultModel || agyLive.models[0] || base.defaultModel || 'gemini-4-neon',
+      models: uniqueStrings([...configuredModels, ...agyLive.models, ...(agyLive.models.length === 0 ? base.models || [] : [])]),
+      efforts: agyLive.efforts.length > 0 ? agyLive.efforts : undefined,
+      agents: agyLive.agents,
       skills,
     };
   }
@@ -375,7 +504,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 4. OpenCode
   {
     const base = baseRegistry.runtimes?.opencode || {};
-    const bin = findBinary(cliSpecs.opencode);
+    const binInfo = findBinary(cliSpecs.opencode);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
     const ocModels = [];
     const ocAgents = [];
     let defaultModel = null;
@@ -410,11 +542,14 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       path.join(projectDir, '.opencode', 'agents'),
       path.join(home, '.config', 'opencode', 'agents'),
     ]);
-    const detected = Boolean(bin || ocAgents.length > 0 || mdScan.agents.length > 0 || ocModels.length > 0);
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('opencode');
     runtimes.opencode = {
       detected,
+      ready: detected,
       binary: bin,
+      resolvedPath,
+      version,
       defaultModel: defaultModel || base.defaultModel || 'anthropic/claude-sonnet',
       models: uniqueStrings([...ocModels, ...mdScan.models, ...ollamaPrefixed, ...(base.models || [])]),
       agents: uniqueStrings([...ocAgents, ...mdScan.agents]),
@@ -424,16 +559,22 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 5. Hermes
   {
     const base = baseRegistry.runtimes?.hermes || {};
-    const bin = findBinary(cliSpecs.hermes);
+    const binInfo = findBinary(cliSpecs.hermes);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
     const skills = scanSkillDirs([path.join(projectDir, '.hermes', 'skills'), path.join(home, '.hermes', 'skills')]);
     const hermesCfgText = readTextSafe(path.join(home, '.hermes', 'config.yaml'));
     const hermesModelMatch = hermesCfgText?.match(/^\s*model\s*:\s*["']?([^\s"'#]+)["']?/m);
     const hermesDefaultModel = hermesModelMatch ? hermesModelMatch[1].trim() : null;
-    const detected = Boolean(bin || skills.length > 0 || hermesDefaultModel || fs.existsSync(path.join(home, '.hermes')));
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('hermes');
     runtimes.hermes = {
       detected,
+      ready: detected,
       binary: bin,
+      resolvedPath,
+      version,
       defaultModel: hermesDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
       models: uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed, ...(base.models || [])]),
       agents: [],
@@ -444,7 +585,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 6. Kiro
   {
     const base = baseRegistry.runtimes?.kiro || {};
-    const bin = findBinary(cliSpecs.kiro);
+    const binInfo = findBinary(cliSpecs.kiro);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
     const kiroAgents = [];
     const kiroModels = [];
     for (const dir of [path.join(projectDir, '.kiro', 'agents'), path.join(home, '.kiro', 'agents')]) {
@@ -458,11 +602,14 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const kiroCliCfg = readJsonSafe(path.join(home, '.kiro', 'settings', 'cli.json'));
     const kiroDefaultModel = typeof kiroCliCfg?.model === 'string' && kiroCliCfg.model.trim() ? kiroCliCfg.model.trim() : null;
     if (kiroDefaultModel) kiroModels.unshift(kiroDefaultModel);
-    const detected = Boolean(bin || kiroAgents.length > 0 || kiroDefaultModel || fs.existsSync(path.join(projectDir, '.kiro')) || fs.existsSync(path.join(home, '.kiro')));
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('kiro');
     runtimes.kiro = {
       detected,
+      ready: detected,
       binary: bin,
+      resolvedPath,
+      version,
       defaultModel: kiroDefaultModel || base.defaultModel || 'claude-sonnet-5.5',
       models: uniqueStrings([...kiroModels, ...(base.models || [])]),
       agents: uniqueStrings(kiroAgents),
@@ -472,12 +619,18 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
   // 7. Openbot & Grokbot
   for (const rtId of ['openbot', 'grokbot']) {
     const base = baseRegistry.runtimes?.[rtId] || {};
-    const bin = findBinary(cliSpecs[rtId]);
-    const detected = Boolean(bin);
+    const binInfo = findBinary(cliSpecs[rtId]);
+    const bin = binInfo?.name || null;
+    const resolvedPath = binInfo?.path || null;
+    const version = probeVersion(resolvedPath);
+    const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push(rtId);
     runtimes[rtId] = {
       detected,
+      ready: detected,
       binary: bin,
+      resolvedPath,
+      version,
       defaultModel: base.defaultModel,
       models: uniqueStrings(base.models || []),
       agents: [],

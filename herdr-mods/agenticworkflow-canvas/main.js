@@ -143,14 +143,14 @@ export default class AgenticWorkflowCanvas extends View {
         const prof = JSON.parse(raw);
         const bins = {};
         Object.entries(prof.runtimes || {}).forEach(([id, rt]) => {
-          if (rt?.binary) bins[id] = rt.binary;
+          if (rt?.resolvedPath || rt?.binary) bins[id] = rt.resolvedPath || rt.binary;
         });
         this.runtimeBinaries = bins;
         const defRt = prof.runtimes?.[prof.defaultRuntime];
-        if (defRt?.binary) this.liveCliBinary = defRt.binary;
+        if (defRt?.resolvedPath || defRt?.binary) this.liveCliBinary = defRt.resolvedPath || defRt.binary;
         else {
-          const firstWithBin = Object.values(prof.runtimes || {}).find((rt) => rt?.detected && rt?.binary);
-          if (firstWithBin?.binary) this.liveCliBinary = firstWithBin.binary;
+          const firstWithBin = Object.values(prof.runtimes || {}).find((rt) => rt?.detected && (rt?.resolvedPath || rt?.binary));
+          if (firstWithBin?.resolvedPath || firstWithBin?.binary) this.liveCliBinary = firstWithBin.resolvedPath || firstWithBin.binary;
         }
       } catch (_) {}
     });
