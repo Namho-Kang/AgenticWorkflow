@@ -554,6 +554,47 @@ function scanMarkdownAgents(dirs) {
   return scanAgentDirs(dirs);
 }
 
+function parseCodexConfigAgents(tomlText) {
+  if (!tomlText) return { agents: [], models: [] };
+  const agents = [];
+  const models = [];
+  let inAgentSection = false;
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    const sec = line.match(/^\[([^\]]+)\]$/);
+    if (sec) {
+      const m = sec[1].trim().match(/^agents\.([a-zA-Z0-9_.-]+)$/);
+      if (m) {
+        agents.push(m[1]);
+        inAgentSection = true;
+      } else {
+        inAgentSection = false;
+      }
+      continue;
+    }
+    if (inAgentSection) {
+      const kv = line.match(/^model\s*=\s*["']([^"']+)["']/);
+      if (kv?.[1]) models.push(kv[1]);
+    }
+  }
+  return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
+}
+
+function parseOpenCodeJsonAgents(configPaths) {
+  const agents = [];
+  const models = [];
+  for (const cp of configPaths) {
+    const cfg = readJsonSafe(cp);
+    if (!cfg || !cfg.agent || typeof cfg.agent !== 'object') continue;
+    for (const [name, aCfg] of Object.entries(cfg.agent)) {
+      if (name && name.trim()) agents.push(name.trim());
+      if (aCfg && typeof aCfg.model === 'string' && aCfg.model.trim()) models.push(aCfg.model.trim());
+    }
+  }
+  return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
+}
+
 export function scanAllRuntimeAgents(projectDir, home = os.homedir()) {
   const rawProject = projectDir ? path.resolve(projectDir) : process.cwd();
   const baseName = path.basename(rawProject);
@@ -577,15 +618,45 @@ export function scanAllRuntimeAgents(projectDir, home = os.homedir()) {
     opencode: expand(['.opencode', 'agents'], [path.join(home, '.config', 'opencode', 'agents')]),
     hermes: expand(['.hermes', 'agents'], [path.join(home, '.hermes', 'agents')]),
     kiro: expand(['.kiro', 'agents'], [path.join(home, '.kiro', 'agents')]),
+    openbot: expand(['.openbot', 'agents'], [path.join(home, '.openbot', 'agents')]),
+    grokbot: expand(['.grokbot', 'agents'], [path.join(home, '.grokbot', 'agents')]),
   };
+
   const runtimes = {};
   for (const [rtId, dirs] of Object.entries(specs)) {
     const scanned = scanAgentDirs(dirs);
+    let agents = [...scanned.agents];
+    let models = [...scanned.models];
+
+    if (rtId === 'codex') {
+      for (const cp of [
+        ...projectDirs.map((p) => path.join(p, '.codex', 'config.toml')),
+        path.join(home, '.codex', 'config.toml'),
+      ]) {
+        const extra = parseCodexConfigAgents(readTextSafe(cp));
+        agents.push(...extra.agents);
+        models.push(...extra.models);
+      }
+    } else if (rtId === 'opencode') {
+      const extra = parseOpenCodeJsonAgents([
+        ...projectDirs.map((p) => path.join(p, 'opencode.json')),
+        path.join(home, '.config', 'opencode', 'opencode.json'),
+      ]);
+      agents.push(...extra.agents);
+      models.push(...extra.models);
+    }
+
     runtimes[rtId] = {
-      agents: scanned.agents,
-      models: scanned.models,
+      agents: uniqueStrings(agents),
+      models: uniqueStrings(models),
     };
   }
+
+  runtimes.portable = {
+    agents: uniqueStrings(Object.values(runtimes).flatMap((r) => r.agents || [])),
+    models: uniqueStrings(Object.values(runtimes).flatMap((r) => r.models || [])),
+  };
+
   return { projectDir: projectDirs[0], runtimes };
 }
 
@@ -641,6 +712,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   const ollamaModels = noOllama ? [] : scanOllamaModels();
   const ollamaPrefixed = ollamaModels.map((m) => `ollama/${m}`);
+  const scannedAgentsByRuntime = scanAllRuntimeAgents(projectDir, home).runtimes;
 
   const runtimes = {};
   const detectedRuntimes = [];
@@ -676,10 +748,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
         configuredModels.push(...data.availableModels);
       }
     }
-    const mdScan = scanMarkdownAgents([
-      path.join(projectDir, '.claude', 'agents'),
-      path.join(home, '.claude', 'agents'),
-    ]);
+    const mdScan = scannedAgentsByRuntime['claude-code'];
     const latestFamilyModels = probeClaudeLatestFamilyModels(home, claudeLive.models);
     const detected = Boolean(resolvedPath);
     const ready = detected && (auth ? auth.loggedIn : true);
@@ -694,9 +763,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       defaultModel: detected ? defaultModel || latestFamilyModels[0] || null : null,
       models: detected
         ? uniqueStrings([...latestFamilyModels, ...configuredModels, ...mdScan.models, ...(base.evergreenAliases || [])])
-        : [],
+        : uniqueStrings(mdScan.models),
       efforts: claudeLive.efforts.length > 0 ? claudeLive.efforts : undefined,
-      agents: detected ? mdScan.agents : [],
+      agents: mdScan.agents,
     };
   }
 
@@ -715,16 +784,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       if (parsed.defaultModel && !defaultModel) defaultModel = parsed.defaultModel;
       tomlModels.push(...parsed.models);
     }
-    const agentNames = [];
-    const agentModels = [];
-    for (const dir of [path.join(projectDir, '.codex', 'agents'), path.join(home, '.codex', 'agents')]) {
-      for (const entry of listDirSafe(dir)) {
-        if (!entry.isFile() || !entry.name.endsWith('.toml')) continue;
-        agentNames.push(entry.name.replace(/\.toml$/i, ''));
-        const parsed = parseSimpleTomlModels(readTextSafe(path.join(dir, entry.name)));
-        agentModels.push(...parsed.models);
-      }
-    }
+    const codexScan = scannedAgentsByRuntime.codex;
     const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('codex');
     runtimes.codex = {
@@ -734,9 +794,11 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       defaultModel: detected ? defaultModel || codexLive.defaultModel || codexLive.models[0] || null : null,
-      models: detected ? uniqueStrings([...codexLive.models, ...tomlModels, ...agentModels]) : [],
+      models: detected
+        ? uniqueStrings([...codexLive.models, ...tomlModels, ...codexScan.models])
+        : uniqueStrings([...tomlModels, ...codexScan.models]),
       efforts: codexLive.efforts.length > 0 ? codexLive.efforts : undefined,
-      agents: detected ? uniqueStrings(agentNames) : [],
+      agents: codexScan.agents,
     };
   }
 
@@ -748,6 +810,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
     const agyLive = probeAgyLive(resolvedPath);
+    const agyScan = scannedAgentsByRuntime.antigravity;
     const skills = scanSkillDirs([
       path.join(projectDir, '.agents', 'skills'),
       path.join(home, '.gemini', 'config', 'skills'),
@@ -772,9 +835,11 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       defaultModel: detected ? defaultModel || agyLive.models[0] || null : null,
-      models: detected ? uniqueStrings([...configuredModels, ...agyLive.models]) : [],
+      models: detected
+        ? uniqueStrings([...configuredModels, ...agyLive.models, ...agyScan.models])
+        : uniqueStrings(agyScan.models),
       efforts: agyLive.efforts.length > 0 ? agyLive.efforts : undefined,
-      agents: detected ? agyLive.agents : [],
+      agents: uniqueStrings([...(detected ? agyLive.agents : []), ...agyScan.agents]),
       skills: detected ? skills : [],
     };
   }
@@ -788,7 +853,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const version = probeVersion(resolvedPath);
     const ocLiveModels = probeOpenCodeLive(resolvedPath);
     const ocModels = [...ocLiveModels];
-    const ocAgents = [];
     let defaultModel = null;
     for (const cp of [
       path.join(projectDir, 'opencode.json'),
@@ -801,12 +865,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
         ocModels.push(cfg.model);
       }
       if (typeof cfg.small_model === 'string') ocModels.push(cfg.small_model);
-      if (cfg.agent && typeof cfg.agent === 'object') {
-        Object.entries(cfg.agent).forEach(([name, aCfg]) => {
-          ocAgents.push(name);
-          if (aCfg && typeof aCfg.model === 'string') ocModels.push(aCfg.model);
-        });
-      }
       if (cfg.provider && typeof cfg.provider === 'object') {
         Object.entries(cfg.provider).forEach(([provName, provCfg]) => {
           if (provCfg && provCfg.models && typeof provCfg.models === 'object') {
@@ -817,10 +875,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
         });
       }
     }
-    const mdScan = scanMarkdownAgents([
-      path.join(projectDir, '.opencode', 'agents'),
-      path.join(home, '.config', 'opencode', 'agents'),
-    ]);
+    const ocScan = scannedAgentsByRuntime.opencode;
     const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push('opencode');
     runtimes.opencode = {
@@ -830,8 +885,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       defaultModel: detected ? defaultModel || ocModels[0] || null : null,
-      models: detected ? uniqueStrings([...ocModels, ...mdScan.models, ...ollamaPrefixed]) : [],
-      agents: detected ? uniqueStrings([...ocAgents, ...mdScan.agents]) : [],
+      models: detected
+        ? uniqueStrings([...ocModels, ...ocScan.models, ...ollamaPrefixed])
+        : uniqueStrings(ocScan.models),
+      agents: ocScan.agents,
     };
   }
 
@@ -842,6 +899,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
+    const hermesScan = scannedAgentsByRuntime.hermes;
     const skills = scanSkillDirs([path.join(projectDir, '.hermes', 'skills'), path.join(home, '.hermes', 'skills')]);
     const hermesCfgText = readTextSafe(path.join(home, '.hermes', 'config.yaml'));
     const hermesModelMatch = hermesCfgText?.match(/^\s*model\s*:\s*["']?([^\s"'#]+)["']?/m);
@@ -855,8 +913,10 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       resolvedPath,
       version,
       defaultModel: detected ? hermesDefaultModel || null : null,
-      models: detected ? uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...ollamaPrefixed]) : [],
-      agents: [],
+      models: detected
+        ? uniqueStrings([...(hermesDefaultModel ? [hermesDefaultModel] : []), ...hermesScan.models, ...ollamaPrefixed])
+        : uniqueStrings(hermesScan.models),
+      agents: hermesScan.agents,
       skills: detected ? skills : [],
     };
   }
@@ -868,10 +928,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
-    const kiroScan = scanAgentDirs([
-      path.join(projectDir, '.kiro', 'agents'),
-      path.join(home, '.kiro', 'agents'),
-    ]);
+    const kiroScan = scannedAgentsByRuntime.kiro;
     const kiroAgents = [...kiroScan.agents];
     const kiroModels = [...kiroScan.models];
     const kiroCliCfg = readJsonSafe(path.join(home, '.kiro', 'settings', 'cli.json'));
@@ -902,6 +959,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
+    const botScan = scannedAgentsByRuntime[rtId] || { agents: [], models: [] };
     const detected = Boolean(resolvedPath);
     if (detected) detectedRuntimes.push(rtId);
     runtimes[rtId] = {
@@ -910,9 +968,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: null,
-      models: [],
-      agents: [],
+      defaultModel: botScan.models[0] || null,
+      models: uniqueStrings(botScan.models),
+      agents: uniqueStrings(botScan.agents),
     };
   }
 

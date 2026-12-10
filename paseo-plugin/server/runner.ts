@@ -212,12 +212,71 @@ function getProviderAgentDirs(providerId: string, cwd?: string): string[] {
   } else if (pid.includes("hermes")) {
     for (const p of projectDirs) dirs.push(path.join(p, ".hermes", "agents"));
     dirs.push(path.join(home, ".hermes", "agents"));
+  } else if (pid.includes("copilot")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".github", "agents"));
+    dirs.push(path.join(home, ".copilot", "agents"));
+  } else if (pid.includes("openbot")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".openbot", "agents"));
+    dirs.push(path.join(home, ".openbot", "agents"));
+  } else if (pid.includes("grokbot") || pid === "grok") {
+    for (const p of projectDirs) dirs.push(path.join(p, ".grokbot", "agents"));
+    dirs.push(path.join(home, ".grokbot", "agents"));
   }
   return dirs;
 }
 
 function detectProviderAgents(providerId: string, cwd?: string): string[] {
-  return scanProviderAgentFiles(getProviderAgentDirs(providerId, cwd)).agents;
+  const pid = String(providerId || "").toLowerCase();
+  const home = os.homedir();
+  const agents = new Set<string>(scanProviderAgentFiles(getProviderAgentDirs(providerId, cwd)).agents);
+
+  const projectDirs: string[] = [];
+  if (cwd) {
+    const resolved = path.resolve(cwd);
+    const base = path.basename(resolved);
+    if (base === ".agenticWorkflows" || base === "local-workflows") {
+      projectDirs.push(path.dirname(resolved), resolved);
+    } else {
+      projectDirs.push(resolved);
+    }
+  }
+
+  if (pid.includes("codex")) {
+    for (const cp of [
+      ...projectDirs.map((p) => path.join(p, ".codex", "config.toml")),
+      path.join(home, ".codex", "config.toml"),
+    ]) {
+      try {
+        if (!fs.existsSync(cp)) continue;
+        const text = fs.readFileSync(cp, "utf8");
+        for (const rawLine of text.split(/\r?\n/)) {
+          const m = rawLine.replace(/#.*$/, "").trim().match(/^\[agents\.([a-zA-Z0-9_.-]+)\]$/);
+          if (m?.[1]) agents.add(m[1]);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } else if (pid.includes("opencode")) {
+    for (const cp of [
+      ...projectDirs.map((p) => path.join(p, "opencode.json")),
+      path.join(home, ".config", "opencode", "opencode.json"),
+    ]) {
+      try {
+        if (!fs.existsSync(cp)) continue;
+        const cfg = JSON.parse(fs.readFileSync(cp, "utf8")) as { agent?: Record<string, unknown> };
+        if (cfg?.agent && typeof cfg.agent === "object") {
+          for (const k of Object.keys(cfg.agent)) {
+            if (k.trim()) agents.add(k.trim());
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return Array.from(agents).sort((a, b) => a.localeCompare(b));
 }
 
 function appendLocalKiroProviderIfPresent(results: ProviderSummary[], cwd?: string): void {

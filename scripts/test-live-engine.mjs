@@ -1978,12 +1978,19 @@ test("workspace.assignees roster and step.assignee helpers & diagnostics work co
   );
 });
 
-test("scanAllRuntimeAgents detects Kiro .md frontmatter and .json agents from project root or .agenticWorkflows", async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "awf-kiro-agents-"));
+test("scanAllRuntimeAgents detects agents across Kiro, Claude, Codex, Antigravity, OpenCode, Hermes, Openbot, Grokbot", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "awf-all-agents-"));
   const fakeHome = path.join(tmpRoot, "home");
   const projDir = path.join(tmpRoot, "my-repo");
   try {
     fs.mkdirSync(path.join(projDir, ".kiro", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".claude", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".codex", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".gemini", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".opencode", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".hermes", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".openbot", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".grokbot", "agents"), { recursive: true });
     fs.mkdirSync(path.join(projDir, ".agenticWorkflows"), { recursive: true });
     fs.mkdirSync(path.join(fakeHome, ".kiro", "agents"), { recursive: true });
 
@@ -2004,6 +2011,16 @@ test("scanAllRuntimeAgents detects Kiro .md frontmatter and .json agents from pr
     );
     fs.writeFileSync(path.join(projDir, ".kiro", "agents", "README.md"), "# ignore\n", "utf8");
 
+    fs.writeFileSync(path.join(projDir, ".claude", "agents", "reviewer.md"), "---\nname: code-reviewer\n---\n", "utf8");
+    fs.writeFileSync(path.join(projDir, ".codex", "agents", "fixer.toml"), 'name = "bug-fixer"\nmodel = "o3"\n', "utf8");
+    fs.writeFileSync(path.join(projDir, ".codex", "config.toml"), '[agents.planner]\nmodel = "gpt-5"\n', "utf8");
+    fs.writeFileSync(path.join(projDir, ".gemini", "agents", "designer.md"), "---\nname: ui-designer\n---\n", "utf8");
+    fs.writeFileSync(path.join(projDir, ".opencode", "agents", "doc.md"), "---\nname: doc-writer\n---\n", "utf8");
+    fs.writeFileSync(path.join(projDir, "opencode.json"), JSON.stringify({ agent: { architect: { model: "sonnet" } } }), "utf8");
+    fs.writeFileSync(path.join(projDir, ".hermes", "agents", "ops.md"), "---\nname: ops-bot\n---\n", "utf8");
+    fs.writeFileSync(path.join(projDir, ".openbot", "agents", "ob.md"), "---\nname: ob-agent\n---\n", "utf8");
+    fs.writeFileSync(path.join(projDir, ".grokbot", "agents", "gb.md"), "---\nname: gb-agent\n---\n", "utf8");
+
     const fromRoot = scanAllRuntimeAgents(projDir, fakeHome);
     assert.deepEqual(fromRoot.runtimes.kiro.agents.sort(), [
       "backend-dev",
@@ -2014,6 +2031,15 @@ test("scanAllRuntimeAgents detects Kiro .md frontmatter and .json agents from pr
       "claude-haiku-4.5",
       "claude-sonnet-4.6",
     ]);
+    assert.deepEqual(fromRoot.runtimes["claude-code"].agents, ["code-reviewer"]);
+    assert.deepEqual(fromRoot.runtimes.codex.agents.sort(), ["bug-fixer", "planner"]);
+    assert.deepEqual(fromRoot.runtimes.antigravity.agents, ["ui-designer"]);
+    assert.deepEqual(fromRoot.runtimes.opencode.agents.sort(), ["architect", "doc-writer"]);
+    assert.deepEqual(fromRoot.runtimes.hermes.agents, ["ops-bot"]);
+    assert.deepEqual(fromRoot.runtimes.openbot.agents, ["ob-agent"]);
+    assert.deepEqual(fromRoot.runtimes.grokbot.agents, ["gb-agent"]);
+    assert.ok(fromRoot.runtimes.portable.agents.includes("backend-dev"));
+    assert.ok(fromRoot.runtimes.portable.agents.includes("bug-fixer"));
 
     // Scanning from <project>/.agenticWorkflows must still discover <project>/.kiro/agents
     const fromSub = scanAllRuntimeAgents(path.join(projDir, ".agenticWorkflows"), fakeHome);
