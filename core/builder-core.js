@@ -1,0 +1,654 @@
+/**
+ * AgenticWorkflow Builder Core (Pure ESM, Zero Imports)
+ *
+ * SINGLE SOURCE OF TRUTH for ALL Builder domain rules shared across:
+ *   - Web Studio (index.html, auto-synced via scripts/sync-core.mjs)
+ *   - Herdr Desktop App GPUI Builder (herdr-mods/agenticworkflow-builder/builder-core.js)
+ *   - Paseo Cross-Platform Plugin (paseo-plugin/shared/builder-core.js)
+ *
+ * Edit ONLY this file, then run `node scripts/sync-core.mjs`.
+ */
+
+export const BUILDER_TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
+
+export const DEFAULT_RETRY_INSTRUCTION =
+  "On retry: inspect the previous failure feedback, fix the root cause without regressions, and re-verify all gates before finishing.";
+
+export function slugifyId(raw) {
+  return (
+    String(raw || "step")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "step"
+  );
+}
+
+export function asArray(val) {
+  if (!val) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+export function splitFilenameParts(rawName) {
+  const s = String(rawName || "").trim();
+  const extMatch = s.match(/(\.[a-zA-Z0-9]{1,10})$/);
+  const ext = extMatch ? extMatch[1] : "";
+  const withoutExt = ext ? s.slice(0, -ext.length) : s;
+  const varMatch = withoutExt.match(/\{([a-zA-Z0-9_]+)\}/);
+  const varName = varMatch ? varMatch[1] : "";
+  const stem = varName
+    ? withoutExt.replace(new RegExp(`[_-]?\\{${varName}\\}[_-]?`), "").trim()
+    : withoutExt.trim();
+  return { stem, varName, ext };
+}
+
+export function joinFilenameParts(stem, varName, ext) {
+  const cleanStem = String(stem || "").trim();
+  const cleanVar = varName ? `{${varName}}` : "";
+  let cleanExt = String(ext || "").trim();
+  if (cleanExt && !cleanExt.startsWith(".")) cleanExt = `.${cleanExt}`;
+  return `${cleanStem}${cleanVar}${cleanExt}`;
+}
+
+export function toTitleCase(str) {
+  return String(str ?? "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    .trim();
+}
+
+export function humanizeIdentifier(id) {
+  if (!id) return "";
+  return toTitleCase(id);
+}
+
+export function humanizeAgentName(agentId) {
+  if (!agentId) return "Agent";
+  const norm = String(agentId).trim().toLowerCase();
+  if (norm === "orchestrator" || norm === "auto") return "Auto (Orchestrator)";
+  return toTitleCase(agentId);
+}
+
+export function buildWorkflowDictionary(doc) {
+  const steps = new Map();
+  const outputs = new Map();
+  const verifications = new Map();
+  if (doc && Array.isArray(doc.steps)) {
+    for (const step of doc.steps) {
+      if (!step || !step.id) continue;
+      steps.set(step.id, step.name || humanizeIdentifier(step.id));
+      if (Array.isArray(step.outputs)) {
+        for (const o of step.outputs) {
+          if (o && o.name) {
+            outputs.set(`${step.id}.${o.name}`, o.name);
+            outputs.set(o.name, o.name);
+          }
+        }
+      }
+      if (Array.isArray(step.verification)) {
+        for (const v of step.verification) {
+          if (v && v.id) verifications.set(v.id, humanizeIdentifier(v.id));
+        }
+      }
+    }
+  }
+  return { steps, outputs, verifications };
+}
+
+export function humanizeReferencePath(pathExpr, dict) {
+  if (!pathExpr) return "";
+  const clean = String(pathExpr).replace(/^\$\{\{\s*|\s*\}\}$/g, "").trim();
+
+  const stepOutMatch = clean.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+  if (stepOutMatch) {
+    const [, sid, outName] = stepOutMatch;
+    const stepTitle = dict.steps.get(sid) || humanizeIdentifier(sid);
+    const outTitle = dict.outputs.get(`${sid}.${outName}`) || outName;
+    return `${outTitle} (from ${stepTitle})`;
+  }
+
+  const verInputMatch = clean.match(/^verification\.([a-zA-Z0-9_-]+)\.input\.([a-zA-Z0-9_]+)$/);
+  if (verInputMatch) {
+    const [, vid, field] = verInputMatch;
+    const verTitle = dict.verifications.get(vid) || humanizeIdentifier(vid);
+    const fieldTitle = humanizeIdentifier(field);
+    return `Reviewer ${fieldTitle} (${verTitle})`;
+  }
+
+  const verStderrMatch = clean.match(/^verification\.([a-zA-Z0-9_-]+)\.stderr$/);
+  if (verStderrMatch) {
+    const [, vid] = verStderrMatch;
+    const verTitle = dict.verifications.get(vid) || humanizeIdentifier(vid);
+    return `${verTitle} Error Log`;
+  }
+
+  const localOutMatch = clean.match(/^outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+  if (localOutMatch) {
+    const [, outName] = localOutMatch;
+    return dict.outputs.get(outName) || outName;
+  }
+
+  return dict.steps.get(clean) || humanizeIdentifier(clean.split(".").pop() || clean);
+}
+
+export function getIncomingInjectMap(doc) {
+  const map = new Map();
+  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+  for (const srcStep of steps) {
+    if (!srcStep || !srcStep.id) continue;
+    for (const edge of asArray(srcStep.transitions?.on_fail)) {
+      if (
+        !edge ||
+        !edge.goto ||
+        BUILDER_TERMINAL_STATES.has(edge.goto) ||
+        !edge.inject ||
+        typeof edge.inject !== "object"
+      ) {
+        continue;
+      }
+      if (!map.has(edge.goto)) map.set(edge.goto, new Map());
+      const targetSlots = map.get(edge.goto);
+      for (const [slotName, expr] of Object.entries(edge.inject)) {
+        if (!targetSlots.has(slotName)) targetSlots.set(slotName, []);
+        targetSlots.get(slotName).push({
+          srcStepId: srcStep.id,
+          srcStepName: srcStep.name || humanizeIdentifier(srcStep.id),
+          edgeId: edge.id || "",
+          expr: String(expr || ""),
+        });
+      }
+    }
+  }
+  return map;
+}
+
+export function getDownstreamForEachRequirements(step, doc) {
+  if (!step || !step.id || !Array.isArray(doc?.steps)) return [];
+  const reqs = [];
+  const outPrefix = `steps.${step.id}.outputs.`;
+  const commitsRef = `steps.${step.id}.commits`;
+  for (const ds of doc.steps) {
+    if (!ds || !ds.id || ds.id === step.id || ds.execution?.mode !== "for_each") continue;
+    const items = String(ds.execution.items || "").trim();
+    if (!items) continue;
+    const dsName = ds.name || humanizeIdentifier(ds.id);
+    if (items.startsWith(outPrefix)) {
+      reqs.push({
+        kind: "output",
+        outputName: items.slice(outPrefix.length),
+        targetStepId: ds.id,
+        targetStepName: dsName,
+        itemKey: String(ds.execution.item_key || "").trim(),
+        depField: String(ds.execution.dependency_field || "").trim(),
+      });
+    } else if (items === commitsRef) {
+      reqs.push({
+        kind: "commits",
+        targetStepId: ds.id,
+        targetStepName: dsName,
+      });
+    }
+  }
+  return reqs;
+}
+
+export function getDefaultRetryAppendix(step, doc) {
+  const injectedMap = doc && step?.id ? getIncomingInjectMap(doc).get(step.id) : null;
+  const retrySlotNames = injectedMap ? Array.from(injectedMap.keys()) : [];
+  if (retrySlotNames.length > 0) {
+    const names = retrySlotNames.map((n) => `\`${n}\``).join(", ");
+    return `On retry: inspect the injected feedback (${names}), fix the root cause without regressions, and re-verify all gates before finishing.`;
+  }
+  return DEFAULT_RETRY_INSTRUCTION;
+}
+
+export function generateStructuredStepPrompt(step, doc) {
+  if (!step) return "";
+  if (step.uses) return `Invoke reusable sub-workflow: ${step.uses}`;
+  const wfDoc = Array.isArray(doc) ? { steps: doc } : doc || { steps: [] };
+  const dict = buildWorkflowDictionary(wfDoc);
+  const stepTitle = step.name || humanizeIdentifier(step.id);
+  const rawAgent = String(step.executor?.agent || step.executor?.role || "").trim();
+  const isAutoAgent =
+    !rawAgent || rawAgent.toLowerCase() === "orchestrator" || rawAgent.toLowerCase() === "auto";
+  const roleName = isAutoAgent ? "" : humanizeAgentName(rawAgent);
+  const article = /^[aeiou]/i.test(roleName) ? "an" : "a";
+  const inputs = Array.isArray(step.inputs) ? step.inputs.filter((i) => i && i.name) : [];
+  const reqInputs = inputs.filter((i) => i.required !== false || i.from || i.source);
+  const outputs = Array.isArray(step.outputs) ? step.outputs.filter((o) => o && o.name) : [];
+  const vers = Array.isArray(step.verification) ? step.verification.filter(Boolean) : [];
+
+  const sections = [];
+  sections.push(
+    isAutoAgent
+      ? `Your role is the specialist assigned by the orchestrator for the "${stepTitle}" step.`
+      : `Your role is ${article} ${roleName} responsible for the "${stepTitle}" step.`,
+  );
+  sections.push("");
+  sections.push("1. Objective");
+  sections.push(`   - Execute the "${stepTitle}" step accurately using the inputs below.`);
+  if (step.execution?.mode === "for_each") {
+    const itemSrc = step.execution.items || "upstream list";
+    const fieldNote = step.execution.item_key ? ` (field: \`${step.execution.item_key}\`)` : "";
+    sections.push(`   - Process each assigned item from \`${itemSrc}\`${fieldNote} independently.`);
+  }
+  sections.push("   - Produce every required deliverable and verify all criteria before finishing.");
+
+  const wfDir = wfDoc?.workspace?.dir || "";
+  const injectedSlotsForPrompt = getIncomingInjectMap(wfDoc).get(step.id) || new Map();
+  const optInputs = (Array.isArray(step.inputs) ? step.inputs : []).filter(
+    (i) => i && i.name && i.required === false && !injectedSlotsForPrompt.has(i.name),
+  );
+  sections.push("");
+  sections.push("2. Inputs to Read");
+  if (reqInputs.length > 0 || optInputs.length > 0) {
+    for (const inp of reqInputs) {
+      const origin = inp.from
+        ? humanizeReferencePath(inp.from, dict)
+        : inp.source
+          ? `source: ${inp.source}`
+          : "provided at start";
+      const loc = inp.path
+        ? `, file: \`${inp.path}\``
+        : inp.dir || wfDir
+          ? `, dir: \`${inp.dir || wfDir}\``
+          : "";
+      sections.push(`   - Read \`${inp.name}\` (${origin}${loc}).`);
+    }
+    for (const inp of optInputs) {
+      const origin = inp.from
+        ? humanizeReferencePath(inp.from, dict)
+        : inp.source
+          ? `source: ${inp.source}`
+          : "optional";
+      const loc = inp.path
+        ? `, file: \`${inp.path}\``
+        : inp.dir || wfDir
+          ? `, dir: \`${inp.dir || wfDir}\``
+          : "";
+      sections.push(
+        `   - Optional: read \`${inp.name}\` if present, skip if missing (${origin}${loc}).`,
+      );
+    }
+  } else {
+    sections.push("   - Read the trigger payload and workflow context.");
+  }
+
+  const downstreamFeReqs = getDownstreamForEachRequirements(step, wfDoc);
+  const commitReqs = downstreamFeReqs.filter((r) => r.kind === "commits");
+  sections.push("");
+  sections.push("3. Required Outputs");
+  if (outputs.length > 0 || commitReqs.length > 0) {
+    for (const o of outputs) {
+      const loc = o.path
+        ? ` at \`${o.path}\``
+        : o.dir || wfDir
+          ? ` in \`${o.dir || wfDir}\``
+          : "";
+      const verb = o.mode === "update" ? "Update and save" : "Produce";
+      const outReqs = downstreamFeReqs.filter((r) => r.kind === "output" && r.outputName === o.name);
+      sections.push(`   - ${verb} \`${o.name}\`${loc}.`);
+      for (const req of outReqs) {
+        const parts = [];
+        if (req.itemKey) parts.push(`list items under \`${req.itemKey}\``);
+        if (req.depField) {
+          parts.push(`include \`${req.depField}\` on each item for execution ordering`);
+        }
+        if (parts.length > 0) {
+          sections.push(
+            `     - Formatting for parallel "${req.targetStepName}": ${parts.join(" and ")}.`,
+          );
+        } else {
+          sections.push(
+            `     - Structure clearly as discrete items for parallel "${req.targetStepName}".`,
+          );
+        }
+      }
+    }
+    for (const req of commitReqs) {
+      sections.push(
+        `   - Create clean, atomic git commits (each commit will be processed in parallel by "${req.targetStepName}").`,
+      );
+    }
+  } else {
+    sections.push("   - Write a clear summary of your results for the next step.");
+  }
+
+  if (vers.length > 0) {
+    sections.push("");
+    sections.push("4. Verification Criteria (must pass before handing off)");
+    for (const v of vers) {
+      if (v.type === "deterministic") {
+        sections.push(
+          `   - Run \`${v.command || v.rule || ""}\` and verify it exits with code ${v.expectExitCode ?? 0}.`,
+        );
+      } else if (v.type === "judge") {
+        sections.push(
+          `   - Ensure your output satisfies the AI Review criteria: ${v.rubric || v.rule || "meets quality rubric"}`,
+        );
+      } else if (v.type === "human") {
+        sections.push(
+          `   - Prepare the output clearly for Human Approval: ${v.message || "ready for sign-off"}`,
+        );
+      }
+    }
+  }
+
+  return sections.join("\n");
+}
+
+export function buildFullStepInstructions(step, doc) {
+  const basePrompt = generateStructuredStepPrompt(step, doc);
+  const extra = String(step?.custom_instructions || "").trim();
+  const hasVers = Array.isArray(step?.verification) && step.verification.length > 0;
+  const nextNum = hasVers ? 5 : 4;
+  return extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
+}
+
+export function syncAutoStepInstructions(doc) {
+  if (!doc || !Array.isArray(doc.steps)) return doc;
+  const retryTargets = new Set();
+  for (const src of doc.steps) {
+    for (const fe of asArray(src?.transitions?.on_fail)) {
+      if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto)) {
+        retryTargets.add(fe.goto);
+      }
+    }
+  }
+  const steps = doc.steps.map((step) => {
+    if (!step || typeof step !== "object") return step;
+    if (step.uses !== undefined && step.uses !== null) return step;
+    const next = {
+      ...step,
+      instructions: buildFullStepInstructions(step, doc),
+    };
+    if (retryTargets.has(step.id)) {
+      next.retry_instruction = getDefaultRetryAppendix(step, doc);
+    } else {
+      delete next.retry_instruction;
+    }
+    return next;
+  });
+  return { ...doc, steps };
+}
+
+export function createEmptyStep(index, prevStepId) {
+  const id = `step_${index + 1}`;
+  return {
+    id,
+    name: `Step ${index + 1}`,
+    trigger:
+      index === 0
+        ? { type: "manual" }
+        : {
+            type: "after_step",
+            from: prevStepId ? [prevStepId] : [],
+            join: "all",
+          },
+    inputs: [],
+    executor: {
+      agent: "orchestrator",
+      model: "orchestrator",
+      effort: "medium",
+    },
+    instructions: "",
+    verification: [],
+    outputs: [],
+    transitions: {
+      on_pass: { goto: "END" },
+    },
+  };
+}
+
+export function createBlankWorkflow(specVersion = "0.4") {
+  const step1 = createEmptyStep(0);
+  const doc = {
+    specVersion: String(specVersion || "0.4"),
+    kind: "AgenticWorkflow",
+    orchestration: "orchestrator",
+    metadata: {
+      id: "new-workflow",
+      name: "Untitled Workflow",
+      version: "0.1.0",
+    },
+    workspace: {
+      dir: "",
+      variables: [],
+    },
+    steps: [step1],
+  };
+  return syncAutoStepInstructions(doc);
+}
+
+export function computeBuilderGraph(steps = []) {
+  const list = Array.isArray(steps) ? steps : [];
+  const idxById = new Map();
+  list.forEach((s, i) => {
+    if (s?.id) idxById.set(s.id, i);
+  });
+
+  const incomingByStep = new Map();
+  const parallelPeersByStep = new Map();
+  const forwardAdj = new Map();
+  const retryTargetIds = new Set();
+
+  for (const s of list) {
+    if (!s?.id) continue;
+    incomingByStep.set(s.id, []);
+    parallelPeersByStep.set(s.id, new Set());
+    forwardAdj.set(s.id, new Set());
+  }
+
+  list.forEach((s, srcIdx) => {
+    if (!s?.id) return;
+    const srcName = s.name || s.id;
+    for (const pe of asArray(s.transitions?.on_pass)) {
+      if (pe?.goto && pe.goto !== s.id && incomingByStep.has(pe.goto)) {
+        incomingByStep.get(pe.goto).push({ stepId: s.id, stepName: srcName, kind: "pass" });
+        const dstIdx = idxById.get(pe.goto);
+        if (typeof dstIdx === "number" && dstIdx > srcIdx) {
+          forwardAdj.get(s.id).add(pe.goto);
+        }
+      }
+      if (Array.isArray(pe?.parallel)) {
+        for (const target of pe.parallel) {
+          if (target && target !== s.id && incomingByStep.has(target)) {
+            incomingByStep.get(target).push({ stepId: s.id, stepName: srcName, kind: "pass" });
+            const dstIdx = idxById.get(target);
+            if (typeof dstIdx === "number" && dstIdx > srcIdx) {
+              forwardAdj.get(s.id).add(target);
+            }
+          }
+          if (target && parallelPeersByStep.has(target)) {
+            for (const peer of pe.parallel) {
+              if (peer && peer !== target) parallelPeersByStep.get(target).add(peer);
+            }
+          }
+        }
+      }
+    }
+    for (const fe of asArray(s.transitions?.on_fail)) {
+      if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto)) {
+        retryTargetIds.add(fe.goto);
+        if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
+          incomingByStep.get(fe.goto).push({ stepId: s.id, stepName: srcName, kind: "fail" });
+        }
+      }
+    }
+  });
+
+  const canReach = (start, target, blockedEdge = null) => {
+    const visited = new Set([start]);
+    const queue = [start];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const nxt of forwardAdj.get(cur) || []) {
+        if (blockedEdge && cur === blockedEdge[0] && nxt === blockedEdge[1]) continue;
+        if (nxt === target) return true;
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return false;
+  };
+
+  const isTrueBypass = (srcId, dstId) => {
+    if (!canReach(srcId, dstId, [srcId, dstId])) return false;
+    return list.some(
+      (mid) =>
+        mid?.id &&
+        mid.id !== srcId &&
+        mid.id !== dstId &&
+        canReach(srcId, mid.id, [srcId, dstId]) &&
+        canReach(mid.id, dstId, [srcId, dstId]),
+    );
+  };
+
+  const bypassByStep = new Map();
+  const retryByStep = new Map();
+  const skipLanes = [];
+  const retryLanes = [];
+
+  list.forEach((s, srcIdx) => {
+    if (!s?.id) return;
+    const skips = [];
+    for (const pe of asArray(s.transitions?.on_pass)) {
+      if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto) && isTrueBypass(s.id, pe.goto)) {
+        skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+        const dstIdx = idxById.get(pe.goto);
+        if (typeof dstIdx === "number" && dstIdx > srcIdx) {
+          skipLanes.push({ srcIdx, dstIdx });
+        }
+      }
+    }
+    if (skips.length > 0) bypassByStep.set(s.id, skips);
+
+    const retries = [];
+    for (const fe of asArray(s.transitions?.on_fail)) {
+      if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto)) {
+        retries.push(`↺ ${fe.goto} (max ${fe.bounds?.max ?? 1})`);
+        const dstIdx = idxById.get(fe.goto);
+        if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+          retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+        }
+      }
+    }
+    if (retries.length > 0) retryByStep.set(s.id, retries);
+  });
+
+  skipLanes.sort((a, b) => a.dstIdx - a.srcIdx - (b.dstIdx - b.srcIdx));
+  retryLanes.sort((a, b) => a.srcIdx - a.dstIdx - (b.srcIdx - b.dstIdx));
+
+  return {
+    incomingByStep,
+    parallelPeersByStep,
+    retryTargetIds,
+    bypassByStep,
+    retryByStep,
+    skipLanes,
+    retryLanes,
+    isTrueBypass,
+  };
+}
+
+export function deleteStepAndRewire(doc, idx) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+  if (idx < 0 || idx >= steps.length) return doc;
+  const deletedId = steps[idx]?.id;
+  const replacementTarget = steps[idx + 1]?.id || "END";
+  const remaining = steps
+    .filter((_, i) => i !== idx)
+    .map((s, newIdx) => {
+      const nextStep = { ...s };
+      if (nextStep.transitions?.on_pass) {
+        const passArr = asArray(nextStep.transitions.on_pass).map((pe) => {
+          if (Array.isArray(pe.parallel)) {
+            const filtered = pe.parallel.filter((id) => id !== deletedId);
+            return filtered.length >= 2
+              ? { ...pe, parallel: filtered }
+              : { when: pe.when, goto: filtered[0] || replacementTarget };
+          }
+          if (pe.goto === deletedId) {
+            return { ...pe, goto: replacementTarget };
+          }
+          return pe;
+        });
+        nextStep.transitions = {
+          ...nextStep.transitions,
+          on_pass: passArr.length === 1 ? passArr[0] : passArr,
+        };
+      }
+      if (nextStep.transitions?.on_fail) {
+        const failArr = asArray(nextStep.transitions.on_fail).filter(
+          (fe) => fe.goto !== deletedId,
+        );
+        nextStep.transitions = {
+          ...nextStep.transitions,
+          on_fail:
+            failArr.length === 0 ? undefined : failArr.length === 1 ? failArr[0] : failArr,
+        };
+      }
+      if (nextStep.inputs?.length) {
+        nextStep.inputs = nextStep.inputs.map((inp) =>
+          inp.from === deletedId ? { ...inp, from: undefined } : inp,
+        );
+      }
+      if (nextStep.trigger) {
+        const trig = { ...nextStep.trigger };
+        if (Array.isArray(trig.from)) {
+          trig.from = trig.from.filter((id) => id !== deletedId);
+        }
+        if (Array.isArray(trig.or_after_step)) {
+          const filtered = trig.or_after_step.filter((id) => id !== deletedId);
+          trig.or_after_step = filtered.length > 0 ? filtered : undefined;
+        }
+        if (newIdx === 0 && trig.type === "after_step") {
+          trig.type = "manual";
+        }
+        nextStep.trigger = trig;
+      }
+      return nextStep;
+    });
+  return syncAutoStepInstructions({ ...doc, steps: remaining });
+}
+
+export function insertStepAndRewire(doc, afterIdx) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps.map((s) => ({ ...s })) : [];
+  const prevStep = steps[afterIdx];
+  const afterStep = steps[afterIdx + 1];
+  const existingIds = new Set(steps.map((s) => s.id));
+  let n = steps.length + 1;
+  while (existingIds.has(`step_${n}`)) n += 1;
+  const newStep = createEmptyStep(n - 1, prevStep?.id);
+  newStep.id = `step_${n}`;
+  newStep.name = `Step ${n}`;
+  if (afterStep) {
+    newStep.transitions = { on_pass: { goto: afterStep.id } };
+    if (
+      prevStep?.transitions?.on_pass &&
+      !Array.isArray(prevStep.transitions.on_pass) &&
+      prevStep.transitions.on_pass.goto === afterStep.id
+    ) {
+      prevStep.transitions = {
+        ...prevStep.transitions,
+        on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
+      };
+    }
+  } else if (
+    prevStep?.transitions?.on_pass &&
+    !Array.isArray(prevStep.transitions.on_pass) &&
+    (!prevStep.transitions.on_pass.goto || prevStep.transitions.on_pass.goto === "END") &&
+    !Array.isArray(prevStep.transitions.on_pass.parallel)
+  ) {
+    prevStep.transitions = {
+      ...prevStep.transitions,
+      on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
+    };
+  }
+  steps.splice(afterIdx + 1, 0, newStep);
+  return { doc: syncAutoStepInstructions({ ...doc, steps }), newStep };
+}

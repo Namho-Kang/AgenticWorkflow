@@ -1,3 +1,4 @@
+// AUTO-GENERATED FROM core/ — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
 /**
  * AgenticWorkflow Live Execution Engine (Pure ESM, Zero Imports)
  *

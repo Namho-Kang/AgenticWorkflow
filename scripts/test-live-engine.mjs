@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseYaml } from "./install-workflow.mjs";
+import { syncCore } from "./sync-core.mjs";
 import { listMatches as runnerListMatches } from "./workflow-runner.mjs";
 import {
   substituteVars,
@@ -1715,6 +1716,11 @@ test("executeWorkflowGraph supports Resume fast-forward across parallel forks, o
   assert.equal(boundsRes.ok, false);
   assert.equal(boundsRes.terminal, "ABORT");
   assert.equal(boundsRes.stepRunCounts.get("loop"), 2);
+});
+
+test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {
+  const res = syncCore({ checkOnly: true, quiet: true });
+  assert.equal(res.ok, true, `Out-of-sync targets: ${res.drifted.join(", ")}. Run node scripts/sync-core.mjs`);
 });
 
 // ---------------------------------------------------------------------------

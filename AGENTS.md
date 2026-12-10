@@ -12,6 +12,10 @@ All root Node.js scripts under `scripts/` use built-in modules only. Do not run 
 
 ```text
 index.html                         Single-file web studio (Flow + Kanban + Visual Builder + YAML, GitHub Pages entry)
+core/
+  builder-core.js                  SINGLE SOURCE OF TRUTH for Builder domain rules, auto-prompt, retry appendix, graph & step rewiring
+  builder-core.d.ts                TypeScript declarations for core/builder-core.js
+  live-engine.js                   SINGLE SOURCE OF TRUTH for DAG scheduler & live execution engine
 spec/
   workflow.schema.json             JSON Schema (Draft 2020-12) for AgenticWorkflow (single source of truth for specVersion)
   events.schema.json               JSON Schema for the Runtime Event Protocol (SSE / NDJSON)
@@ -32,6 +36,7 @@ scripts/
   detect-env.mjs                   Real-time scanner for installed agent CLIs and live model lists
   spec-version.mjs                 Reads specVersion single source of truth from spec/workflow.schema.json
   yaml-json.mjs                    Lossless YAML <-> JSON & folder scan helper for Herdr mods
+  sync-core.mjs                    Syncs canonical core/ modules to index.html, herdr-mods/, and paseo-plugin/ (--check drift guard)
   validate-workflow.mjs            Static and semantic YAML/graph validator
   test-live-engine.mjs             Unit test suite for the unified DAG scheduler & live execution engine
   install-workflow.mjs             Installs a specific workflow YAML into a target project
@@ -112,6 +117,7 @@ node scripts/serve.mjs --port 9090
 
 ## Working in this repository
 
+- **Single Source of Truth (`core/`)**: Never duplicate shared Builder or Engine logic in `index.html`, `herdr-mods/`, or `paseo-plugin/`. Edit `core/builder-core.js` or `core/live-engine.js`, then run `node scripts/sync-core.mjs` (and verify with `node scripts/sync-core.mjs --check`).
 - Keep `env-profile.json`, `local-workflows/`, and `paseo-plugin/node_modules/` untracked (all in `.gitignore`).
 - Keep workflows stored in `.agenticWorkflows/<id>.yaml`; never hardcode `specVersion`, model versions, or shell paths.
 - After editing `index.html`, check inline script syntax with `node -e` and test the local server.

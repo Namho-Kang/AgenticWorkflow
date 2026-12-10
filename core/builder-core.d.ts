@@ -1,0 +1,76 @@
+import type { WorkflowDoc, WorkflowStep } from "../paseo-plugin/shared/contracts";
+
+export declare const BUILDER_TERMINAL_STATES: Set<string>;
+export declare const DEFAULT_RETRY_INSTRUCTION: string;
+
+export declare function slugifyId(raw: string): string;
+export declare function asArray<T>(val: T | T[] | undefined | null): T[];
+export declare function splitFilenameParts(rawName: string): {
+  stem: string;
+  varName: string;
+  ext: string;
+};
+export declare function joinFilenameParts(stem: string, varName: string, ext: string): string;
+export declare function toTitleCase(str: string): string;
+export declare function humanizeIdentifier(id: string): string;
+export declare function humanizeAgentName(agentId: string): string;
+export declare function buildWorkflowDictionary(doc: WorkflowDoc | null | undefined): {
+  steps: Map<string, string>;
+  outputs: Map<string, string>;
+  verifications: Map<string, string>;
+};
+export declare function humanizeReferencePath(
+  pathExpr: string,
+  dict: ReturnType<typeof buildWorkflowDictionary>,
+): string;
+export declare function getIncomingInjectMap(
+  doc: WorkflowDoc | null | undefined,
+): Map<
+  string,
+  Map<string, Array<{ srcStepId: string; srcStepName: string; edgeId: string; expr: string }>>
+>;
+export declare function getDownstreamForEachRequirements(
+  step: WorkflowStep,
+  doc: WorkflowDoc | null | undefined,
+): Array<
+  | {
+      kind: "output";
+      outputName: string;
+      targetStepId: string;
+      targetStepName: string;
+      itemKey: string;
+      depField: string;
+    }
+  | {
+      kind: "commits";
+      targetStepId: string;
+      targetStepName: string;
+    }
+>;
+export declare function getDefaultRetryAppendix(
+  step: WorkflowStep,
+  doc: WorkflowDoc | null | undefined,
+): string;
+export declare function generateStructuredStepPrompt(
+  step: WorkflowStep,
+  doc: WorkflowDoc | WorkflowStep[] | null | undefined,
+): string;
+export declare function buildFullStepInstructions(step: WorkflowStep, doc: WorkflowDoc): string;
+export declare function syncAutoStepInstructions(doc: WorkflowDoc): WorkflowDoc;
+export declare function createEmptyStep(index: number, prevStepId?: string): WorkflowStep;
+export declare function createBlankWorkflow(specVersion?: string): WorkflowDoc;
+export declare function computeBuilderGraph(steps?: WorkflowStep[]): {
+  incomingByStep: Map<string, Array<{ stepId: string; stepName: string; kind: "pass" | "fail" }>>;
+  parallelPeersByStep: Map<string, Set<string>>;
+  retryTargetIds: Set<string>;
+  bypassByStep: Map<string, string[]>;
+  retryByStep: Map<string, string[]>;
+  skipLanes: Array<{ srcIdx: number; dstIdx: number }>;
+  retryLanes: Array<{ srcIdx: number; dstIdx: number; max: number }>;
+  isTrueBypass: (srcId: string, dstId: string) => boolean;
+};
+export declare function deleteStepAndRewire(doc: WorkflowDoc, idx: number): WorkflowDoc;
+export declare function insertStepAndRewire(
+  doc: WorkflowDoc,
+  afterIdx: number,
+): { doc: WorkflowDoc; newStep: WorkflowStep };
