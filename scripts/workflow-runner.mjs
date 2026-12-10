@@ -644,15 +644,35 @@ function stripAnsi(str) {
 function spawnAsync(
   command,
   args,
-  { cwd, shell = false, timeoutMs = 180000, env = process.env, onStdoutLine = null, onStderrLine = null } = {}
+  {
+    cwd,
+    shell = false,
+    timeoutMs = 180000,
+    env = process.env,
+    signal = null,
+    onStdoutLine = null,
+    onStderrLine = null,
+  } = {}
 ) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        aborted: true,
+        error: 'Aborted by user',
+      });
+      return;
+    }
     let stdout = '';
     let stderr = '';
     let stdoutLineBuf = '';
     let stderrLineBuf = '';
     let settled = false;
     let timedOut = false;
+    let aborted = false;
 
     const emitLines = (chunkText, isStderr) => {
       const cb = isStderr ? onStderrLine : onStdoutLine;
@@ -702,24 +722,36 @@ function spawnAsync(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    const killChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (!settled) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 3000);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
-            setTimeout(() => {
-              if (!settled) {
-                try {
-                  child.kill('SIGKILL');
-                } catch {
-                  // ignore
-                }
-              }
-            }, 3000);
+            killChild();
           }, timeoutMs)
         : null;
 
@@ -738,13 +770,15 @@ function spawnAsync(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
       flushLineBuffers();
       resolve({
         exitCode: code,
         stdout,
         stderr,
         timedOut,
-        error,
+        aborted,
+        error: aborted ? 'Aborted by user' : error,
       });
     };
 
@@ -886,7 +920,18 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
   };
 }
 
-async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, catalog, useHerdr = false, timeoutSec, onLog }) {
+async function executeAgentPrompt({
+  step,
+  workflowId,
+  cwd,
+  prompt,
+  runtimeId,
+  catalog,
+  useHerdr = false,
+  timeoutSec,
+  signal = null,
+  onLog,
+}) {
   const resolved = resolveProviderRuntime(runtimeId, step, catalog);
   if (!resolved.binary) {
     return {
@@ -932,6 +977,7 @@ async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, ca
     cwd,
     shell: false,
     timeoutMs: timeoutSec * 1000,
+    signal,
     onStdoutLine: (line) => onLog(line, 'info'),
     onStderrLine: (line) => onLog(line, 'error'),
   });
@@ -1104,6 +1150,10 @@ export async function executeWorkflowHeadless(
     depth = 0,
     runId: providedRunId = null,
     startStepId = null,
+    initialCompletedSteps = null,
+    initialRetryCounts = null,
+    initialStepRunCounts = null,
+    signal = null,
     onHumanGate = null,
     maxSteps = 200,
   } = {}
@@ -1303,6 +1353,7 @@ export async function executeWorkflowHeadless(
           onEvent,
           useHerdr,
           depth: depth + 1,
+          signal,
           onHumanGate,
           maxSteps,
         });
@@ -1356,6 +1407,7 @@ export async function executeWorkflowHeadless(
               catalog,
               useHerdr,
               timeoutSec,
+              signal,
               onLog: (m, lvl) => logStep(`[item:${item.id}] ${m}`, lvl || 'info'),
             });
             return { ok: execRes.ok, item, error: execRes.error, stdout: execRes.stdout };
@@ -1392,6 +1444,7 @@ export async function executeWorkflowHeadless(
           catalog,
           useHerdr,
           timeoutSec,
+          signal,
           onLog: (m, lvl) => logStep(m, lvl || 'info'),
         });
         if (!execRes.ok) {
@@ -1400,6 +1453,10 @@ export async function executeWorkflowHeadless(
           logStep(stepFailureReason, 'error');
         }
       }
+    }
+
+    if (signal?.aborted) {
+      return { outcome: 'abort', reason: 'Aborted by user' };
     }
 
     // 4. Capture git commits (if in a git repo) & load step outputs into context
@@ -1438,9 +1495,13 @@ export async function executeWorkflowHeadless(
               cwd: workingDir,
               shell: true,
               timeoutMs: cmdTimeout,
+              signal,
               onStdoutLine: (line) => logStep(line, 'info'),
               onStderrLine: (line) => logStep(line, 'error'),
             });
+            if (signal?.aborted || res.aborted) {
+              return { outcome: 'abort', reason: 'Aborted by user' };
+            }
             const ok = !res.timedOut && res.exitCode === expected;
             verificationCtx[gateId] = {
               exitCode: res.exitCode,
@@ -1509,6 +1570,7 @@ export async function executeWorkflowHeadless(
                   catalog,
                   useHerdr,
                   timeoutSec: Math.min(timeoutSec, 180),
+                  signal,
                   onLog: (m, lvl) => logStep(`[judge:${gateId}] ${m}`, lvl || 'info'),
                 });
                 if (!judgeRun.ok) {
@@ -1549,6 +1611,9 @@ export async function executeWorkflowHeadless(
               trigger: baseExtraCtx.trigger,
             };
             const res = await onHumanGate({ runId, workflowId, step: effectiveStep, gate, ctx: evalCtx });
+            if (signal?.aborted || res?.decision === 'abort' || res?.outcome === 'abort') {
+              return { outcome: 'abort', reason: 'Aborted by user' };
+            }
             const decName = res?.decision || 'approve';
             const decDef = gate.decisions?.[decName];
             const outcome = decDef?.outcome || (decName === 'reject' ? 'fail' : 'pass');
@@ -1633,12 +1698,37 @@ export async function executeWorkflowHeadless(
     };
   }
 
+  // Preload outputs of preserved upstream/sibling completed steps so downstream `when:` expressions work
+  const normalizedInitialCompleted = [];
+  if (initialCompletedSteps && typeof initialCompletedSteps[Symbol.iterator] === 'function') {
+    for (const id of initialCompletedSteps) {
+      if (typeof id === 'string' && stepMap.has(id) && id !== entryStep.id) {
+        normalizedInitialCompleted.push(id);
+        const prevStep = stepMap.get(id);
+        if (prevStep) {
+          try {
+            const prevOut = await loadStepOutputsContext(prevStep, workingDir, varValues, readFileAsync, baseExtraCtx);
+            baseExtraCtx.steps[id] = {
+              outputs: { ...(prevOut?.byName || {}), ...(prevOut?.byStem || {}) },
+              commits: [],
+            };
+          } catch {
+            // ignore optional preload error
+          }
+        }
+      }
+    }
+  }
+
   let graphResult;
   try {
     graphResult = await executeWorkflowGraph(doc, {
       startStepId: entryStep.id,
+      initialCompletedSteps: normalizedInitialCompleted.length > 0 ? normalizedInitialCompleted : undefined,
+      initialRetryCounts: initialRetryCounts || undefined,
+      initialStepRunCounts: initialStepRunCounts || undefined,
       maxTotalExecutions: maxSteps,
-      isAborted: () => Boolean(pausedWaitingHuman),
+      isAborted: () => Boolean(pausedWaitingHuman || signal?.aborted),
 
       runStep: async (step, { retryContext }) => executeSingleStep(step, retryContext || null),
 

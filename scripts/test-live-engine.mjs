@@ -46,6 +46,8 @@ import {
   RUNNING_BORDER_ANIM,
   CANVAS_ZOOM_BOUNDS,
   waitMinimumDuration,
+  stepCardRunActionMeta,
+  buildRerunSeedState,
 } from "../core/live-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1836,6 +1838,96 @@ test("core/ shared timing, visual constants, and A2UI/OpenUI/Runtime exporters w
   assert.ok(openui.includes('approveStep'));
   const rtGuide = buildRuntimeInstallSummary(sample, "claude-code");
   assert.ok(rtGuide.includes("--runtime claude-code"));
+});
+
+test("buildRerunSeedState & stepCardRunActionMeta handle mid-graph and post-fork reruns cleanly", async () => {
+  assert.equal(stepCardRunActionMeta("passed").label, "✓ Passed · Re-run ▷");
+  assert.equal(stepCardRunActionMeta("passed").clickable, true);
+  assert.equal(stepCardRunActionMeta("failed").label, "✕ Failed · Retry ▷");
+  assert.equal(stepCardRunActionMeta("failed").clickable, true);
+  assert.equal(stepCardRunActionMeta("idle").label, "Run step ▷");
+  assert.equal(stepCardRunActionMeta("running").clickable, false);
+  assert.equal(stepCardRunActionMeta("blocked").clickable, false);
+
+  const diamondDoc = {
+    steps: [
+      { id: "fs_analysis", transitions: { on_pass: [{ parallel: ["design", "test_analysis"] }] } },
+      { id: "design", transitions: { on_pass: [{ goto: "implement" }] } },
+      { id: "implement", transitions: { on_pass: [{ goto: "code_review" }] } },
+      { id: "code_review", transitions: { on_pass: [{ goto: "test" }], on_fail: [{ id: "cr_retry", goto: "implement" }] } },
+      { id: "test_analysis", transitions: { on_pass: [{ goto: "test_review" }] } },
+      { id: "test_review", transitions: { on_pass: [{ goto: "test" }], on_fail: [{ id: "tr_retry", goto: "test_analysis" }] } },
+      { id: "test", trigger: { type: "after_step", from: ["code_review", "test_review"], join: "all" }, transitions: { on_pass: [{ goto: "END" }] } },
+    ],
+  };
+
+  const prev = {
+    stepStatus: {
+      fs_analysis: "passed",
+      design: "passed",
+      implement: "passed",
+      code_review: "failed",
+      test_analysis: "passed",
+      test_review: "passed",
+      test: "idle",
+    },
+    stepAgents: {
+      fs_analysis: { agentId: "ag_fs" },
+      design: { agentId: "ag_des" },
+      implement: { agentId: "ag_imp" },
+      test_review: { agentId: "ag_tr" },
+    },
+    stepRunCounts: { fs_analysis: 1, design: 1, implement: 2, test_review: 1 },
+    retryCounts: { "code_review->implement": 1, cr_retry: 1, tr_retry: 2 },
+  };
+
+  // Mid-workflow rerun from `implement`: preserves upstream + sibling branch, clears downstream
+  const seed = buildRerunSeedState(diamondDoc, "implement", prev);
+  assert.equal(seed.isPartialRerun, true);
+  assert.deepEqual(seed.completedSteps.sort(), ["design", "fs_analysis", "test_analysis", "test_review"]);
+  assert.equal(seed.stepStatus.fs_analysis, "passed");
+  assert.equal(seed.stepStatus.design, "passed");
+  assert.equal(seed.stepStatus.test_review, "passed");
+  assert.equal(seed.stepStatus.implement, "idle");
+  assert.equal(seed.stepStatus.code_review, "idle");
+  assert.equal(seed.stepStatus.test, "idle");
+  assert.deepEqual(Object.keys(seed.stepAgents).sort(), ["design", "fs_analysis", "test_review"]);
+  assert.deepEqual(seed.retryCounts, { tr_retry: 2 });
+
+  // Execute graph from `implement` with seeded completed steps: must run implement -> code_review -> test -> END without deadlocking join:all
+  const executed = [];
+  const res = await executeWorkflowGraph(diamondDoc, {
+    startStepId: "implement",
+    initialCompletedSteps: seed.completedSteps,
+    initialStepRunCounts: seed.stepRunCounts,
+    initialRetryCounts: seed.retryCounts,
+    runStep: async (step) => {
+      executed.push(step.id);
+      return { outcome: "passed" };
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.deepEqual(executed, ["implement", "code_review", "test"]);
+  assert.deepEqual(res.completedSteps.sort(), [
+    "code_review",
+    "design",
+    "fs_analysis",
+    "implement",
+    "test",
+    "test_analysis",
+    "test_review",
+  ]);
+
+  // Full run from start (no startStepId or entry step) clears everything
+  const fullSeed = buildRerunSeedState(diamondDoc, null, prev);
+  assert.equal(fullSeed.isPartialRerun, false);
+  assert.deepEqual(fullSeed.completedSteps, []);
+  assert.equal(fullSeed.stepStatus.fs_analysis, "idle");
+
+  const entrySeed = buildRerunSeedState(diamondDoc, "fs_analysis", prev);
+  assert.equal(entrySeed.isPartialRerun, false);
+  assert.deepEqual(entrySeed.completedSteps, []);
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

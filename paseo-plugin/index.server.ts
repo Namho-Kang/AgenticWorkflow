@@ -145,7 +145,7 @@ export default function contribute(server: PluginServerContext) {
     });
     const workspaceKey = deriveWorkspaceKey({
       workspaceId: input.workspaceId,
-      cwd: input.cwd,
+      cwd,
     });
     return runner.startRun({
       paseo: ctx.paseo,

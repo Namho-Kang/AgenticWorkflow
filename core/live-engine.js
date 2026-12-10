@@ -3191,3 +3191,132 @@ export async function waitMinimumDuration(
   }
   return true;
 }
+
+/**
+ * Canonical step card action button label & state across Web, Herdr, and Paseo.
+ */
+export function stepCardRunActionMeta(status) {
+  switch (status) {
+    case "running":
+      return { label: "Running…", kind: "running", clickable: false };
+    case "blocked":
+      return { label: "⚠ Input · Waiting", kind: "blocked", clickable: false };
+    case "passed":
+      return { label: "✓ Passed · Re-run ▷", kind: "passed", clickable: true };
+    case "failed":
+      return { label: "✕ Failed · Retry ▷", kind: "failed", clickable: true };
+    default:
+      return { label: "Run step ▷", kind: "idle", clickable: true };
+  }
+}
+
+/**
+ * Compute the seeded run state when starting or re-running a workflow from `startStepId`.
+ *
+ * - If `startStepId` is omitted/unknown (full workflow run from start): resets all steps to `idle`.
+ * - If `startStepId` is a valid step: resets `startStepId` and every step reachable from it via
+ *   `on_pass` (`collectDownstreamSteps`) back to `idle`, while preserving previously `passed`
+ *   upstream / sibling-branch steps (along with their agent/terminal references and run counts)
+ *   so Kanban/Flow cards and downstream `steps.<upstream>.outputs.*` references stay intact.
+ */
+export function buildRerunSeedState(doc, startStepId = null, prevState = {}) {
+  const steps = Array.isArray(doc?.steps)
+    ? doc.steps.filter((s) => s && typeof s.id === "string" && s.id)
+    : [];
+  const stepIds = new Set(steps.map((s) => s.id));
+
+  const stepStatus = {};
+  for (const s of steps) {
+    stepStatus[s.id] = "idle";
+  }
+
+  const hasValidStart =
+    typeof startStepId === "string" && startStepId.length > 0 && stepIds.has(startStepId);
+  if (!hasValidStart) {
+    return {
+      isPartialRerun: false,
+      downstream: new Set(stepIds),
+      completedSteps: [],
+      stepStatus,
+      stepAgents: {},
+      stepEscalation: {},
+      stepRunCounts: {},
+      retryCounts: {},
+    };
+  }
+
+  const downstream = collectDownstreamSteps(steps, startStepId);
+  const prevPassed = new Set();
+
+  if (prevState?.completedSteps && typeof prevState.completedSteps[Symbol.iterator] === "function") {
+    for (const id of prevState.completedSteps) {
+      if (typeof id === "string" && stepIds.has(id)) prevPassed.add(id);
+    }
+  }
+  const rawPrevStatus = prevState?.stepStatus;
+  if (rawPrevStatus instanceof Map) {
+    for (const [id, st] of rawPrevStatus.entries()) {
+      if (st === "passed" && stepIds.has(id)) prevPassed.add(id);
+    }
+  } else if (rawPrevStatus && typeof rawPrevStatus === "object") {
+    for (const [id, st] of Object.entries(rawPrevStatus)) {
+      if (st === "passed" && stepIds.has(id)) prevPassed.add(id);
+    }
+  }
+
+  const completedSteps = [];
+  const stepAgents = {};
+  const stepEscalation = {};
+  const stepRunCounts = {};
+  const prevAgents =
+    prevState?.stepAgents && typeof prevState.stepAgents === "object"
+      ? prevState.stepAgents
+      : prevState?.stepTerminals && typeof prevState.stepTerminals === "object"
+        ? prevState.stepTerminals
+        : {};
+  const prevEscalation =
+    prevState?.stepEscalation && typeof prevState.stepEscalation === "object"
+      ? prevState.stepEscalation
+      : {};
+  const prevRunCountsMap = toCountMap(prevState?.stepRunCounts);
+
+  for (const s of steps) {
+    if (!downstream.has(s.id) && prevPassed.has(s.id)) {
+      stepStatus[s.id] = "passed";
+      completedSteps.push(s.id);
+      if (prevAgents[s.id] !== undefined) stepAgents[s.id] = prevAgents[s.id];
+      if (prevEscalation[s.id] !== undefined) stepEscalation[s.id] = prevEscalation[s.id];
+      const cnt = prevRunCountsMap.get(s.id);
+      if (cnt) stepRunCounts[s.id] = cnt;
+    }
+  }
+
+  // Map fail-edge ids to their owning step so we only drop retries originating in downstream steps
+  const failEdgeOwner = new Map();
+  for (const s of steps) {
+    for (const fe of normalizeTransitionList(s.transitions?.on_fail)) {
+      if (fe?.id) failEdgeOwner.set(fe.id, s.id);
+    }
+  }
+  const retryCounts = {};
+  const prevRetryMap = toCountMap(prevState?.retryCounts);
+  for (const [k, v] of prevRetryMap.entries()) {
+    if (!v) continue;
+    const arrowIdx = k.indexOf("->");
+    const ownerId = arrowIdx > 0 ? k.slice(0, arrowIdx) : failEdgeOwner.get(k);
+    if (ownerId && !downstream.has(ownerId)) {
+      retryCounts[k] = v;
+    }
+  }
+
+  return {
+    isPartialRerun: completedSteps.length > 0,
+    downstream,
+    completedSteps,
+    stepStatus,
+    stepAgents,
+    stepEscalation,
+    stepRunCounts,
+    retryCounts,
+  };
+}

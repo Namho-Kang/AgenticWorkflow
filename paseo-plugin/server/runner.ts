@@ -39,6 +39,7 @@ import {
   DRY_RUN_MIN_STEP_MS,
   DRY_RUN_MIN_SUBSTEP_MS,
   waitMinimumDuration,
+  buildRerunSeedState,
   type EngineExtraCtx,
   type EngineWorkflowDoc,
   type EngineWorkflowStep,
@@ -597,11 +598,13 @@ class WorkspaceRunController {
   private readonly manualDoneWaiters = new Map<string, (res: ManualStepDoneResult) => void>();
   private currentStepId: string | null = null;
   private cachedProviders: ProviderSummary[] | null = null;
+  private superseded = false;
 
   constructor(
     params: StartRunParams,
     checkpoint: RunCheckpoint | null,
     onSnapshot: (snapshot: RunSnapshot) => void,
+    prevSnapshot: RunSnapshot | null = null,
   ) {
     this.workspaceKey = params.workspaceKey;
     this.paseo = params.paseo;
@@ -660,6 +663,32 @@ class WorkspaceRunController {
       for (const [k, v] of Object.entries(checkpoint.edgeRetryCounts || {})) {
         this.edgeRetryCounts.set(k, v);
       }
+    } else if (!params.resume && params.startStepId && prevSnapshot) {
+      const wfId = params.doc.metadata?.id || "workflow";
+      const sameWorkflow =
+        (prevSnapshot.workflowId && prevSnapshot.workflowId === wfId) ||
+        Boolean(this.filePath && prevSnapshot.filePath && path.resolve(prevSnapshot.filePath) === this.filePath);
+      if (sameWorkflow) {
+        const seed = buildRerunSeedState<StepTerminalRef, StepEscalationInfo>(
+          params.doc as unknown as EngineWorkflowDoc,
+          params.startStepId,
+          {
+            stepStatus: prevSnapshot.stepStatus,
+            stepAgents: prevSnapshot.stepAgents,
+            stepEscalation: prevSnapshot.stepEscalation,
+          },
+        );
+        for (const [k, v] of Object.entries(seed.stepStatus)) {
+          if (k in initialStepStatus) {
+            initialStepStatus[k] = v as StepStatus;
+          }
+        }
+        Object.assign(initialAgents, seed.stepAgents);
+        Object.assign(initialEscalation, seed.stepEscalation);
+        for (const id of seed.completedSteps) {
+          this.completedSteps.add(id);
+        }
+      }
     }
 
     this.snapshot = {
@@ -694,6 +723,10 @@ class WorkspaceRunController {
 
   isRunning(): boolean {
     return this.snapshot.status === "running" || this.snapshot.status === "waiting_human";
+  }
+
+  detach(): void {
+    this.superseded = true;
   }
 
   stop(): void {
@@ -760,11 +793,13 @@ class WorkspaceRunController {
   }
 
   private emit(): void {
+    if (this.superseded) return;
     this.snapshot.updatedAt = new Date().toISOString();
     this.onSnapshot(this.getSnapshot());
   }
 
   private persistCheckpoint(): void {
+    if (this.superseded) return;
     const stepRunCountsObj: Record<string, number> = {};
     for (const [k, v] of this.stepRunCounts.entries()) stepRunCountsObj[k] = v;
     const edgeRetryCountsObj: Record<string, number> = {};
@@ -1143,7 +1178,33 @@ class WorkspaceRunController {
     this.persistCheckpoint();
 
     try {
-      const initialCompleted = resume ? new Set(this.completedSteps) : undefined;
+      // Preload outputs of preserved upstream/sibling completed steps so downstream `when:` expressions work
+      if (this.completedSteps.size > 0) {
+        if (!baseExtraCtx.steps) baseExtraCtx.steps = {};
+        for (const completedId of this.completedSteps) {
+          if (completedId === entryStep.id) continue;
+          const prevStep = stepMap.get(completedId);
+          if (!prevStep) continue;
+          try {
+            const outCtx = await loadStepOutputsContext(
+              prevStep as unknown as EngineWorkflowStep,
+              this.workingDir,
+              this.snapshot.varValues,
+              readFileAsync,
+              baseExtraCtx,
+            );
+            baseExtraCtx.steps[completedId] = {
+              outputs: { ...(outCtx.byName || {}), ...(outCtx.byStem || {}) },
+              commits: [],
+            };
+          } catch {
+            // ignore optional preload failure
+          }
+        }
+      }
+
+      const initialCompleted =
+        this.completedSteps.size > 0 ? new Set(this.completedSteps) : undefined;
       if (initialCompleted && startStepId) {
         initialCompleted.delete(startStepId);
       }
@@ -1424,14 +1485,14 @@ class WorkspaceRunController {
           failureReason = `for_each failed for item(s): ${failedLabels}`;
           this.log(step.id, failureReason, "error");
         }
-        if (this.mode === "dry-run") {
-          const minMs = depth > 0 ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
-          const aborted = await waitMinimumDuration(stepStartMs, minMs, {
-            isAborted: () => this.abortController.signal.aborted,
-            sleepFn: (ms) => sleep(ms, this.abortController.signal),
-          });
-          if (aborted) return { outcome: "abort", reason: "Run stopped by user" };
-        }
+      }
+      if (this.mode === "dry-run") {
+        const minMs = depth > 0 ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
+        const aborted = await waitMinimumDuration(stepStartMs, minMs, {
+          isAborted: () => this.abortController.signal.aborted,
+          sleepFn: (ms) => sleep(ms, this.abortController.signal),
+        });
+        if (aborted) return { outcome: "abort", reason: "Run stopped by user" };
       }
     } else {
       // 3. Single step execution
@@ -2191,15 +2252,25 @@ export class WorkflowRunnerManager {
   startRun(params: StartRunParams): { runId: string; snapshot: RunSnapshot } {
     this.trackWorkspace(params.workspaceKey, params.cwd, params.workspaceId, params.paseo);
 
+    const prevSnapshot = this.lastSnapshots.get(params.workspaceKey) ?? null;
     const prev = this.controllers.get(params.workspaceKey);
-    if (prev && prev.isRunning()) {
-      prev.stop();
+    if (prev) {
+      prev.detach();
+      if (prev.isRunning()) {
+        prev.stop();
+      }
     }
 
     const checkpoint = params.resume ? loadCheckpoint(params.cwd) : null;
-    const ctrl = new WorkspaceRunController(params, checkpoint, (snap) => {
-      this.broadcast(params.workspaceKey, snap);
-    });
+    const ctrl = new WorkspaceRunController(
+      params,
+      checkpoint,
+      (snap) => {
+        if (this.controllers.get(params.workspaceKey) !== ctrl) return;
+        this.broadcast(params.workspaceKey, snap);
+      },
+      prevSnapshot,
+    );
     this.controllers.set(params.workspaceKey, ctrl);
 
     const initialSnapshot = ctrl.getSnapshot();
@@ -2225,6 +2296,7 @@ export class WorkflowRunnerManager {
   resetRun(workspaceKey: string): RunSnapshot {
     const ctrl = this.controllers.get(workspaceKey);
     if (ctrl) {
+      ctrl.detach();
       if (ctrl.isRunning()) ctrl.stop();
       this.controllers.delete(workspaceKey);
     }

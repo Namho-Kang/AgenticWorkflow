@@ -42,6 +42,8 @@ import {
   RUNNING_BORDER_ANIM,
   CANVAS_ZOOM_BOUNDS,
   waitMinimumDuration,
+  stepCardRunActionMeta,
+  buildRerunSeedState,
 } from "./live-engine.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -1690,17 +1692,21 @@ export default class AgenticWorkflowCanvas extends View {
     // Dry Run: shared minimum duration from core/live-engine.js (3s top-level, 1s sub-workflow)
     const dryMinMs = isSub ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
     const dryStartedAt = Date.now();
+    const capturedRunSeq = this.runSeq || 0;
     this.ensureBorderTicker(cx);
     const wasAborted = await waitMinimumDuration(dryStartedAt, dryMinMs, {
-      isAborted: () => Boolean(this.abortRequested),
+      isAborted: () => Boolean(this.abortRequested) || (this.runSeq || 0) !== capturedRunSeq,
       sleepFn: (ms) => cx.sleep(ms),
     });
     if (wasAborted) {
-      if (!isSub) {
+      if (!isSub && (this.runSeq || 0) === capturedRunSeq) {
         const cur = getOrInitSharedState();
         updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
         cx.notify();
       }
+      return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
+    }
+    if ((this.runSeq || 0) !== capturedRunSeq) {
       return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
     }
 
@@ -1802,21 +1808,30 @@ export default class AgenticWorkflowCanvas extends View {
       triggerPayload = null,
       resumeCheckpoint = null,
       startStepId = null,
+      initialCompletedSteps = null,
+      runSeq = null,
     } = {}
   ) {
     const steps = doc?.steps || [];
     if (steps.length === 0) return { ok: true, aborted: false, reason: "" };
 
     const isSub = depth > 0;
+    const activeRunSeq = runSeq !== null ? runSeq : this.runSeq || 0;
+    const isSuperseded = () => (this.runSeq || 0) !== activeRunSeq;
     const logStep = (sid) => (isSub && parentStepId ? `${parentStepId}/${sid}` : sid);
     const cardStep = (sid) => (isSub && parentStepId ? parentStepId : sid);
     const activeRunId = runId || resumeCheckpoint?.runId || makeRunId();
     const workflowId = doc?.metadata?.id || "";
 
     const stepMap = new Map(steps.map((s) => [s.id, s]));
+    const resolvedStartId = startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id;
 
     const completedSteps = new Set(
-      Array.isArray(resumeCheckpoint?.completedSteps) ? resumeCheckpoint.completedSteps.filter((id) => stepMap.has(id)) : []
+      Array.isArray(resumeCheckpoint?.completedSteps)
+        ? resumeCheckpoint.completedSteps.filter((id) => stepMap.has(id))
+        : Array.isArray(initialCompletedSteps)
+          ? initialCompletedSteps.filter((id) => stepMap.has(id) && id !== resolvedStartId)
+          : []
     );
     const retryCounts = new Map(
       resumeCheckpoint?.retryCounts && typeof resumeCheckpoint.retryCounts === "object"
@@ -1863,9 +1878,22 @@ export default class AgenticWorkflowCanvas extends View {
     });
 
     const persistCheckpoint = (status) => {
-      if (isSub) return;
+      if (isSub || isSuperseded()) return;
       this.saveCheckpoint(cwd, buildCheckpointPayload(status));
     };
+
+    // Preload outputs of preserved upstream/sibling completed steps so downstream `when:` expressions work
+    if (completedSteps.size > 0) {
+      for (const completedId of completedSteps) {
+        if (completedId === resolvedStartId) continue;
+        const prevStep = stepMap.get(completedId);
+        if (!prevStep) continue;
+        try {
+          const outCtx = await loadStepOutputsContext(prevStep, cwd, varValues, safeReadFile, buildExtraCtx());
+          stepOutputs[completedId] = { outputs: outCtx, commits: [] };
+        } catch (_) {}
+      }
+    }
 
     if (!isSub) {
       this.activeRunCheckpoint = { cwd, build: buildCheckpointPayload };
@@ -1873,11 +1901,11 @@ export default class AgenticWorkflowCanvas extends View {
     }
 
     const graphRes = await executeWorkflowGraph(doc, {
-      startStepId: startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id,
+      startStepId: resolvedStartId,
       initialCompletedSteps: completedSteps,
       initialRetryCounts: retryCounts,
       initialStepRunCounts: stepRunCounts,
-      isAborted: () => Boolean(this.abortRequested),
+      isAborted: () => Boolean(this.abortRequested) || isSuperseded(),
 
       onResumeSkip: async (step) => {
         const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, buildExtraCtx());
@@ -2165,7 +2193,7 @@ export default class AgenticWorkflowCanvas extends View {
       appendLog("", `✕ ${graphRes.reason}`, "error");
     }
 
-    if (!isSub) {
+    if (!isSub && !isSuperseded()) {
       if (aborted) {
         const pausedSnap = buildCheckpointPayload("paused");
         this.saveCheckpoint(cwd, pausedSnap);
@@ -2200,6 +2228,7 @@ export default class AgenticWorkflowCanvas extends View {
   }
 
   resetWorkflowRun(cx) {
+    this.runSeq = (this.runSeq || 0) + 1;
     this.abortRequested = true;
     for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
     this.pendingHumans.clear();
@@ -2227,34 +2256,59 @@ export default class AgenticWorkflowCanvas extends View {
 
   async runFullWorkflow(cx, { triggerPayload = null, startStepId = null } = {}) {
     const st = getOrInitSharedState();
+    const prevStepStatus = { ...(st.stepStatus || {}) };
+    const prevStepTerminals = { ...(st.stepTerminals || {}) };
+    const prevStepEscalation = { ...(st.stepEscalation || {}) };
+
     if (st.runStatus === "running" || st.runStatus === "paused") {
+      this.runSeq = (this.runSeq || 0) + 1;
       this.abortRequested = true;
       for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
       this.pendingHumans.clear();
       this.clearAllLiveResolvers("abort");
       this.clearRejectInput();
-      if (this.activeRunCheckpoint) {
-        const snap = this.activeRunCheckpoint.build("paused");
-        this.saveCheckpoint(this.activeRunCheckpoint.cwd, snap);
-        const doneSet = new Set(snap.completedSteps || []);
-        const hasIncomplete = (st.doc?.steps || []).some((s) => !doneSet.has(s.id));
-        this.resumableCheckpoint = hasIncomplete ? snap : null;
+      if (!startStepId) {
+        if (this.activeRunCheckpoint) {
+          const snap = this.activeRunCheckpoint.build("paused");
+          this.saveCheckpoint(this.activeRunCheckpoint.cwd, snap);
+          const doneSet = new Set(snap.completedSteps || []);
+          const hasIncomplete = (st.doc?.steps || []).some((s) => !doneSet.has(s.id));
+          this.resumableCheckpoint = hasIncomplete ? snap : null;
+        }
+        updateSharedState({ runStatus: "idle", stepEscalation: {} });
+        appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
+        cx.notify();
+        return;
       }
-      updateSharedState({ runStatus: "idle", stepEscalation: {} });
-      appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
-      cx.notify();
-      return;
     }
 
     const steps = st.doc?.steps || [];
     if (steps.length === 0) return;
+
+    const myRunSeq = (this.runSeq || 0) + 1;
+    this.runSeq = myRunSeq;
     this.abortRequested = false;
     this.pendingHumans.clear();
     this.clearAllLiveResolvers("abort");
     this.clearRejectInput();
     this.resumableCheckpoint = null;
     const runId = makeRunId();
-    updateSharedState({ runStatus: "running", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
+
+    const seed = startStepId
+      ? buildRerunSeedState(st.doc, startStepId, {
+          stepStatus: prevStepStatus,
+          stepTerminals: prevStepTerminals,
+          stepEscalation: prevStepEscalation,
+        })
+      : null;
+
+    updateSharedState({
+      runStatus: "running",
+      stepStatus: seed?.isPartialRerun ? seed.stepStatus : {},
+      stepTerminals: seed?.isPartialRerun ? seed.stepAgents : {},
+      stepEscalation: seed?.isPartialRerun ? seed.stepEscalation : {},
+      logs: [],
+    });
     appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}"${startStepId ? ` from "${startStepId}"` : ""} (${st.mode}, ${runId}) ===`, "info");
     this.ensureBorderTicker(cx);
     cx.notify();
@@ -2270,9 +2324,11 @@ export default class AgenticWorkflowCanvas extends View {
       runId,
       triggerPayload,
       startStepId,
+      initialCompletedSteps: seed?.isPartialRerun ? seed.completedSteps : null,
+      runSeq: myRunSeq,
     });
 
-    if (!this.abortRequested) {
+    if (this.runSeq === myRunSeq && !this.abortRequested) {
       updateSharedState({ runStatus: "done" });
       appendLog("", res.ok ? "=== Workflow completed ===" : "=== Workflow ended with failure ===", res.ok ? "ok" : "error");
       cx.notify();
@@ -2291,6 +2347,8 @@ export default class AgenticWorkflowCanvas extends View {
       return;
     }
 
+    const myRunSeq = (this.runSeq || 0) + 1;
+    this.runSeq = myRunSeq;
     this.abortRequested = false;
     this.pendingHumans.clear();
     this.clearAllLiveResolvers("abort");
@@ -2323,6 +2381,7 @@ export default class AgenticWorkflowCanvas extends View {
       `=== Resuming "${st.doc?.metadata?.name || "Workflow"}" (${resumeMode}, ${runId}, ${doneSet.size}/${steps.length} done) ===`,
       "info"
     );
+    this.ensureBorderTicker(cx);
     cx.notify();
 
     const res = await this.executeWorkflowDoc(st.doc, {
@@ -2335,9 +2394,10 @@ export default class AgenticWorkflowCanvas extends View {
       parentStepId: null,
       runId,
       resumeCheckpoint: cp,
+      runSeq: myRunSeq,
     });
 
-    if (!this.abortRequested) {
+    if (this.runSeq === myRunSeq && !this.abortRequested) {
       updateSharedState({ runStatus: "done" });
       appendLog("", res.ok ? "=== Workflow completed ===" : "=== Workflow ended with failure ===", res.ok ? "ok" : "error");
       cx.notify();
@@ -2612,14 +2672,8 @@ export default class AgenticWorkflowCanvas extends View {
           : isPrimaryBtn
           ? "#0e1014"
           : "#d3d8e2";
-      const btnLabel =
-        status === "running"
-          ? "Running…"
-          : status === "passed"
-          ? "✓ Passed · Re-run ▷"
-          : status === "failed"
-          ? "✕ Failed · Retry ▷"
-          : "Run step ▷";
+      const actionMeta = stepCardRunActionMeta(status);
+      const btnLabel = actionMeta.label;
 
       footer = h_flex().gap(6).w_full()
         .child(

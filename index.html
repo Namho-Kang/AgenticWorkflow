@@ -5767,7 +5767,136 @@
         return true;
       }
 
-      return { extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
+      /**
+       * Canonical step card action button label & state across Web, Herdr, and Paseo.
+       */
+      function stepCardRunActionMeta(status) {
+        switch (status) {
+          case "running":
+            return { label: "Running…", kind: "running", clickable: false };
+          case "blocked":
+            return { label: "⚠ Input · Waiting", kind: "blocked", clickable: false };
+          case "passed":
+            return { label: "✓ Passed · Re-run ▷", kind: "passed", clickable: true };
+          case "failed":
+            return { label: "✕ Failed · Retry ▷", kind: "failed", clickable: true };
+          default:
+            return { label: "Run step ▷", kind: "idle", clickable: true };
+        }
+      }
+
+      /**
+       * Compute the seeded run state when starting or re-running a workflow from `startStepId`.
+       *
+       * - If `startStepId` is omitted/unknown (full workflow run from start): resets all steps to `idle`.
+       * - If `startStepId` is a valid step: resets `startStepId` and every step reachable from it via
+       *   `on_pass` (`collectDownstreamSteps`) back to `idle`, while preserving previously `passed`
+       *   upstream / sibling-branch steps (along with their agent/terminal references and run counts)
+       *   so Kanban/Flow cards and downstream `steps.<upstream>.outputs.*` references stay intact.
+       */
+      function buildRerunSeedState(doc, startStepId = null, prevState = {}) {
+        const steps = Array.isArray(doc?.steps)
+          ? doc.steps.filter((s) => s && typeof s.id === "string" && s.id)
+          : [];
+        const stepIds = new Set(steps.map((s) => s.id));
+
+        const stepStatus = {};
+        for (const s of steps) {
+          stepStatus[s.id] = "idle";
+        }
+
+        const hasValidStart =
+          typeof startStepId === "string" && startStepId.length > 0 && stepIds.has(startStepId);
+        if (!hasValidStart) {
+          return {
+            isPartialRerun: false,
+            downstream: new Set(stepIds),
+            completedSteps: [],
+            stepStatus,
+            stepAgents: {},
+            stepEscalation: {},
+            stepRunCounts: {},
+            retryCounts: {},
+          };
+        }
+
+        const downstream = collectDownstreamSteps(steps, startStepId);
+        const prevPassed = new Set();
+
+        if (prevState?.completedSteps && typeof prevState.completedSteps[Symbol.iterator] === "function") {
+          for (const id of prevState.completedSteps) {
+            if (typeof id === "string" && stepIds.has(id)) prevPassed.add(id);
+          }
+        }
+        const rawPrevStatus = prevState?.stepStatus;
+        if (rawPrevStatus instanceof Map) {
+          for (const [id, st] of rawPrevStatus.entries()) {
+            if (st === "passed" && stepIds.has(id)) prevPassed.add(id);
+          }
+        } else if (rawPrevStatus && typeof rawPrevStatus === "object") {
+          for (const [id, st] of Object.entries(rawPrevStatus)) {
+            if (st === "passed" && stepIds.has(id)) prevPassed.add(id);
+          }
+        }
+
+        const completedSteps = [];
+        const stepAgents = {};
+        const stepEscalation = {};
+        const stepRunCounts = {};
+        const prevAgents =
+          prevState?.stepAgents && typeof prevState.stepAgents === "object"
+            ? prevState.stepAgents
+            : prevState?.stepTerminals && typeof prevState.stepTerminals === "object"
+              ? prevState.stepTerminals
+              : {};
+        const prevEscalation =
+          prevState?.stepEscalation && typeof prevState.stepEscalation === "object"
+            ? prevState.stepEscalation
+            : {};
+        const prevRunCountsMap = toCountMap(prevState?.stepRunCounts);
+
+        for (const s of steps) {
+          if (!downstream.has(s.id) && prevPassed.has(s.id)) {
+            stepStatus[s.id] = "passed";
+            completedSteps.push(s.id);
+            if (prevAgents[s.id] !== undefined) stepAgents[s.id] = prevAgents[s.id];
+            if (prevEscalation[s.id] !== undefined) stepEscalation[s.id] = prevEscalation[s.id];
+            const cnt = prevRunCountsMap.get(s.id);
+            if (cnt) stepRunCounts[s.id] = cnt;
+          }
+        }
+
+        // Map fail-edge ids to their owning step so we only drop retries originating in downstream steps
+        const failEdgeOwner = new Map();
+        for (const s of steps) {
+          for (const fe of normalizeTransitionList(s.transitions?.on_fail)) {
+            if (fe?.id) failEdgeOwner.set(fe.id, s.id);
+          }
+        }
+        const retryCounts = {};
+        const prevRetryMap = toCountMap(prevState?.retryCounts);
+        for (const [k, v] of prevRetryMap.entries()) {
+          if (!v) continue;
+          const arrowIdx = k.indexOf("->");
+          const ownerId = arrowIdx > 0 ? k.slice(0, arrowIdx) : failEdgeOwner.get(k);
+          if (ownerId && !downstream.has(ownerId)) {
+            retryCounts[k] = v;
+          }
+        }
+
+        return {
+          isPartialRerun: completedSteps.length > 0,
+          downstream,
+          completedSteps,
+          stepStatus,
+          stepAgents,
+          stepEscalation,
+          stepRunCounts,
+          retryCounts,
+        };
+      }
+
+      return { extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, stepCardRunActionMeta, buildRerunSeedState, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
     })();
     // === END CORE: live-engine.js ===
 
@@ -8533,9 +8662,10 @@ steps:
           <button type="button" class="ob-run-btn ob-run-btn--reject" data-action="escalate-abort" data-step-id="${escapeHtml(step.id)}">✕ Abort</button>
         </div>`;
       }
+      const actionMeta = AWF_LIVE_ENGINE.stepCardRunActionMeta(status);
       if (status === 'passed') {
         return `<button type="button" class="ob-run-btn ob-run-btn--passed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
-          <span>✓ Passed · Re-run</span>
+          <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
           ${playSvg}
         </button>`;
       }
@@ -8547,12 +8677,12 @@ steps:
       }
       if (status === 'failed') {
         return `<button type="button" class="ob-run-btn ob-run-btn--failed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
-          <span>✕ Failed · Retry</span>
+          <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
           ${playSvg}
         </button>`;
       }
       return `<button type="button" class="ob-run-btn ${isPrimaryStyle ? 'ob-run-btn--primary' : 'ob-run-btn--secondary'}" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
-        <span>Run step</span>
+        <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
         ${playSvg}
       </button>`;
     }
@@ -16633,6 +16763,7 @@ steps:
       }
 
       const startedAt = Date.now();
+      const capturedRunSeq = state.runState.runSeq || 0;
       openRunLogDrawer(true);
       state.runState.startedSteps.add(stepId);
       state.runState.stepStatus.set(stepId, 'running');
@@ -16678,17 +16809,25 @@ steps:
       }
 
       const result = await executeStepViaApi(effectiveStep);
+      if ((state.runState.runSeq || 0) !== capturedRunSeq) {
+        return 'abort';
+      }
 
       // Dry Run minimum duration from shared core/live-engine.js (3000ms)
       if (state.runState.mode === 'dry-run') {
         const wasAborted = await AWF_LIVE_ENGINE.waitMinimumDuration(startedAt, AWF_LIVE_ENGINE.DRY_RUN_MIN_STEP_MS, {
-          isAborted: () => state.runState.abortRequested,
+          isAborted: () => state.runState.abortRequested || (state.runState.runSeq || 0) !== capturedRunSeq,
         });
         if (wasAborted) {
-          state.runState.stepStatus.set(stepId, 'idle');
-          refreshFlowCardsStatus();
+          if ((state.runState.runSeq || 0) === capturedRunSeq) {
+            state.runState.stepStatus.set(stepId, 'idle');
+            refreshFlowCardsStatus();
+          }
           return 'abort';
         }
+      }
+      if ((state.runState.runSeq || 0) !== capturedRunSeq) {
+        return 'abort';
       }
 
       // Enforce expectExitCode on deterministic gateResults (in case server returned raw exitCode)
@@ -16939,6 +17078,42 @@ steps:
       }
     }
 
+    function prepareRerunSeed(startStepId) {
+      if (!startStepId || !state.currentWorkflow) {
+        resetWorkflowRun(true);
+        return null;
+      }
+      const prevStatus = new Map(state.runState.stepStatus);
+      const prevCompleted = new Set(state.runState.completedSteps);
+      const prevExecCounts = new Map(state.runState.stepExecCounts);
+      const prevRetryCounts = new Map(state.runState.retryCounts);
+      const prevOutputs = new Map(state.runState.stepOutputs);
+      const prevContext = new Map(state.runState.stepContext);
+      const seed = AWF_LIVE_ENGINE.buildRerunSeedState(state.currentWorkflow, startStepId, {
+        stepStatus: prevStatus,
+        completedSteps: prevCompleted,
+        stepRunCounts: prevExecCounts,
+        retryCounts: prevRetryCounts,
+      });
+      resetWorkflowRun(true);
+      if (seed.isPartialRerun) {
+        for (const id of seed.completedSteps) {
+          state.runState.completedSteps.add(id);
+          state.runState.startedSteps.add(id);
+          state.runState.stepStatus.set(id, 'passed');
+          if (prevOutputs.has(id)) state.runState.stepOutputs.set(id, prevOutputs.get(id));
+          if (prevContext.has(id)) state.runState.stepContext.set(id, prevContext.get(id));
+        }
+        for (const [k, v] of Object.entries(seed.stepRunCounts || {})) {
+          state.runState.stepExecCounts.set(k, v);
+        }
+        for (const [k, v] of Object.entries(seed.retryCounts || {})) {
+          state.runState.retryCounts.set(k, v);
+        }
+      }
+      return seed;
+    }
+
     async function runLiveWorkflowOnServer({ resume = false, checkpoint = null, startStepId = null } = {}) {
       const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
       if (steps.length === 0) {
@@ -16952,8 +17127,11 @@ steps:
 
       closeLiveRunEventSource();
       state.runState.resumableCheckpoint = null;
+      let rerunSeed = null;
       if (resume && checkpoint) {
         restoreRunStateFromCheckpoint(checkpoint, steps);
+      } else if (startStepId) {
+        rerunSeed = prepareRerunSeed(startStepId);
       } else {
         resetWorkflowRun(true);
       }
@@ -16977,6 +17155,9 @@ steps:
             runtimeId: state.targetRuntime || 'portable',
             workingDir,
             startStepId: startStepId || undefined,
+            initialCompletedSteps: rerunSeed?.isPartialRerun ? rerunSeed.completedSteps : undefined,
+            initialRetryCounts: rerunSeed?.isPartialRerun ? rerunSeed.retryCounts : undefined,
+            initialStepRunCounts: rerunSeed?.isPartialRerun ? rerunSeed.stepRunCounts : undefined,
             resume: Boolean(resume),
             checkpoint: resume ? checkpoint : null,
           }),
@@ -17202,6 +17383,7 @@ steps:
 
     async function runFullWorkflow({ resume = false, checkpoint = null, startStepId = null } = {}) {
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
+        state.runState.runSeq = (state.runState.runSeq || 0) + 1;
         state.runState.abortRequested = true;
         const activeServerRunId = state.runState.serverRunId;
         closeLiveRunEventSource();
@@ -17219,10 +17401,13 @@ steps:
         }
         state.runState.pendingEscalations.clear();
         state.runState.status = 'idle';
-        appendRunLog('warn', '', 'Workflow run stopped by user.');
-        persistCheckpoint(state.runState.completedSteps.size > 0 ? 'paused' : 'idle');
-        refreshFlowCardsStatus();
-        return;
+        if (!startStepId) {
+          appendRunLog('warn', '', 'Workflow run stopped by user.');
+          persistCheckpoint(state.runState.completedSteps.size > 0 ? 'paused' : 'idle');
+          refreshFlowCardsStatus();
+          return;
+        }
+        appendRunLog('warn', '', `Restarting workflow from step "${startStepId}"…`);
       }
 
       // Live mode over HTTP: delegate full execution to server workflow-runner.mjs + SSE
@@ -17238,10 +17423,19 @@ steps:
       }
       const stepMap = new Map(steps.map((s) => [s.id, s]));
 
+      const myRunSeq = (state.runState.runSeq || 0) + 1;
+      state.runState.runSeq = myRunSeq;
+      const isRunStaleOrAborted = () =>
+        state.runState.abortRequested || state.runState.runSeq !== myRunSeq;
+
       state.runState.resumableCheckpoint = null;
+      let rerunSeed = null;
       if (resume && checkpoint) {
         restoreRunStateFromCheckpoint(checkpoint, steps);
         state.runState.runId = checkpoint.runId || `studio_${Date.now()}`;
+      } else if (startStepId) {
+        rerunSeed = prepareRerunSeed(startStepId);
+        state.runState.runId = `studio_${Date.now()}`;
       } else {
         resetWorkflowRun(true);
         state.runState.runId = `studio_${Date.now()}`;
@@ -17255,18 +17449,20 @@ steps:
         '',
         resume && checkpoint
           ? `=== Resuming workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}, ${state.runState.completedSteps.size}/${steps.length} done) ===`
-          : `=== Starting workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}) ===`
+          : `=== Starting workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}"${startStepId ? ` from "${startStepId}"` : ''} (${state.runState.mode}) ===`
       );
       persistCheckpoint('running');
       refreshFlowCardsStatus();
 
       const entryId = startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id;
+      const hasSeededCompleted =
+        (resume && checkpoint) || (rerunSeed && rerunSeed.isPartialRerun);
       const graphResult = await executeWorkflowGraph(state.currentWorkflow, {
         startStepId: entryId,
-        initialCompletedSteps: resume && checkpoint ? new Set(state.runState.completedSteps) : undefined,
-        initialRetryCounts: resume && checkpoint ? new Map(state.runState.retryCounts) : undefined,
-        initialStepRunCounts: resume && checkpoint ? new Map(state.runState.stepExecCounts) : undefined,
-        isAborted: () => state.runState.abortRequested,
+        initialCompletedSteps: hasSeededCompleted ? new Set(state.runState.completedSteps) : undefined,
+        initialRetryCounts: hasSeededCompleted ? new Map(state.runState.retryCounts) : undefined,
+        initialStepRunCounts: hasSeededCompleted ? new Map(state.runState.stepExecCounts) : undefined,
+        isAborted: isRunStaleOrAborted,
 
         onResumeSkip: async (step) => {
           state.runState.stepStatus.set(step.id, 'passed');
@@ -17483,6 +17679,7 @@ steps:
         },
       });
 
+      if (state.runState.runSeq !== myRunSeq) return;
       state.runState.retryCounts = graphResult.retryCounts;
       state.runState.stepExecCounts = graphResult.stepRunCounts;
       if (!state.runState.abortRequested && !graphResult.aborted) {

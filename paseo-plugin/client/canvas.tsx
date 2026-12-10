@@ -48,7 +48,11 @@ import {
   workflowTriggerActionRpc,
   workflowTriggersRpc,
 } from "../shared/contracts";
-import { CANVAS_ZOOM_BOUNDS, RUNNING_BORDER_ANIM } from "../shared/live-engine";
+import {
+  CANVAS_ZOOM_BOUNDS,
+  RUNNING_BORDER_ANIM,
+  stepCardRunActionMeta,
+} from "../shared/live-engine";
 import {
   buildFlowLayout,
   type FlowArrow,
@@ -645,9 +649,14 @@ export function WorkflowCanvasCore({
   });
 
   useEffect(() => {
-    if (runStateQuery.data?.snapshot) {
-      setLiveSnapshot(runStateQuery.data.snapshot);
-    }
+    const next = runStateQuery.data?.snapshot;
+    if (!next) return;
+    setLiveSnapshot((prev) => {
+      if (prev && prev.updatedAt && next.updatedAt && prev.updatedAt > next.updatedAt) {
+        return prev;
+      }
+      return next;
+    });
   }, [runStateQuery.data?.snapshot]);
 
   const subInput = useMemo(() => ({ workspaceKey }), [workspaceKey]);
@@ -1264,6 +1273,8 @@ export function WorkflowCanvasCore({
     }
 
     if (isActiveStep) {
+      const canMarkManualDone =
+        activeSnapshot?.mode === "live" || Boolean(stepAgent?.agentId);
       return (
         <View
           style={{
@@ -1274,7 +1285,7 @@ export function WorkflowCanvasCore({
             borderTopColor: theme.colors.border,
           }}
         >
-          {stepAgent?.agentId && (
+          {stepAgent?.agentId ? (
             <Pressable
               accessibilityRole="button"
               onPress={() => handleOpenAgent(stepAgent.agentId)}
@@ -1299,34 +1310,75 @@ export function WorkflowCanvasCore({
                 ↗ Open Agent
               </Text>
             </Pressable>
-          )}
-          <Pressable
-            accessibilityRole="button"
-            onPress={() =>
-              markDoneMutation.mutate({ stepId: step.id, outcome: "passed" })
-            }
-            disabled={markDoneMutation.isPending}
-            style={{
-              paddingVertical: 4,
-              paddingHorizontal: 9,
-              borderRadius: 6,
-              backgroundColor: theme.colors.statusSuccess,
-              alignItems: "center",
-            }}
-          >
-            <Text
+          ) : (
+            <View
               style={{
-                fontSize: 11,
-                fontWeight: "700",
-                color: theme.colors.accentForeground,
+                flex: 1,
+                paddingVertical: 4,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor:
+                  st === "blocked" ? theme.colors.statusWarning : theme.colors.accent,
+                alignItems: "center",
               }}
             >
-              ✓ Done
-            </Text>
-          </Pressable>
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color:
+                    st === "blocked" ? theme.colors.statusWarning : theme.colors.accent,
+                }}
+              >
+                {stepCardRunActionMeta(st).label}
+              </Text>
+            </View>
+          )}
+          {canMarkManualDone && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() =>
+                markDoneMutation.mutate({ stepId: step.id, outcome: "passed" })
+              }
+              disabled={markDoneMutation.isPending}
+              style={{
+                paddingVertical: 4,
+                paddingHorizontal: 9,
+                borderRadius: 6,
+                backgroundColor: theme.colors.statusSuccess,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                ✓ Done
+              </Text>
+            </Pressable>
+          )}
         </View>
       );
     }
+
+    const actionMeta = stepCardRunActionMeta(st);
+    const runBtnBorderColor =
+      actionMeta.kind === "passed"
+        ? theme.colors.statusSuccess
+        : actionMeta.kind === "failed"
+          ? theme.colors.statusDanger
+          : theme.colors.border;
+    const runBtnTextColor =
+      actionMeta.kind === "passed"
+        ? theme.colors.statusSuccess
+        : actionMeta.kind === "failed"
+          ? theme.colors.statusDanger
+          : theme.colors.foreground;
 
     return (
       <View
@@ -1340,8 +1392,9 @@ export function WorkflowCanvasCore({
       >
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel={`${actionMeta.label} (${step.name || step.id})`}
           onPress={() => runMutation.mutate({ startStepId: step.id })}
-          disabled={isRunning || runMutation.isPending}
+          disabled={runMutation.isPending}
           style={{
             flex: 1,
             paddingVertical: 4,
@@ -1349,19 +1402,19 @@ export function WorkflowCanvasCore({
             borderRadius: 6,
             backgroundColor: theme.colors.surface2,
             borderWidth: 1,
-            borderColor: theme.colors.border,
+            borderColor: runBtnBorderColor,
             alignItems: "center",
-            opacity: isRunning ? 0.5 : 1,
+            opacity: runMutation.isPending ? 0.6 : 1,
           }}
         >
           <Text
             style={{
               fontSize: 11,
               fontWeight: "600",
-              color: theme.colors.foreground,
+              color: runBtnTextColor,
             }}
           >
-            Run step ▷
+            {actionMeta.label}
           </Text>
         </Pressable>
         {stepAgent?.agentId && (

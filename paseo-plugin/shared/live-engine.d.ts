@@ -483,3 +483,38 @@ export declare function waitMinimumDuration(
     sliceMs?: number;
   },
 ): Promise<boolean>;
+
+export interface StepCardRunActionMeta {
+  label: string;
+  kind: "running" | "blocked" | "passed" | "failed" | "idle";
+  clickable: boolean;
+}
+
+export declare function stepCardRunActionMeta(
+  status: string | null | undefined,
+): StepCardRunActionMeta;
+
+export interface RerunSeedState<TAgent = unknown, TEsc = unknown> {
+  isPartialRerun: boolean;
+  downstream: Set<string>;
+  completedSteps: string[];
+  stepStatus: Record<string, string>;
+  stepAgents: Record<string, TAgent>;
+  stepEscalation: Record<string, TEsc>;
+  stepRunCounts: Record<string, number>;
+  retryCounts: Record<string, number>;
+}
+
+export declare function buildRerunSeedState<TAgent = unknown, TEsc = unknown>(
+  doc: { steps?: EngineWorkflowStep[] } | null | undefined,
+  startStepId?: string | null,
+  prevState?: {
+    completedSteps?: Iterable<string> | null;
+    stepStatus?: Record<string, string> | Map<string, string> | null;
+    stepAgents?: Record<string, TAgent> | null;
+    stepTerminals?: Record<string, TAgent> | null;
+    stepEscalation?: Record<string, TEsc> | null;
+    stepRunCounts?: Record<string, number> | Map<string, number> | null;
+    retryCounts?: Record<string, number> | Map<string, number> | null;
+  },
+): RerunSeedState<TAgent, TEsc>;

@@ -8,11 +8,13 @@ import { z } from "zod";
 export const TerminalStateSchema = z.enum(["END", "ABORT", "HUMAN_ESCALATION"]);
 export type TerminalState = z.infer<typeof TerminalStateSchema>;
 
-export const BoundsSchema = z.object({
-  min: z.number().int().min(0).optional(),
-  max: z.number().int().min(1),
-  scope: z.enum(["per_run", "per_attempt", "global"]).optional(),
-});
+export const BoundsSchema = z
+  .object({
+    min: z.number().int().min(0).optional(),
+    max: z.number().int().min(1),
+    scope: z.enum(["per_run", "per_attempt", "global"]).optional(),
+  })
+  .passthrough();
 export type WorkflowBounds = z.infer<typeof BoundsSchema>;
 
 export const TriggerSchema = z
@@ -30,24 +32,28 @@ export const TriggerSchema = z
   .passthrough();
 export type WorkflowTrigger = z.infer<typeof TriggerSchema>;
 
-export const InputArtifactSchema = z.object({
-  name: z.string(),
-  type: z.string().optional(),
-  from: z.string().optional(),
-  source: z.string().optional(),
-  dir: z.string().optional(),
-  path: z.string().optional(),
-  required: z.boolean().optional(),
-});
+export const InputArtifactSchema = z
+  .object({
+    name: z.string(),
+    type: z.string().optional(),
+    from: z.string().optional(),
+    source: z.string().optional(),
+    dir: z.string().optional(),
+    path: z.string().optional(),
+    required: z.boolean().optional(),
+  })
+  .passthrough();
 export type WorkflowInputArtifact = z.infer<typeof InputArtifactSchema>;
 
-export const OutputArtifactSchema = z.object({
-  name: z.string(),
-  type: z.string().optional(),
-  mode: z.enum(["create", "update"]).optional(),
-  dir: z.string().optional(),
-  path: z.string().optional(),
-});
+export const OutputArtifactSchema = z
+  .object({
+    name: z.string(),
+    type: z.string().optional(),
+    mode: z.enum(["create", "update"]).optional(),
+    dir: z.string().optional(),
+    path: z.string().optional(),
+  })
+  .passthrough();
 export type WorkflowOutputArtifact = z.infer<typeof OutputArtifactSchema>;
 
 export const ExecutorBudgetSchema = z.object({
@@ -90,66 +96,87 @@ export const VerificationGateSchema = z
   .passthrough();
 export type VerificationGate = z.infer<typeof VerificationGateSchema>;
 
-export const ExecutionConfigSchema = z.object({
-  mode: z.enum(["single", "for_each"]).optional(),
-  items: z.string().optional(),
-  item_key: z.string().optional(),
-  dependency_field: z.string().optional(),
-  max_concurrency: z.number().int().min(1).optional(),
-});
+export const ExecutionConfigSchema = z
+  .object({
+    mode: z.enum(["single", "for_each"]).optional(),
+    items: z.string().optional(),
+    item_key: z.string().optional(),
+    dependency_field: z.string().optional(),
+    max_concurrency: z.number().int().min(1).optional(),
+  })
+  .passthrough();
 export type WorkflowExecutionConfig = z.infer<typeof ExecutionConfigSchema>;
 
-export const PassEdgeSchema = z.object({
-  id: z.string().optional(),
-  when: z.string().optional(),
-  default: z.boolean().optional(),
-  goto: z.string().optional(),
-  parallel: z.array(z.string()).optional(),
-});
+export const PassEdgeSchema = z
+  .object({
+    id: z.string().optional(),
+    when: z.string().optional(),
+    default: z.boolean().optional(),
+    goto: z.string().optional(),
+    parallel: z.array(z.string()).optional(),
+  })
+  .passthrough();
 export type PassEdge = z.infer<typeof PassEdgeSchema>;
 
-export const EscalateSchema = z.object({
-  model: z.string().optional(),
-  effort: z.string().optional(),
-});
+export const EscalateSchema = z
+  .object({
+    model: z.string().optional(),
+    effort: z.string().optional(),
+  })
+  .passthrough();
 export type EscalateConfig = z.infer<typeof EscalateSchema>;
 
-export const FailEdgeSchema = z.object({
-  id: z.string().optional(),
-  when: z.string().optional(),
-  default: z.boolean().optional(),
-  goto: z.string(),
-  bounds: BoundsSchema.optional(),
-  inject: z.record(z.string(), z.string()).optional(),
-  escalate: EscalateSchema.optional(),
-  invalidate_ephemeral_inputs: z.boolean().optional(),
-  onExhausted: z.object({ goto: z.string() }).optional(),
-});
+const ScalarStringValueSchema = z
+  .union([z.string(), z.number(), z.boolean()])
+  .transform((v) => String(v));
+
+export const FailEdgeSchema = z
+  .object({
+    id: z.string().optional(),
+    when: z.string().optional(),
+    default: z.boolean().optional(),
+    goto: z.string(),
+    bounds: BoundsSchema.optional(),
+    inject: z.record(z.string(), ScalarStringValueSchema).optional(),
+    escalate: EscalateSchema.optional(),
+    invalidate_ephemeral_inputs: z.boolean().optional(),
+    onExhausted: z
+      .union([
+        z.string().transform((goto) => ({ goto })),
+        z.object({ goto: z.string() }).passthrough(),
+      ])
+      .optional(),
+  })
+  .passthrough();
 export type FailEdge = z.infer<typeof FailEdgeSchema>;
 
-export const TransitionsSchema = z.object({
-  on_pass: z.union([PassEdgeSchema, z.array(PassEdgeSchema)]).optional(),
-  on_fail: z.union([FailEdgeSchema, z.array(FailEdgeSchema)]).optional(),
-});
+export const TransitionsSchema = z
+  .object({
+    on_pass: z.union([PassEdgeSchema, z.array(PassEdgeSchema)]).optional(),
+    on_fail: z.union([FailEdgeSchema, z.array(FailEdgeSchema)]).optional(),
+  })
+  .passthrough();
 export type WorkflowTransitions = z.infer<typeof TransitionsSchema>;
 
-export const WorkflowStepSchema = z.object({
-  id: z.string(),
-  name: z.string().optional(),
-  uses: z.string().optional(),
-  with: z.record(z.string(), z.string()).optional(),
-  bounds: BoundsSchema.optional(),
-  trigger: TriggerSchema.optional(),
-  execution: ExecutionConfigSchema.optional(),
-  instructions: z.string().optional(),
-  custom_instructions: z.string().optional(),
-  retry_instruction: z.string().optional(),
-  inputs: z.array(InputArtifactSchema).optional(),
-  executor: ExecutorSchema.optional(),
-  verification: z.array(VerificationGateSchema).optional(),
-  outputs: z.array(OutputArtifactSchema).optional(),
-  transitions: TransitionsSchema.optional(),
-});
+export const WorkflowStepSchema = z
+  .object({
+    id: z.string(),
+    name: z.string().optional(),
+    uses: z.string().optional(),
+    with: z.record(z.string(), ScalarStringValueSchema).optional(),
+    bounds: BoundsSchema.optional(),
+    trigger: TriggerSchema.optional(),
+    execution: ExecutionConfigSchema.optional(),
+    instructions: z.string().optional(),
+    custom_instructions: z.string().optional(),
+    retry_instruction: z.string().optional(),
+    inputs: z.array(InputArtifactSchema).optional(),
+    executor: ExecutorSchema.optional(),
+    verification: z.array(VerificationGateSchema).optional(),
+    outputs: z.array(OutputArtifactSchema).optional(),
+    transitions: TransitionsSchema.optional(),
+  })
+  .passthrough();
 export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
 
 export const WorkflowMetadataSchema = z
@@ -171,14 +198,16 @@ export const WorkflowWorkspaceSchema = z
   .passthrough();
 export type WorkflowWorkspace = z.infer<typeof WorkflowWorkspaceSchema>;
 
-export const WorkflowDocSchema = z.object({
-  specVersion: z.string(),
-  kind: z.string(),
-  orchestration: z.enum(["orchestrator", "dashboard"]).optional(),
-  metadata: WorkflowMetadataSchema,
-  workspace: WorkflowWorkspaceSchema.optional(),
-  steps: z.array(WorkflowStepSchema),
-});
+export const WorkflowDocSchema = z
+  .object({
+    specVersion: z.string(),
+    kind: z.string(),
+    orchestration: z.enum(["orchestrator", "dashboard"]).optional(),
+    metadata: WorkflowMetadataSchema,
+    workspace: WorkflowWorkspaceSchema.optional(),
+    steps: z.array(WorkflowStepSchema),
+  })
+  .passthrough();
 export type WorkflowDoc = z.infer<typeof WorkflowDocSchema>;
 
 // ---------------------------------------------------------------------------

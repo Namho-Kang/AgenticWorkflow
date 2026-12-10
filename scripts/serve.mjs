@@ -698,22 +698,36 @@ async function handleRunDecisionApi(runId, rawUrl, req, res) {
   }
 }
 
+const activeServerRuns = new Map(); // runId -> AbortController
+
 function handleRunAbortApi(runId, req, res) {
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed' });
     return;
+  }
+  const ac = activeServerRuns.get(runId);
+  if (ac) {
+    activeServerRuns.delete(runId);
+    try {
+      ac.abort();
+    } catch (_) {}
   }
   let released = 0;
   for (const [key, entry] of pendingServerHumans.entries()) {
     if (key.startsWith(`${runId}:`) || entry.rootRunId === runId) {
       pendingServerHumans.delete(key);
       try {
-        entry.resolve({ decision: 'reject', comment: 'Aborted by user', input: { comment: 'Aborted by user' } });
+        entry.resolve({
+          decision: 'abort',
+          outcome: 'abort',
+          comment: 'Aborted by user',
+          input: { comment: 'Aborted by user' },
+        });
       } catch (_) {}
       released += 1;
     }
   }
-  sendJson(res, 200, { ok: true, runId, released });
+  sendJson(res, 200, { ok: true, runId, aborted: Boolean(ac), released });
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +935,9 @@ function launchWorkflowAsync({
   runtimeId = null,
   cwd = ROOT,
   startStepId = null,
+  initialCompletedSteps = null,
+  initialRetryCounts = null,
+  initialStepRunCounts = null,
   useHerdr = false,
   resume = false,
   checkpoint = null,
@@ -960,11 +977,34 @@ function launchWorkflowAsync({
   };
   recordRecentRun(record);
 
+  const seededCompleted = Array.isArray(resumeCp?.completedSteps)
+    ? resumeCp.completedSteps
+    : Array.isArray(initialCompletedSteps)
+      ? initialCompletedSteps
+      : [];
+  const seededStepStatus = {
+    ...(resumeCp?.stepStatus && typeof resumeCp.stepStatus === 'object' ? resumeCp.stepStatus : {}),
+  };
+  for (const id of seededCompleted) {
+    if (!seededStepStatus[id]) seededStepStatus[id] = 'passed';
+  }
   const cpState = {
-    completedSteps: new Set(Array.isArray(resumeCp?.completedSteps) ? resumeCp.completedSteps : []),
-    stepStatus: { ...(resumeCp?.stepStatus && typeof resumeCp.stepStatus === 'object' ? resumeCp.stepStatus : {}) },
-    retryCounts: { ...(resumeCp?.retryCounts && typeof resumeCp.retryCounts === 'object' ? resumeCp.retryCounts : {}) },
-    stepRunCounts: { ...(resumeCp?.stepRunCounts && typeof resumeCp.stepRunCounts === 'object' ? resumeCp.stepRunCounts : {}) },
+    completedSteps: new Set(seededCompleted),
+    stepStatus: seededStepStatus,
+    retryCounts: {
+      ...(resumeCp?.retryCounts && typeof resumeCp.retryCounts === 'object'
+        ? resumeCp.retryCounts
+        : initialRetryCounts && typeof initialRetryCounts === 'object'
+          ? initialRetryCounts
+          : {}),
+    },
+    stepRunCounts: {
+      ...(resumeCp?.stepRunCounts && typeof resumeCp.stepRunCounts === 'object'
+        ? resumeCp.stepRunCounts
+        : initialStepRunCounts && typeof initialStepRunCounts === 'object'
+          ? initialStepRunCounts
+          : {}),
+    },
   };
 
   const saveRunCheckpointSafe = (status) => {
@@ -1043,7 +1083,11 @@ function launchWorkflowAsync({
       }
     : null;
 
+  const runAbortController = new AbortController();
+  activeServerRuns.set(runId, runAbortController);
+
   const cleanupRunHumans = () => {
+    activeServerRuns.delete(runId);
     for (const [k, entry] of pendingServerHumans.entries()) {
       if (k.startsWith(`${runId}:`) || entry.rootRunId === runId) {
         pendingServerHumans.delete(k);
@@ -1060,6 +1104,10 @@ function launchWorkflowAsync({
     useHerdr,
     runId,
     startStepId: effectiveStartStepId,
+    initialCompletedSteps: Array.from(cpState.completedSteps),
+    initialRetryCounts: cpState.retryCounts,
+    initialStepRunCounts: cpState.stepRunCounts,
+    signal: runAbortController.signal,
     onEvent,
     onHumanGate,
   })
@@ -1130,6 +1178,9 @@ async function handleInlineWorkflowRunApi(rawUrl, req, res) {
       runtimeId,
       cwd,
       startStepId: body.startStepId || null,
+      initialCompletedSteps: Array.isArray(body.initialCompletedSteps) ? body.initialCompletedSteps : null,
+      initialRetryCounts: body.initialRetryCounts && typeof body.initialRetryCounts === 'object' ? body.initialRetryCounts : null,
+      initialStepRunCounts: body.initialStepRunCounts && typeof body.initialStepRunCounts === 'object' ? body.initialStepRunCounts : null,
       useHerdr: body.useHerdr === true,
       resume: Boolean(body.resume),
       checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
@@ -1185,6 +1236,9 @@ async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
       runtimeId,
       cwd,
       startStepId: body.startStepId || null,
+      initialCompletedSteps: Array.isArray(body.initialCompletedSteps) ? body.initialCompletedSteps : null,
+      initialRetryCounts: body.initialRetryCounts && typeof body.initialRetryCounts === 'object' ? body.initialRetryCounts : null,
+      initialStepRunCounts: body.initialStepRunCounts && typeof body.initialStepRunCounts === 'object' ? body.initialStepRunCounts : null,
       useHerdr: body.useHerdr === true,
       resume: Boolean(body.resume),
       checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
