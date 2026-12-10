@@ -199,7 +199,18 @@ function serializeYaml(doc) {
         if (inp.dir) out.push(`        dir: ${esc(inp.dir)}`);
       }
     } else out.push(`    inputs: []`);
-    if (s.uses) out.push(`    uses: ${s.uses}`);
+    if (s.uses) {
+      out.push(`    uses: ${s.uses}`);
+      if (s.with && typeof s.with === "object") {
+        const entries = Object.entries(s.with).filter(([k]) => String(k).trim());
+        if (entries.length > 0) {
+          out.push(`    with:`);
+          for (const [wk, wv] of entries) {
+            out.push(`      ${wk}: ${esc(wv ?? "")}`);
+          }
+        }
+      }
+    }
     else if (s.executor) {
       out.push(`    executor:`);
       out.push(`      agent: ${s.executor.agent || "orchestrator"}`);
@@ -217,6 +228,10 @@ function serializeYaml(doc) {
           if (hasMaxTokens) out.push(`        maxTokens: ${maxTokens}`);
         }
       }
+    }
+    if (s.bounds?.max > 0) {
+      out.push(`    bounds:`);
+      out.push(`      max: ${Math.floor(Number(s.bounds.max))}`);
     }
     if (s.execution?.mode === "for_each") {
       out.push(`    execution:`);
@@ -449,6 +464,30 @@ export default class AgenticWorkflowBuilder extends View {
           s.trigger = { ...(s.trigger || {}), [field]: val };
         } else if (kind === "uses") {
           s.uses = val;
+        } else if (kind === "with_key") {
+          const oldKey = field;
+          const newKey = String(val ?? "").trim();
+          if (s.with && typeof s.with === "object" && oldKey && newKey && oldKey !== newKey) {
+            const next = {};
+            for (const [k, v] of Object.entries(s.with)) {
+              next[k === oldKey ? newKey : k] = v;
+            }
+            s.with = next;
+            this.activeEdit.field = newKey;
+          }
+        } else if (kind === "with_val") {
+          if (field) {
+            s.with = { ...(s.with || {}), [field]: val };
+          }
+        } else if (kind === "step_bounds_max") {
+          const trimmed = String(val ?? "").trim();
+          const n = trimmed === "" ? 0 : Math.max(0, Math.floor(Number(trimmed)));
+          if (Number.isFinite(n) && n > 0) {
+            s.bounds = { ...(s.bounds || {}), max: n };
+          } else if (s.bounds) {
+            delete s.bounds.max;
+            if (Object.keys(s.bounds).length === 0) delete s.bounds;
+          }
         } else if (kind === "custom_exec") {
           s.executor = { ...(s.executor || {}), [field]: val };
         } else if (kind === "timeout_sec") {
@@ -2033,13 +2072,61 @@ export default class AgenticWorkflowBuilder extends View {
                           )
                         )
                         // D. Workflow to call (when Run as == Call another workflow)
-                        .when(isSubworkflow, (box) =>
-                          box.child(
-                            v_flex().gap(4).p(8).rounded(8).bg("#0f1116")
+                        .when(isSubworkflow, (box) => {
+                          const withEntries = step.with && typeof step.with === "object" ? Object.entries(step.with) : [];
+                          return box.child(
+                            v_flex().gap(6).p(8).rounded(8).bg("#0f1116")
                               .child(this.sectionLabel("Workflow to call"))
                               .child(this.inlineField(`uses-${step.id}`, "uses", step.id, 0, step.uses || "", "./.agenticWorkflows/qa-pipeline.yaml"))
-                          )
-                        )
+                              .child(
+                                v_flex().gap(4).pt(4).border_t_1().border_color(t.border)
+                                  .child(
+                                    h_flex().items_center().justify_between()
+                                      .child(this.subLabel("Parameters (with)"))
+                                      .child(
+                                        this.pill(`with-add-${step.id}`, "+ Param", false, (_, cx) => {
+                                          this.mutateDoc((d) => {
+                                            const stp = d.steps[idx];
+                                            stp.with = stp.with && typeof stp.with === "object" ? { ...stp.with } : {};
+                                            let n = Object.keys(stp.with).length + 1;
+                                            while (`param_${n}` in stp.with) n++;
+                                            stp.with[`param_${n}`] = "";
+                                          }, cx);
+                                        })
+                                      )
+                                  )
+                                  .when(withEntries.length === 0, (r) =>
+                                    r.child(div().text_size(10.5).text_color("#64748b").child("No input parameters passed"))
+                                  )
+                                  .children(
+                                    withEntries.map(([wk, wv], wIdx) =>
+                                      h_flex().id(`with-row-${step.id}-${wIdx}`).gap(5).items_center()
+                                        .child(
+                                          div().flex_1().min_w(0).child(
+                                            this.inlineField(`with-k-${step.id}-${wIdx}`, "with_key", step.id, wIdx, wk, "param_key", { field: wk })
+                                          )
+                                        )
+                                        .child(
+                                          div().flex_1().min_w(0).child(
+                                            this.inlineField(`with-v-${step.id}-${wIdx}`, "with_val", step.id, wIdx, String(wv ?? ""), "value or {var}", { field: wk })
+                                          )
+                                        )
+                                        .child(
+                                          this.pill(`with-del-${step.id}-${wIdx}`, "✕", false, (_, cx) => {
+                                            this.mutateDoc((d) => {
+                                              const stp = d.steps[idx];
+                                              if (stp?.with) {
+                                                delete stp.with[wk];
+                                                if (Object.keys(stp.with).length === 0) delete stp.with;
+                                              }
+                                            }, cx);
+                                          })
+                                        )
+                                    )
+                                  )
+                              )
+                          );
+                        })
                         // 1. Start trigger
                         .child(
                           v_flex().gap(5)
@@ -2231,37 +2318,74 @@ export default class AgenticWorkflowBuilder extends View {
                                     )
                                 )
                                 .child(
-                                  v_flex().gap(3)
-                                    .child(this.subLabel("Timeout (sec)"))
+                                  h_flex().gap(8).items_start()
                                     .child(
-                                      h_flex().gap(5).items_center()
+                                      v_flex().flex_1().min_w(0).gap(3)
+                                        .child(this.subLabel("Timeout (sec)"))
                                         .child(
-                                          div().w(160).child(
-                                            this.inlineField(
-                                              `tout-${step.id}`,
-                                              "timeout_sec",
-                                              step.id,
-                                              0,
-                                              step.executor?.budget?.timeoutSec > 0 ? String(step.executor.budget.timeoutSec) : "",
-                                              "none (default)"
+                                          h_flex().gap(4).items_center()
+                                            .child(
+                                              div().flex_1().min_w(0).child(
+                                                this.inlineField(
+                                                  `tout-${step.id}`,
+                                                  "timeout_sec",
+                                                  step.id,
+                                                  0,
+                                                  step.executor?.budget?.timeoutSec > 0 ? String(step.executor.budget.timeoutSec) : "",
+                                                  "none (default)"
+                                                )
+                                              )
                                             )
-                                          )
+                                            .when(step.executor?.budget?.timeoutSec > 0, (r) =>
+                                              r.child(
+                                                this.pill(`tout-clr-${step.id}`, "✕", false, (_, cx) => {
+                                                  if (this.activeEdit?.kind === "timeout_sec" && this.activeEdit.stepId === step.id) {
+                                                    this.activeEdit = null;
+                                                  }
+                                                  this.mutateDoc((d) => {
+                                                    const b = d.steps[idx]?.executor?.budget;
+                                                    if (b) {
+                                                      delete b.timeoutSec;
+                                                      if (Object.keys(b).length === 0) delete d.steps[idx].executor.budget;
+                                                    }
+                                                  }, cx);
+                                                })
+                                              )
+                                            )
                                         )
-                                        .when(step.executor?.budget?.timeoutSec > 0, (r) =>
-                                          r.child(
-                                            this.pill(`tout-clr-${step.id}`, "✕", false, (_, cx) => {
-                                              if (this.activeEdit?.kind === "timeout_sec" && this.activeEdit.stepId === step.id) {
-                                                this.activeEdit = null;
-                                              }
-                                              this.mutateDoc((d) => {
-                                                const b = d.steps[idx]?.executor?.budget;
-                                                if (b) {
-                                                  delete b.timeoutSec;
-                                                  if (Object.keys(b).length === 0) delete d.steps[idx].executor.budget;
-                                                }
-                                              }, cx);
-                                            })
-                                          )
+                                    )
+                                    .child(
+                                      v_flex().flex_1().min_w(0).gap(3)
+                                        .child(this.subLabel("Max total runs (bounds.max)"))
+                                        .child(
+                                          h_flex().gap(4).items_center()
+                                            .child(
+                                              div().flex_1().min_w(0).child(
+                                                this.inlineField(
+                                                  `bmax-${step.id}`,
+                                                  "step_bounds_max",
+                                                  step.id,
+                                                  0,
+                                                  step.bounds?.max > 0 ? String(step.bounds.max) : "",
+                                                  "unlimited"
+                                                )
+                                              )
+                                            )
+                                            .when(step.bounds?.max > 0, (r) =>
+                                              r.child(
+                                                this.pill(`bmax-clr-${step.id}`, "✕", false, (_, cx) => {
+                                                  if (this.activeEdit?.kind === "step_bounds_max" && this.activeEdit.stepId === step.id) {
+                                                    this.activeEdit = null;
+                                                  }
+                                                  this.mutateDoc((d) => {
+                                                    if (d.steps[idx]?.bounds) {
+                                                      delete d.steps[idx].bounds.max;
+                                                      if (Object.keys(d.steps[idx].bounds).length === 0) delete d.steps[idx].bounds;
+                                                    }
+                                                  }, cx);
+                                                })
+                                              )
+                                            )
                                         )
                                     )
                                 )

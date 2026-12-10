@@ -290,6 +290,7 @@ export const ProviderSummarySchema = z.object({
   available: z.boolean(),
   models: z.array(z.string()),
   efforts: z.array(z.string()),
+  agents: z.array(z.string()).optional(),
   defaultModel: z.string().nullable().optional(),
 });
 export type ProviderSummary = z.infer<typeof ProviderSummarySchema>;

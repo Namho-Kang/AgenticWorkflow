@@ -399,6 +399,7 @@ export function WorkflowCanvasCore({
   } | null>(null);
   const [viewMode, setViewMode] = useState<CanvasViewMode>("flow");
   const [direction, setDirection] = useState<FlowDirection>("TD");
+  const [zoom, setZoom] = useState<number>(1);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [runMode, setRunMode] = useState<RunMode>("live");
   const [selectedProvider, setSelectedProvider] = useState<string | undefined>(undefined);
@@ -785,25 +786,26 @@ export function WorkflowCanvasCore({
     if (!node) return;
     const pad = compact ? 8 : 16;
     const { width: viewW, height: viewH } = flowViewportRef.current;
+    const z = zoom;
 
     if (direction === "TD") {
       const rawY =
         viewH > 0
-          ? pad + node.y - Math.max(24, (viewH - node.h) / 3)
-          : pad + node.y - 24;
-      const maxY = viewH > 0 ? Math.max(0, flowLayout.totalHeight + 32 - viewH) : rawY;
+          ? pad + node.y * z - Math.max(24, (viewH - node.h * z) / 3)
+          : pad + node.y * z - 24;
+      const maxY = viewH > 0 ? Math.max(0, Math.round(flowLayout.totalHeight * z) + 32 - viewH) : rawY;
       const targetY = Math.max(0, Math.min(rawY, maxY));
       vScrollRef.current?.scrollTo({ y: targetY, animated: true });
     } else {
       const rawX =
         viewW > 0
-          ? pad + node.x - Math.max(24, (viewW - node.w) / 3)
-          : pad + node.x - 24;
-      const maxX = viewW > 0 ? Math.max(0, flowLayout.totalWidth + 32 - viewW) : rawX;
+          ? pad + node.x * z - Math.max(24, (viewW - node.w * z) / 3)
+          : pad + node.x * z - 24;
+      const maxX = viewW > 0 ? Math.max(0, Math.round(flowLayout.totalWidth * z) + 32 - viewW) : rawX;
       const targetX = Math.max(0, Math.min(rawX, maxX));
       hScrollRef.current?.scrollTo({ x: targetX, animated: true });
     }
-  }, [autoScrollRequest, viewMode, direction, flowLayout, compact]);
+  }, [autoScrollRequest, viewMode, direction, flowLayout, compact, zoom]);
 
   const kanbanColumns = useMemo(() => {
     const planned: Array<{ step: WorkflowStep; index: number }> = [];
@@ -1590,6 +1592,63 @@ export function WorkflowCanvasCore({
           </Pressable>
         </View>
 
+        {viewMode === "flow" && (
+          <View
+            style={{
+              flexDirection: "row",
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              overflow: "hidden",
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Zoom out"
+              onPress={() =>
+                setZoom((z) => Math.max(0.6, Math.round((z - 0.15) * 100) / 100))
+              }
+              style={{
+                paddingHorizontal: compact ? 6 : 8,
+                paddingVertical: compact ? 5 : 6,
+                backgroundColor: theme.colors.surface1,
+                borderRightWidth: 1,
+                borderRightColor: theme.colors.border,
+              }}
+            >
+              <Text style={btnTextStyle()}>−</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Reset zoom"
+              onPress={() => setZoom(1)}
+              style={{
+                paddingHorizontal: compact ? 6 : 8,
+                paddingVertical: compact ? 5 : 6,
+                backgroundColor: theme.colors.surface1,
+                borderRightWidth: 1,
+                borderRightColor: theme.colors.border,
+              }}
+            >
+              <Text style={btnTextStyle()}>{`${Math.round(zoom * 100)}%`}</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Zoom in"
+              onPress={() =>
+                setZoom((z) => Math.min(1.45, Math.round((z + 0.15) * 100) / 100))
+              }
+              style={{
+                paddingHorizontal: compact ? 6 : 8,
+                paddingVertical: compact ? 5 : 6,
+                backgroundColor: theme.colors.surface1,
+              }}
+            >
+              <Text style={btnTextStyle()}>+</Text>
+            </Pressable>
+          </View>
+        )}
+
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Toggle dry-run or live mode"
@@ -2005,14 +2064,17 @@ export function WorkflowCanvasCore({
               showsVerticalScrollIndicator
               contentContainerStyle={{
                 padding: compact ? 8 : 16,
-                minWidth: flowLayout.totalWidth + 32,
-                minHeight: flowLayout.totalHeight + 32,
+                minWidth: Math.round(flowLayout.totalWidth * zoom) + 32,
+                minHeight: Math.round(flowLayout.totalHeight * zoom) + 32,
               }}
             >
+              {(() => {
+                const sc = (v: number) => Math.round(v * zoom);
+                return (
               <View
                 style={{
-                  width: flowLayout.totalWidth,
-                  height: flowLayout.totalHeight,
+                  width: sc(flowLayout.totalWidth),
+                  height: sc(flowLayout.totalHeight),
                   position: "relative",
                 }}
               >
@@ -2020,7 +2082,10 @@ export function WorkflowCanvasCore({
                 {flowLayout.primitives.uLoops.map((u, idx) => (
                   <View
                     key={`u-${idx}`}
-                    style={uLoopStyle(u, toneColor(theme, u.tone))}
+                    style={uLoopStyle(
+                      { ...u, x: sc(u.x), y: sc(u.y), w: sc(u.w), h: sc(u.h) },
+                      toneColor(theme, u.tone),
+                    )}
                   />
                 ))}
 
@@ -2028,7 +2093,10 @@ export function WorkflowCanvasCore({
                 {flowLayout.primitives.hLines.map((line, idx) => (
                   <View
                     key={`h-${idx}`}
-                    style={hLineStyle(line, toneColor(theme, line.tone))}
+                    style={hLineStyle(
+                      { ...line, x: sc(line.x), y: sc(line.y), w: Math.max(2, sc(line.w)) },
+                      toneColor(theme, line.tone),
+                    )}
                   />
                 ))}
 
@@ -2036,7 +2104,10 @@ export function WorkflowCanvasCore({
                 {flowLayout.primitives.vLines.map((line, idx) => (
                   <View
                     key={`v-${idx}`}
-                    style={vLineStyle(line, toneColor(theme, line.tone))}
+                    style={vLineStyle(
+                      { ...line, x: sc(line.x), y: sc(line.y), h: Math.max(2, sc(line.h)) },
+                      toneColor(theme, line.tone),
+                    )}
                   />
                 ))}
 
@@ -2046,8 +2117,8 @@ export function WorkflowCanvasCore({
                     key={`a-${idx}`}
                     style={{
                       position: "absolute",
-                      left: a.x - 8,
-                      top: a.y - 8,
+                      left: sc(a.x) - 8,
+                      top: sc(a.y) - 8,
                       width: 16,
                       height: 16,
                       alignItems: "center",
@@ -2057,9 +2128,9 @@ export function WorkflowCanvasCore({
                   >
                     <Text
                       style={{
-                        fontSize: 11,
+                        fontSize: Math.max(9, Math.round(11 * zoom)),
                         fontWeight: "800",
-                        lineHeight: 13,
+                        lineHeight: Math.max(11, Math.round(13 * zoom)),
                         color: toneColor(theme, a.tone),
                       }}
                     >
@@ -2069,16 +2140,19 @@ export function WorkflowCanvasCore({
                 ))}
 
                 {/* Circular T Port Badges */}
-                {flowLayout.primitives.ports.map((port: FlowPort, idx) => (
+                {flowLayout.primitives.ports.map((port: FlowPort, idx) => {
+                  const sz = Math.max(14, sc(18));
+                  const half = Math.round(sz / 2);
+                  return (
                   <View
                     key={`port-${idx}`}
                     style={{
                       position: "absolute",
-                      left: port.cx - 9,
-                      top: port.cy - 9,
-                      width: 18,
-                      height: 18,
-                      borderRadius: 9,
+                      left: sc(port.cx) - half,
+                      top: sc(port.cy) - half,
+                      width: sz,
+                      height: sz,
+                      borderRadius: half,
                       backgroundColor: theme.colors.surface2,
                       borderWidth: 1,
                       borderColor: theme.colors.border,
@@ -2089,7 +2163,7 @@ export function WorkflowCanvasCore({
                   >
                     <Text
                       style={{
-                        fontSize: 9,
+                        fontSize: Math.max(7, Math.round(9 * zoom)),
                         fontWeight: "700",
                         color: theme.colors.foregroundMuted,
                       }}
@@ -2097,34 +2171,37 @@ export function WorkflowCanvasCore({
                       {port.glyph}
                     </Text>
                   </View>
-                ))}
+                  );
+                })}
 
                 {/* Edge Badges (max N, Parallel, or: ..., Join) */}
                 {flowLayout.primitives.badges.map((badge: FlowBadge, idx) => {
                   const col = toneColor(theme, badge.tone);
+                  const bw = sc(badge.w);
+                  const bh = Math.max(16, sc(22));
                   return (
                     <View
                       key={`badge-${idx}`}
                       style={{
                         position: "absolute",
-                        left: badge.cx - badge.w / 2,
-                        top: badge.cy - 11,
-                        width: badge.w,
-                        height: 22,
-                        borderRadius: 11,
+                        left: sc(badge.cx) - Math.round(bw / 2),
+                        top: sc(badge.cy) - Math.round(bh / 2),
+                        width: bw,
+                        height: bh,
+                        borderRadius: Math.round(bh / 2),
                         backgroundColor: theme.colors.surface1,
                         borderWidth: 1,
                         borderColor: col,
                         alignItems: "center",
                         justifyContent: "center",
-                        paddingHorizontal: 6,
+                        paddingHorizontal: 5,
                         pointerEvents: "none",
                       }}
                     >
                       <Text
                         numberOfLines={1}
                         style={{
-                          fontSize: 10,
+                          fontSize: Math.max(8, Math.round(10 * zoom)),
                           fontWeight: "700",
                           color: badge.tone === "pass" ? theme.colors.foreground : col,
                         }}
@@ -2141,23 +2218,23 @@ export function WorkflowCanvasCore({
                     key={`pill-${idx}`}
                     style={{
                       position: "absolute",
-                      left: pill.x,
-                      top: pill.y,
-                      width: pill.w,
-                      height: pill.h,
-                      borderRadius: 19,
+                      left: sc(pill.x),
+                      top: sc(pill.y),
+                      width: sc(pill.w),
+                      height: sc(pill.h),
+                      borderRadius: Math.round(sc(pill.h) / 2),
                       backgroundColor: theme.colors.surface1,
                       borderWidth: 1.5,
                       borderColor: pillAccentColor(theme, pill),
                       alignItems: "center",
                       justifyContent: "center",
-                      paddingHorizontal: 10,
+                      paddingHorizontal: 8,
                     }}
                   >
                     <Text
                       numberOfLines={1}
                       style={{
-                        fontSize: 11,
+                        fontSize: Math.max(8, Math.round(11 * zoom)),
                         fontWeight: "700",
                         color: pillTextColor(theme, pill),
                       }}
@@ -2184,18 +2261,18 @@ export function WorkflowCanvasCore({
                       key={step.id}
                       style={{
                         position: "absolute",
-                        left: node.x,
-                        top: node.y,
-                        width: node.w,
-                        minHeight: node.h,
+                        left: sc(node.x),
+                        top: sc(node.y),
+                        width: sc(node.w),
+                        minHeight: sc(node.h),
                         zIndex: isWaitingHuman ? 30 : isActiveStep ? 20 : isSelected ? 15 : 10,
-                        borderRadius: 10,
+                        borderRadius: Math.max(6, Math.round(10 * zoom)),
                         backgroundColor: theme.colors.surface1,
                         borderWidth: isSelected || st !== "idle" ? 2 : 1.25,
                         borderColor: isSelected ? theme.colors.accent : meta.borderColor,
-                        padding: 10,
+                        padding: Math.max(6, Math.round(10 * zoom)),
                         justifyContent: "space-between",
-                        gap: 6,
+                        gap: Math.max(4, Math.round(6 * zoom)),
                       }}
                     >
                       <Pressable
@@ -2310,6 +2387,8 @@ export function WorkflowCanvasCore({
                   );
                 })}
               </View>
+                );
+              })()}
             </ScrollView>
           </ScrollView>
         )}

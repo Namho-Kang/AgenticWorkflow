@@ -192,6 +192,7 @@ export default class AgenticWorkflowCanvas extends View {
     this.lastCronFireKey = "";
     this.direction = "TD";
     this.viewMode = "flow";
+    this.zoom = 1.0;
     this.panX = 0;
     this.panY = 0;
     this.viewW = 760;
@@ -606,14 +607,15 @@ export default class AgenticWorkflowCanvas extends View {
     if (!node) return;
     const viewW = this.viewW || 760;
     const viewH = this.viewH || 680;
+    const z = this.zoom || 1.0;
     if (this.direction === "LR") {
       // LR mode: only scroll horizontally, never disturb vertical scroll!
-      const targetX = Math.round(viewW / 2 - (node.x + node.w / 2));
-      this.panX = Math.max(-(fl.totalWidth - Math.min(viewW * 0.5, 240)), Math.min(200, targetX));
+      const targetX = Math.round(viewW / 2 - (node.x + node.w / 2) * z);
+      this.panX = Math.max(-(Math.round(fl.totalWidth * z) - Math.min(viewW * 0.5, 240)), Math.min(200, targetX));
     } else {
       // TD mode: only scroll vertically, never disturb horizontal scroll!
-      const targetY = Math.round(viewH / 2 - (node.y + node.h / 2));
-      this.panY = Math.max(-(fl.totalHeight - Math.min(viewH * 0.5, 240)), Math.min(120, targetY));
+      const targetY = Math.round(viewH / 2 - (node.y + node.h / 2) * z);
+      this.panY = Math.max(-(Math.round(fl.totalHeight * z) - Math.min(viewH * 0.5, 240)), Math.min(120, targetY));
     }
   }
 
@@ -3084,6 +3086,38 @@ export default class AgenticWorkflowCanvas extends View {
                       .child("▥ Kanban")
                   )
               )
+              .when(this.viewMode === "flow", (el) =>
+                el.child(
+                  h_flex().rounded(7).bg("#1d2027").p(2).gap(1).text_size(10.5).items_center()
+                    .child(
+                      div().id("awf-zoom-out").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
+                        .hover((s) => s.bg("#2c313d"))
+                        .on_click((_, cx) => {
+                          this.zoom = Math.max(0.55, Math.round(((this.zoom || 1) - 0.15) * 100) / 100);
+                          cx.notify();
+                        })
+                        .child("−")
+                    )
+                    .child(
+                      div().id("awf-zoom-reset").px(6).py(2).rounded(5).cursor_pointer().text_color("#94a3b8")
+                        .hover((s) => s.bg("#2c313d"))
+                        .on_click((_, cx) => {
+                          this.zoom = 1.0;
+                          cx.notify();
+                        })
+                        .child(`${Math.round((this.zoom || 1) * 100)}%`)
+                    )
+                    .child(
+                      div().id("awf-zoom-in").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
+                        .hover((s) => s.bg("#2c313d"))
+                        .on_click((_, cx) => {
+                          this.zoom = Math.min(1.45, Math.round(((this.zoom || 1) + 0.15) * 100) / 100);
+                          cx.notify();
+                        })
+                        .child("+")
+                    )
+                )
+              )
               .child(
                 h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
                   .child(
@@ -3249,110 +3283,125 @@ export default class AgenticWorkflowCanvas extends View {
             const rawY = Number(ev?.delta?.y) || 0;
             const dx = ev?.modifiers?.shift && rawX === 0 ? rawY : rawX;
             const dy = ev?.modifiers?.shift && rawX === 0 ? 0 : rawY;
-            const maxW = fl ? fl.totalWidth : 1200;
-            const maxH = fl ? fl.totalHeight : 1600;
+            const z = this.zoom || 1.0;
+            const maxW = fl ? Math.round(fl.totalWidth * z) : 1200;
+            const maxH = fl ? Math.round(fl.totalHeight * z) : 1600;
             this.panX = Math.max(-(maxW - 180), Math.min(200, (this.panX || 0) + dx));
             this.panY = Math.max(-(maxH - 180), Math.min(120, (this.panY || 0) + dy));
             cx.notify();
           })
           .child(
             fl
-              ? div()
-                  .relative()
-                  .w(fl.totalWidth)
-                  .h(fl.totalHeight)
-                  .ml(Math.round(this.panX || 0))
-                  .mt(Math.round(this.panY || 0))
-                  .flex_none()
-                      // 1. Outer-lane U-loops (crimson dashed Retry Loops & sky-blue dashed Bypass/Skip arrows)
-                      .children(
-                        (fl.primitives?.uLoops || []).map((u, i) => {
-                          const el = div().id(`ul-${i}`).absolute().left(u.x).top(u.y).w(u.w).h(u.h).border_dashed().border_color(u.color);
-                          if (u.side === "left") return el.border_l_2().border_t_2().border_b_2().rounded_l(10);
-                          if (u.side === "right") return el.border_r_2().border_t_2().border_b_2().rounded_r(10);
-                          if (u.side === "top") return el.border_t_2().border_l_2().border_r_2().rounded_t(10);
-                          return el.border_b_2().border_l_2().border_r_2().rounded_b(10);
-                        })
+              ? (() => {
+                  const z = this.zoom || 1.0;
+                  const sc = (v) => Math.round(v * z);
+                  const totalW = sc(fl.totalWidth);
+                  const totalH = sc(fl.totalHeight);
+                  const arrowFont = Math.max(9, Math.round(14 * z));
+                  return div()
+                    .relative()
+                    .w(totalW)
+                    .h(totalH)
+                    .ml(Math.round(this.panX || 0))
+                    .mt(Math.round(this.panY || 0))
+                    .flex_none()
+                    // 1. Outer-lane U-loops (crimson dashed Retry Loops & sky-blue dashed Bypass/Skip arrows)
+                    .children(
+                      (fl.primitives?.uLoops || []).map((u, i) => {
+                        const el = div().id(`ul-${i}`).absolute().left(sc(u.x)).top(sc(u.y)).w(sc(u.w)).h(sc(u.h)).border_dashed().border_color(u.color);
+                        if (u.side === "left") return el.border_l_2().border_t_2().border_b_2().rounded_l(Math.max(4, sc(10)));
+                        if (u.side === "right") return el.border_r_2().border_t_2().border_b_2().rounded_r(Math.max(4, sc(10)));
+                        if (u.side === "top") return el.border_t_2().border_l_2().border_r_2().rounded_t(Math.max(4, sc(10)));
+                        return el.border_b_2().border_l_2().border_r_2().rounded_b(Math.max(4, sc(10)));
+                      })
+                    )
+                    // 2. Horizontal & Vertical dashed stems, fork/join buses, arm extensions
+                    .children(
+                      (fl.primitives?.hLines || []).map((l, i) =>
+                        div().id(`hl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(Math.max(2, sc(l.w))).h(2).border_t_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
                       )
-                      // 2. Horizontal & Vertical dashed stems, fork/join buses, arm extensions
-                      .children(
-                        (fl.primitives?.hLines || []).map((l, i) =>
-                          div().id(`hl-${i}`).absolute().left(l.x).top(l.y).w(l.w).h(2).border_t_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
-                        )
+                    )
+                    .children(
+                      (fl.primitives?.vLines || []).map((l, i) =>
+                        div().id(`vl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(2).h(Math.max(2, sc(l.h))).border_l_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
                       )
-                      .children(
-                        (fl.primitives?.vLines || []).map((l, i) =>
-                          div().id(`vl-${i}`).absolute().left(l.x).top(l.y).w(2).h(l.h).border_l_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
-                        )
+                    )
+                    // 3. Crisp bold solid triangle arrowheads at exact edge endpoints
+                    .children(
+                      (fl.primitives?.arrows || []).map((a, i) => {
+                        const glyph = a.dir === "down" ? "▼" : a.dir === "up" ? "▲" : a.dir === "right" ? "▶" : "◀";
+                        const ox = a.dir === "right" ? -sc(12) : a.dir === "left" ? -1 : -sc(7);
+                        const oy = a.dir === "down" ? -sc(13) : a.dir === "up" ? -2 : -sc(9);
+                        return div().id(`ar-${i}`).absolute().left(sc(a.x) + ox).top(sc(a.y) + oy).text_size(arrowFont).text_color(a.color).child(glyph);
+                      })
+                    )
+                    // 4. Start, Complete Workflow, and Side Terminal pills
+                    .children(
+                      (fl.primitives?.pills || []).map((p, i) =>
+                        div().id(`pl-${i}`).absolute().left(sc(p.x)).top(sc(p.y)).w(sc(p.w)).h(sc(p.h)).rounded_full()
+                          .bg(p.bg).border_1().border_color(p.borderColor)
+                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(11 * z))).text_color(p.textColor)
+                          .child(p.text)
                       )
-                      // 3. Crisp bold solid triangle arrowheads at exact edge endpoints
-                      .children(
-                        (fl.primitives?.arrows || []).map((a, i) => {
-                          const glyph = a.dir === "down" ? "▼" : a.dir === "up" ? "▲" : a.dir === "right" ? "▶" : "◀";
-                          const ox = a.dir === "right" ? -12 : a.dir === "left" ? -1 : -7;
-                          const oy = a.dir === "down" ? -13 : a.dir === "up" ? -2 : -9;
-                          return div().id(`ar-${i}`).absolute().left(a.x + ox).top(a.y + oy).text_size(14).text_color(a.color).child(glyph);
-                        })
-                      )
-                      // 4. Start, Complete Workflow, and Side Terminal pills
-                      .children(
-                        (fl.primitives?.pills || []).map((p, i) =>
-                          div().id(`pl-${i}`).absolute().left(p.x).top(p.y).w(p.w).h(p.h).rounded_full()
-                            .bg(p.bg).border_1().border_color(p.borderColor)
-                            .flex().items_center().justify_center().text_size(11).text_color(p.textColor)
-                            .child(p.text)
-                        )
-                      )
-                      // 5. Interactive GPUI Step Cards (aligned pixel-for-pixel to edge endpoints)
-                      .children(
-                        fl.nodes.flatMap((n, idx) => {
-                          const step = stepMap.get(n.id);
-                          if (!step) return [];
-                          const { kickerLine, framedCard } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
-                          return [
-                            div().id(`kicker-${n.id}`).absolute().left(n.x + 2).top(n.y - 18).w(n.w).text_size(10).text_color(t.dim).truncate().child(kickerLine),
-                            div().id(`node-${n.id}`).absolute().left(n.x).top(n.y).w(n.w).h(n.h).child(framedCard),
-                          ];
-                        })
-                      )
-                      // 6. Circular T port badges & edge label badges (↺ max 2, ∥ Parallel, or: ..., Join (all), Skip)
-                      .children(
-                        (fl.primitives?.ports || []).map((pt, i) =>
-                          div().id(`pt-${i}`).absolute().left(pt.cx - 10).top(pt.cy - 10).size(21).rounded_full()
-                            .bg("#2a333f").border_1().border_color("#4b5a6e")
-                            .flex().items_center().justify_center().text_size(9.5).text_color("#d8e1ee")
-                            .child(pt.glyph)
-                        )
-                      )
-                      .children(
-                        (fl.primitives?.badges || []).map((b, i) =>
-                          div().id(`bd-${i}`).absolute().left(b.cx - Math.round(b.w / 2)).top(b.cy - 10).w(b.w).h(21).rounded(6)
-                            .bg("#16181d").border_1().border_color(b.borderColor)
-                            .flex().items_center().justify_center().text_size(10).text_color(b.textColor).truncate().px(5)
-                            .child(b.text)
-                        )
-                      )
-                  : v_flex().w_full().py(48).items_center().justify_center().text_size(12).text_color("#848c99")
-                      .child("Rendering workflow graph…")
+                    )
+                    // 5. Interactive GPUI Step Cards (aligned pixel-for-pixel to edge endpoints)
+                    .children(
+                      fl.nodes.flatMap((n, idx) => {
+                        const step = stepMap.get(n.id);
+                        if (!step) return [];
+                        const { kickerLine, framedCard } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
+                        return [
+                          div().id(`kicker-${n.id}`).absolute().left(sc(n.x) + 2).top(sc(n.y) - Math.max(12, sc(18))).w(sc(n.w)).text_size(Math.max(8, Math.round(10 * z))).text_color(t.dim).truncate().child(kickerLine),
+                          div().id(`node-${n.id}`).absolute().left(sc(n.x)).top(sc(n.y)).w(sc(n.w)).h(sc(n.h)).overflow_hidden().child(framedCard),
+                        ];
+                      })
+                    )
+                    // 6. Circular T port badges & edge label badges (↺ max 2, ∥ Parallel, or: ..., Join (all), Skip)
+                    .children(
+                      (fl.primitives?.ports || []).map((pt, i) => {
+                        const sz = Math.max(14, sc(21));
+                        const half = Math.round(sz / 2);
+                        return div().id(`pt-${i}`).absolute().left(sc(pt.cx) - half).top(sc(pt.cy) - half).size(sz).rounded_full()
+                          .bg("#2a333f").border_1().border_color("#4b5a6e")
+                          .flex().items_center().justify_center().text_size(Math.max(7.5, Math.round(9.5 * z))).text_color("#d8e1ee")
+                          .child(pt.glyph);
+                      })
+                    )
+                    .children(
+                      (fl.primitives?.badges || []).map((b, i) => {
+                        const bw = sc(b.w);
+                        const bh = Math.max(15, sc(21));
+                        return div().id(`bd-${i}`).absolute().left(sc(b.cx) - Math.round(bw / 2)).top(sc(b.cy) - Math.round(bh / 2)).w(bw).h(bh).rounded(6)
+                          .bg("#16181d").border_1().border_color(b.borderColor)
+                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(10 * z))).text_color(b.textColor).truncate().px(4)
+                          .child(b.text);
+                      })
+                    );
+                })()
+              : v_flex().w_full().py(48).items_center().justify_center().text_size(12).text_color("#848c99")
+                  .child("Rendering workflow graph…")
           )
           // Visible Vertical & Horizontal 2D Scrollbars synced to panX / panY
           .when(Boolean(fl), (vp) => {
+            const z = this.zoom || 1.0;
+            const scaledW = Math.round(fl.totalWidth * z);
+            const scaledH = Math.round(fl.totalHeight * z);
             const vw = Math.max(240, this.viewW || 760);
             const vh = Math.max(240, this.viewH || 680);
-            const minPanX = -(fl.totalWidth - Math.min(vw * 0.5, 240));
+            const minPanX = -(scaledW - Math.min(vw * 0.5, 240));
             const maxPanX = 200;
             const rangeX = Math.max(1, maxPanX - minPanX);
             const fracX = Math.max(0, Math.min(1, (maxPanX - (this.panX || 0)) / rangeX));
             const hTrackW = Math.max(120, Math.round(vw - 64));
-            const hThumbW = Math.max(36, Math.round(hTrackW * Math.min(1, vw / Math.max(vw, fl.totalWidth))));
+            const hThumbW = Math.max(36, Math.round(hTrackW * Math.min(1, vw / Math.max(vw, scaledW))));
             const hThumbL = Math.round(fracX * (hTrackW - hThumbW));
 
-            const minPanY = -(fl.totalHeight - Math.min(vh * 0.5, 240));
+            const minPanY = -(scaledH - Math.min(vh * 0.5, 240));
             const maxPanY = 120;
             const rangeY = Math.max(1, maxPanY - minPanY);
             const fracY = Math.max(0, Math.min(1, (maxPanY - (this.panY || 0)) / rangeY));
             const vTrackH = Math.max(120, Math.round(vh - 64));
-            const vThumbH = Math.max(36, Math.round(vTrackH * Math.min(1, vh / Math.max(vh, fl.totalHeight))));
+            const vThumbH = Math.max(36, Math.round(vTrackH * Math.min(1, vh / Math.max(vh, scaledH))));
             const vThumbT = Math.round(fracY * (vTrackH - vThumbH));
 
             const isDragY = this.dragScroll?.axis === "y";

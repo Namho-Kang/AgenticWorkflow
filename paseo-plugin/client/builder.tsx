@@ -186,6 +186,80 @@ function createStarterWorkflow(): WorkflowDoc {
   };
 }
 
+const DEFAULT_RETRY_INSTRUCTION =
+  "On retry: inspect the previous failure feedback, fix the root cause without regressions, and re-verify all gates before finishing.";
+
+function buildAutoPromptPreview(step: WorkflowStep, steps: WorkflowStep[]): string {
+  if (step.uses) {
+    const withPairs =
+      step.with && typeof step.with === "object"
+        ? Object.entries(step.with)
+            .map(([k, v]) => `${k}=${String(v ?? "")}`)
+            .join(", ")
+        : "";
+    return withPairs
+      ? `Invoke reusable sub-workflow: ${step.uses} (${withPairs})`
+      : `Invoke reusable sub-workflow: ${step.uses}`;
+  }
+  const stepMap = new Map(steps.map((s) => [s.id, s]));
+  const lines: string[] = [];
+  lines.push(`Step: ${step.name || step.id} (${step.id})`);
+  if (step.execution?.mode === "for_each") {
+    lines.push(
+      `Execution: for_each over ${step.execution.items || "(items)"} (key: ${step.execution.item_key || "items"}, max_concurrency: ${step.execution.max_concurrency ?? 3})`,
+    );
+  }
+  const reqInputs = (step.inputs ?? []).filter((i) => i.required !== false);
+  const optInputs = (step.inputs ?? []).filter((i) => i.required === false);
+  if (reqInputs.length > 0) {
+    lines.push(
+      `1. Read required inputs:\n${reqInputs
+        .map((i) => {
+          const fromLabel = i.from ? ` (from ${stepMap.get(i.from)?.name || i.from})` : "";
+          const dirPrefix = i.dir ? `${i.dir.replace(/\/+$/, "")}/` : "";
+          return `   - ${dirPrefix}${i.name}${fromLabel}`;
+        })
+        .join("\n")}`,
+    );
+  }
+  if (optInputs.length > 0) {
+    lines.push(
+      `   Optional inputs (if present): ${optInputs
+        .map((i) => (i.dir ? `${i.dir.replace(/\/+$/, "")}/${i.name}` : i.name))
+        .join(", ")}`,
+    );
+  }
+  if ((step.outputs ?? []).length > 0) {
+    lines.push(
+      `2. Produce outputs:\n${(step.outputs ?? [])
+        .map((o) => {
+          const dirPrefix = o.dir ? `${o.dir.replace(/\/+$/, "")}/` : "";
+          return `   - [${o.mode || "create"}] ${dirPrefix}${o.name}`;
+        })
+        .join("\n")}`,
+    );
+  }
+  if ((step.verification ?? []).length > 0) {
+    lines.push(
+      `3. Satisfy verification gates:\n${(step.verification ?? [])
+        .map((g) => {
+          if (g.type === "deterministic") {
+            return `   - [shell] ${g.command || "(command)"} (exit ${g.expectExitCode ?? 0})`;
+          }
+          if (g.type === "judge") {
+            return `   - [judge] ${g.rule || g.rubric || "(rubric)"}`;
+          }
+          return `   - [human] ${g.message || "Human approval required"}`;
+        })
+        .join("\n")}`,
+    );
+  }
+  if (step.custom_instructions?.trim()) {
+    lines.push(`4. Additional instructions:\n${step.custom_instructions.trim()}`);
+  }
+  return lines.join("\n");
+}
+
 function computeLocalDiagnostics(doc: WorkflowDoc | null): WorkflowDiagnostic[] {
   if (!doc) return [];
   const diags: WorkflowDiagnostic[] = [];
@@ -320,6 +394,12 @@ export function WorkflowBuilderCore({
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
   const [modelPickerStepId, setModelPickerStepId] = useState<string | null>(null);
+  const [agentPickerStepId, setAgentPickerStepId] = useState<string | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importYamlDraft, setImportYamlDraft] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportYamlText, setExportYamlText] = useState("");
   const [extPickerTarget, setExtPickerTarget] = useState<{
     kind: "inputs" | "outputs";
     stepIdx: number;
@@ -668,20 +748,29 @@ export function WorkflowBuilderCore({
     }
   }, [doc?.steps, allExpanded]);
 
-  // Precompute true-bypass skips, retry loops, and incoming edges
+  // Precompute true-bypass skips, retry loops, lane routing, and incoming edges
   const gutterInfo = useMemo(() => {
     const steps = doc?.steps ?? [];
+    const idxById = new Map<string, number>();
+    steps.forEach((s, i) => idxById.set(s.id, i));
     const bypassByStep = new Map<string, string[]>();
     const retryByStep = new Map<string, string[]>();
     const incomingByStep = new Map<string, string[]>();
+    const retryTargetIds = new Set<string>();
+    const skipLanes: Array<{ srcIdx: number; dstIdx: number }> = [];
+    const retryLanes: Array<{ srcIdx: number; dstIdx: number; max: number }> = [];
     for (const s of steps) {
       incomingByStep.set(s.id, []);
     }
-    for (const s of steps) {
+    steps.forEach((s, srcIdx) => {
       const skips: string[] = [];
       for (const pe of asArray(s.transitions?.on_pass)) {
         if (pe.goto && isTrueBypass(steps, s.id, pe.goto)) {
           skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+          const dstIdx = idxById.get(pe.goto);
+          if (typeof dstIdx === "number" && dstIdx > srcIdx) {
+            skipLanes.push({ srcIdx, dstIdx });
+          }
         }
         if (pe.goto && pe.goto !== s.id && incomingByStep.has(pe.goto)) {
           incomingByStep.get(pe.goto)!.push(s.id);
@@ -700,17 +789,25 @@ export function WorkflowBuilderCore({
       for (const fe of asArray(s.transitions?.on_fail)) {
         if (fe.goto && !TERMINAL_TARGETS.includes(fe.goto as (typeof TERMINAL_TARGETS)[number])) {
           retries.push(`↺ ${fe.goto} (max ${fe.bounds?.max ?? 1})`);
+          retryTargetIds.add(fe.goto);
+          const dstIdx = idxById.get(fe.goto);
+          if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+            retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+          }
           if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
             incomingByStep.get(fe.goto)!.push(s.id);
           }
         }
       }
       if (retries.length > 0) retryByStep.set(s.id, retries);
-    }
-    return { bypassByStep, retryByStep, incomingByStep };
+    });
+    skipLanes.sort((a, b) => (a.dstIdx - a.srcIdx) - (b.dstIdx - b.srcIdx));
+    retryLanes.sort((a, b) => (a.srcIdx - a.dstIdx) - (b.srcIdx - b.dstIdx));
+    return { bypassByStep, retryByStep, incomingByStep, retryTargetIds, skipLanes, retryLanes };
   }, [doc?.steps]);
 
   const currentProviderObj = providers.find((p) => p.id === selectedProvider);
+  const providerAgents = currentProviderObj?.agents ?? [];
   const providerModels = currentProviderObj?.models ?? [];
   const providerEfforts =
     currentProviderObj && currentProviderObj.efforts.length > 0
@@ -1065,6 +1162,38 @@ export function WorkflowBuilderCore({
 
         <Pressable
           accessibilityRole="button"
+          onPress={() => {
+            setImportYamlDraft("");
+            setImportError(null);
+            setImportModalOpen(true);
+          }}
+          style={btnStyle()}
+        >
+          <Text style={btnTextStyle()}>Import</Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            if (!doc) return;
+            void stringifyDocRpc({ doc })
+              .then((res) => {
+                setExportYamlText(res.yaml);
+                setExportModalOpen(true);
+              })
+              .catch(() => {
+                setExportYamlText(rawYaml);
+                setExportModalOpen(true);
+              });
+          }}
+          disabled={!doc}
+          style={btnStyle()}
+        >
+          <Text style={btnTextStyle()}>Export</Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
           onPress={() => saveMutation.mutate()}
           disabled={saveMutation.isPending || (!doc && modeTab === "builder")}
           style={btnStyle({ primary: true })}
@@ -1391,20 +1520,88 @@ export function WorkflowBuilderCore({
                 style={{ gap: 6 }}
               >
                 <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
-                  {/* Left True-Bypass Skip Gutter */}
-                  {!compact && (
+                  {/* Left True-Bypass Skip Gutter (dashed sky-blue lane arrows on wide layouts) */}
+                  {!compact && gutterInfo.skipLanes.length > 0 && (
                     <View
                       style={{
-                        width: 10,
-                        borderRadius: 5,
-                        backgroundColor:
-                          skipNotes.length > 0 ? theme.colors.accent : theme.colors.surface1,
-                        borderWidth: 1,
-                        borderColor:
-                          skipNotes.length > 0 ? theme.colors.accent : theme.colors.border,
-                        borderStyle: skipNotes.length > 0 ? "dashed" : "solid",
+                        width: gutterInfo.skipLanes.length * 16 + 10,
+                        position: "relative",
                       }}
-                    />
+                    >
+                      {gutterInfo.skipLanes.map((lane, si) => {
+                        const laneRight = si * 16 + 10;
+                        if (lane.srcIdx === idx) {
+                          return (
+                            <View
+                              key={`sk-src-${si}`}
+                              style={{
+                                position: "absolute",
+                                right: 0,
+                                top: 24,
+                                bottom: -8,
+                                width: laneRight,
+                                borderLeftWidth: 2,
+                                borderTopWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.accent,
+                                borderTopLeftRadius: 6,
+                              }}
+                            />
+                          );
+                        }
+                        if (lane.dstIdx === idx) {
+                          return (
+                            <View
+                              key={`sk-dst-${si}`}
+                              style={{
+                                position: "absolute",
+                                right: 0,
+                                top: -8,
+                                height: 32,
+                                width: laneRight,
+                                borderLeftWidth: 2,
+                                borderBottomWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.accent,
+                                borderBottomLeftRadius: 6,
+                                justifyContent: "flex-end",
+                                alignItems: "flex-end",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  lineHeight: 10,
+                                  color: theme.colors.accent,
+                                  marginBottom: -5,
+                                  marginRight: -2,
+                                }}
+                              >
+                                ▶
+                              </Text>
+                            </View>
+                          );
+                        }
+                        if (lane.srcIdx < idx && idx < lane.dstIdx) {
+                          return (
+                            <View
+                              key={`sk-mid-${si}`}
+                              style={{
+                                position: "absolute",
+                                right: laneRight - 2,
+                                top: -8,
+                                bottom: -8,
+                                width: 2,
+                                borderLeftWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.accent,
+                              }}
+                            />
+                          );
+                        }
+                        return null;
+                      })}
+                    </View>
                   )}
 
                   {/* Step Editor Card */}
@@ -1781,6 +1978,48 @@ export function WorkflowBuilderCore({
                               </View>
                             </View>
                           )}
+
+                          {stepIds.filter((sid) => sid !== step.id).length > 0 && (
+                            <View style={{ gap: 4 }}>
+                              <Text style={labelStyle}>Or After Step (optional fallback trigger)</Text>
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                {stepIds
+                                  .filter((sid) => sid !== step.id)
+                                  .map((sid) => {
+                                    const curList = step.trigger?.or_after_step ?? [];
+                                    const active = curList.includes(sid);
+                                    return (
+                                      <Pressable
+                                        key={sid}
+                                        accessibilityRole="button"
+                                        onPress={() =>
+                                          updateStep(idx, (s) => {
+                                            const prev = s.trigger?.or_after_step ?? [];
+                                            const next = prev.includes(sid)
+                                              ? prev.filter((x) => x !== sid)
+                                              : [...prev, sid];
+                                            return {
+                                              ...s,
+                                              trigger: {
+                                                ...(s.trigger ?? {
+                                                  type: idx === 0 ? "manual" : "after_step",
+                                                }),
+                                                or_after_step: next.length > 0 ? next : undefined,
+                                              },
+                                            };
+                                          })
+                                        }
+                                        style={btnStyle({ active })}
+                                      >
+                                        <Text style={btnTextStyle({ active })}>
+                                          {active ? `✓ ${sid}` : sid}
+                                        </Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                              </View>
+                            </View>
+                          )}
                         </View>
 
                         {/* Execution Mode (single | for_each) */}
@@ -1901,17 +2140,31 @@ export function WorkflowBuilderCore({
                           <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
                             <View style={{ flex: 1 }}>
                               <Text style={labelStyle}>Agent</Text>
-                              <TextInput
-                                value={step.executor?.agent ?? "orchestrator"}
-                                onChangeText={(text) =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    executor: { ...(s.executor ?? {}), agent: text },
-                                  }))
-                                }
-                                autoCapitalize="none"
-                                style={inputStyle}
-                              />
+                              <View style={{ flexDirection: "row", gap: 6 }}>
+                                <TextInput
+                                  value={step.executor?.agent ?? "orchestrator"}
+                                  onChangeText={(text) =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      executor: { ...(s.executor ?? {}), agent: text },
+                                    }))
+                                  }
+                                  autoCapitalize="none"
+                                  style={{ ...inputStyle, flex: 1 }}
+                                />
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="Pick agent"
+                                  onPress={() => setAgentPickerStepId(step.id)}
+                                  style={btnStyle()}
+                                >
+                                  <Icon
+                                    name="ChevronDown"
+                                    size={13}
+                                    color={theme.colors.foregroundMuted}
+                                  />
+                                </Pressable>
+                              </View>
                             </View>
                             <View style={{ flex: 1 }}>
                               <Text style={labelStyle}>Model</Text>
@@ -1982,7 +2235,7 @@ export function WorkflowBuilderCore({
                                 style={inputStyle}
                               />
                             </View>
-                            <View style={{ width: compact ? undefined : 130 }}>
+                            <View style={{ width: compact ? undefined : 120 }}>
                               <Text style={labelStyle}>Timeout (sec)</Text>
                               <TextInput
                                 value={
@@ -2009,7 +2262,119 @@ export function WorkflowBuilderCore({
                                 style={inputStyle}
                               />
                             </View>
+                            <View style={{ width: compact ? undefined : 120 }}>
+                              <Text style={labelStyle}>Max Runs</Text>
+                              <TextInput
+                                value={step.bounds?.max != null ? String(step.bounds.max) : ""}
+                                keyboardType="numeric"
+                                placeholder="unlimited"
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                onChangeText={(text) => {
+                                  const n = parseInt(text, 10);
+                                  updateStep(idx, (s) => ({
+                                    ...s,
+                                    bounds:
+                                      Number.isFinite(n) && n >= 1
+                                        ? { ...(s.bounds ?? {}), max: n }
+                                        : undefined,
+                                  }));
+                                }}
+                                style={inputStyle}
+                              />
+                            </View>
                           </View>
+
+                          {Boolean(step.uses?.trim()) && (
+                            <View
+                              style={{
+                                padding: 8,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                gap: 6,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                }}
+                              >
+                                <Text style={labelStyle}>Sub-workflow Parameters (with)</Text>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() =>
+                                    updateStep(idx, (s) => {
+                                      const cur =
+                                        s.with && typeof s.with === "object" ? { ...s.with } : {};
+                                      let n = Object.keys(cur).length + 1;
+                                      while (`param_${n}` in cur) n += 1;
+                                      cur[`param_${n}`] = "";
+                                      return { ...s, with: cur };
+                                    })
+                                  }
+                                  style={btnStyle()}
+                                >
+                                  <Text style={btnTextStyle()}>+ Param</Text>
+                                </Pressable>
+                              </View>
+                              {Object.entries(step.with ?? {}).map(([wk, wv], wIdx) => (
+                                <View
+                                  key={`with-${wIdx}`}
+                                  style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+                                >
+                                  <TextInput
+                                    value={wk}
+                                    onChangeText={(nextKey) => {
+                                      const trimmed = nextKey.trim();
+                                      if (!trimmed || trimmed === wk) return;
+                                      updateStep(idx, (s) => {
+                                        const next: Record<string, string> = {};
+                                        for (const [k, v] of Object.entries(s.with ?? {})) {
+                                          next[k === wk ? trimmed : k] = String(v ?? "");
+                                        }
+                                        return { ...s, with: next };
+                                      });
+                                    }}
+                                    autoCapitalize="none"
+                                    placeholder="param_key"
+                                    placeholderTextColor={theme.colors.foregroundMuted}
+                                    style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                                  />
+                                  <TextInput
+                                    value={String(wv ?? "")}
+                                    onChangeText={(text) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        with: { ...(s.with ?? {}), [wk]: text },
+                                      }))
+                                    }
+                                    placeholder="value or {var}"
+                                    placeholderTextColor={theme.colors.foregroundMuted}
+                                    style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                                  />
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    onPress={() =>
+                                      updateStep(idx, (s) => {
+                                        const next = { ...(s.with ?? {}) };
+                                        delete next[wk];
+                                        return {
+                                          ...s,
+                                          with: Object.keys(next).length > 0 ? next : undefined,
+                                        };
+                                      })
+                                    }
+                                    style={btnStyle()}
+                                  >
+                                    <Text style={btnTextStyle()}>✕</Text>
+                                  </Pressable>
+                                </View>
+                              ))}
+                            </View>
+                          )}
                         </View>
 
                         {/* Inputs */}
@@ -2912,29 +3277,236 @@ export function WorkflowBuilderCore({
                                   })}
                                 </View>
                               </View>
+
+                              {/* on_fail.inject key-value mappings */}
+                              <View style={{ gap: 6 }}>
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                  }}
+                                >
+                                  <Text style={labelStyle}>
+                                    Inject on Retry ({Object.keys(fe.inject ?? {}).length})
+                                  </Text>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    onPress={() =>
+                                      updateStep(idx, (s) => {
+                                        const arr = asArray(s.transitions?.on_fail).map((x, j) => {
+                                          if (j !== fIdx) return x;
+                                          const cur = { ...(x.inject ?? {}) };
+                                          const n = Object.keys(cur).length + 1;
+                                          cur[`feedback_${n}`] = "verification.stderr";
+                                          return { ...x, inject: cur };
+                                        });
+                                        return {
+                                          ...s,
+                                          transitions: {
+                                            ...(s.transitions ?? {}),
+                                            on_fail: arr.length === 1 ? arr[0] : arr,
+                                          },
+                                        };
+                                      })
+                                    }
+                                    style={btnStyle()}
+                                  >
+                                    <Text style={btnTextStyle()}>+ Inject</Text>
+                                  </Pressable>
+                                </View>
+                                {Object.entries(fe.inject ?? {}).map(([ik, iv], iIdx) => (
+                                  <View
+                                    key={`inj-${iIdx}`}
+                                    style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+                                  >
+                                    <TextInput
+                                      value={ik}
+                                      onChangeText={(nextKey) => {
+                                        const trimmed = nextKey.trim();
+                                        if (!trimmed || trimmed === ik) return;
+                                        updateStep(idx, (s) => {
+                                          const arr = asArray(s.transitions?.on_fail).map((x, j) => {
+                                            if (j !== fIdx) return x;
+                                            const next: Record<string, string> = {};
+                                            for (const [k, v] of Object.entries(x.inject ?? {})) {
+                                              next[k === ik ? trimmed : k] = String(v);
+                                            }
+                                            return { ...x, inject: next };
+                                          });
+                                          return {
+                                            ...s,
+                                            transitions: {
+                                              ...(s.transitions ?? {}),
+                                              on_fail: arr.length === 1 ? arr[0] : arr,
+                                            },
+                                          };
+                                        });
+                                      }}
+                                      autoCapitalize="none"
+                                      placeholder="key"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                                    />
+                                    <TextInput
+                                      value={String(iv ?? "")}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => {
+                                          const arr = asArray(s.transitions?.on_fail).map((x, j) =>
+                                            j === fIdx
+                                              ? {
+                                                  ...x,
+                                                  inject: { ...(x.inject ?? {}), [ik]: text },
+                                                }
+                                              : x,
+                                          );
+                                          return {
+                                            ...s,
+                                            transitions: {
+                                              ...(s.transitions ?? {}),
+                                              on_fail: arr.length === 1 ? arr[0] : arr,
+                                            },
+                                          };
+                                        })
+                                      }
+                                      autoCapitalize="none"
+                                      placeholder="outputs.review.report.md"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={{ ...inputStyle, flex: 1.4, fontFamily: "monospace" }}
+                                    />
+                                    <Pressable
+                                      accessibilityRole="button"
+                                      onPress={() =>
+                                        updateStep(idx, (s) => {
+                                          const arr = asArray(s.transitions?.on_fail).map((x, j) => {
+                                            if (j !== fIdx) return x;
+                                            const next = { ...(x.inject ?? {}) };
+                                            delete next[ik];
+                                            return {
+                                              ...x,
+                                              inject:
+                                                Object.keys(next).length > 0 ? next : undefined,
+                                            };
+                                          });
+                                          return {
+                                            ...s,
+                                            transitions: {
+                                              ...(s.transitions ?? {}),
+                                              on_fail: arr.length === 1 ? arr[0] : arr,
+                                            },
+                                          };
+                                        })
+                                      }
+                                      style={btnStyle()}
+                                    >
+                                      <Text style={btnTextStyle()}>✕</Text>
+                                    </Pressable>
+                                  </View>
+                                ))}
+                              </View>
                             </View>
                           ))}
                         </View>
 
-                        {/* Instructions / Custom Instructions / Retry Instruction */}
+                        {/* Auto-generated Prompt (Read-only) + Retry Instruction (Read-only) + Additional Instructions */}
                         <View style={{ gap: 8 }}>
-                          <View>
-                            <Text style={labelStyle}>Instructions</Text>
-                            <TextInput
-                              multiline
-                              value={step.instructions ?? ""}
-                              onChangeText={(text) =>
-                                updateStep(idx, (s) => ({ ...s, instructions: text }))
-                              }
-                              textAlignVertical="top"
-                              placeholder="Primary instructions for this step..."
-                              placeholderTextColor={theme.colors.foregroundMuted}
-                              style={{ ...inputStyle, minHeight: 68 }}
-                            />
-                          </View>
+                          {!step.uses && (
+                            <View style={{ gap: 4 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                }}
+                              >
+                                <Text style={labelStyle}>Auto-generated prompt</Text>
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontFamily: "monospace",
+                                    color: theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  Auto-synced · Read-only
+                                </Text>
+                              </View>
+                              <View
+                                style={{
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface0,
+                                }}
+                              >
+                                <Text
+                                  selectable
+                                  style={{
+                                    fontSize: 11,
+                                    fontFamily: "monospace",
+                                    color: theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  {buildAutoPromptPreview(step, doc.steps)}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+
+                          {(gutterInfo.retryTargetIds.has(step.id) ||
+                            Boolean(step.retry_instruction)) && (
+                            <View style={{ gap: 4 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: "600",
+                                    color: theme.colors.statusDanger,
+                                  }}
+                                >
+                                  Appended as last line on retry loop
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontFamily: "monospace",
+                                    color: theme.colors.statusDanger,
+                                  }}
+                                >
+                                  Auto-synced · Read-only
+                                </Text>
+                              </View>
+                              <View
+                                style={{
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.statusDanger,
+                                  backgroundColor: theme.colors.surface0,
+                                }}
+                              >
+                                <Text
+                                  selectable
+                                  style={{
+                                    fontSize: 11,
+                                    fontFamily: "monospace",
+                                    color: theme.colors.statusDanger,
+                                  }}
+                                >
+                                  {step.retry_instruction || DEFAULT_RETRY_INSTRUCTION}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
 
                           <View>
-                            <Text style={labelStyle}>Custom Instructions (optional)</Text>
+                            <Text style={labelStyle}>Additional Instructions (optional)</Text>
                             <TextInput
                               multiline
                               value={step.custom_instructions ?? ""}
@@ -2945,27 +3517,9 @@ export function WorkflowBuilderCore({
                                 }))
                               }
                               textAlignVertical="top"
-                              placeholder="Extra project-specific rules..."
+                              placeholder="Extra project-specific rules, coding conventions, or constraints..."
                               placeholderTextColor={theme.colors.foregroundMuted}
-                              style={{ ...inputStyle, minHeight: 46 }}
-                            />
-                          </View>
-
-                          <View>
-                            <Text style={labelStyle}>Retry Instruction (optional)</Text>
-                            <TextInput
-                              multiline
-                              value={step.retry_instruction ?? ""}
-                              onChangeText={(text) =>
-                                updateStep(idx, (s) => ({
-                                  ...s,
-                                  retry_instruction: text || undefined,
-                                }))
-                              }
-                              textAlignVertical="top"
-                              placeholder="Guidance appended on retry attempts..."
-                              placeholderTextColor={theme.colors.foregroundMuted}
-                              style={{ ...inputStyle, minHeight: 46 }}
+                              style={{ ...inputStyle, minHeight: 54 }}
                             />
                           </View>
                         </View>
@@ -3027,20 +3581,123 @@ export function WorkflowBuilderCore({
                     )}
                   </View>
 
-                  {/* Right Crimson Retry Loop Gutter */}
-                  {!compact && (
+                  {/* Right Crimson Retry Loop Gutter (dashed lane arrows on wide layouts) */}
+                  {!compact && gutterInfo.retryLanes.length > 0 && (
                     <View
                       style={{
-                        width: 10,
-                        borderRadius: 5,
-                        backgroundColor:
-                          retryNotes.length > 0 ? theme.colors.statusDanger : theme.colors.surface1,
-                        borderWidth: 1,
-                        borderColor:
-                          retryNotes.length > 0 ? theme.colors.statusDanger : theme.colors.border,
-                        borderStyle: retryNotes.length > 0 ? "dashed" : "solid",
+                        width: gutterInfo.retryLanes.length * 16 + 10,
+                        position: "relative",
                       }}
-                    />
+                    >
+                      {gutterInfo.retryLanes.map((lane, ri) => {
+                        const laneLeft = ri * 16 + 10;
+                        if (lane.srcIdx === idx && lane.dstIdx === idx) {
+                          return (
+                            <View
+                              key={`rt-self-${ri}`}
+                              style={{
+                                position: "absolute",
+                                left: 0,
+                                top: 14,
+                                height: 28,
+                                width: laneLeft,
+                                borderRightWidth: 2,
+                                borderTopWidth: 2,
+                                borderBottomWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.statusDanger,
+                                borderTopRightRadius: 6,
+                                borderBottomRightRadius: 6,
+                                justifyContent: "flex-start",
+                                alignItems: "flex-start",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  lineHeight: 10,
+                                  color: theme.colors.statusDanger,
+                                  marginTop: -6,
+                                  marginLeft: -2,
+                                }}
+                              >
+                                ◀
+                              </Text>
+                            </View>
+                          );
+                        }
+                        if (lane.srcIdx === idx) {
+                          return (
+                            <View
+                              key={`rt-src-${ri}`}
+                              style={{
+                                position: "absolute",
+                                left: 0,
+                                top: -8,
+                                height: 36,
+                                width: laneLeft,
+                                borderRightWidth: 2,
+                                borderBottomWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.statusDanger,
+                                borderBottomRightRadius: 6,
+                              }}
+                            />
+                          );
+                        }
+                        if (lane.dstIdx === idx) {
+                          return (
+                            <View
+                              key={`rt-dst-${ri}`}
+                              style={{
+                                position: "absolute",
+                                left: 0,
+                                top: 18,
+                                bottom: -8,
+                                width: laneLeft,
+                                borderRightWidth: 2,
+                                borderTopWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.statusDanger,
+                                borderTopRightRadius: 6,
+                                justifyContent: "flex-start",
+                                alignItems: "flex-start",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  lineHeight: 10,
+                                  color: theme.colors.statusDanger,
+                                  marginTop: -6,
+                                  marginLeft: -2,
+                                }}
+                              >
+                                ◀
+                              </Text>
+                            </View>
+                          );
+                        }
+                        if (lane.dstIdx < idx && idx < lane.srcIdx) {
+                          return (
+                            <View
+                              key={`rt-mid-${ri}`}
+                              style={{
+                                position: "absolute",
+                                left: laneLeft - 2,
+                                top: -8,
+                                bottom: -8,
+                                width: 2,
+                                borderRightWidth: 2,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.statusDanger,
+                              }}
+                            />
+                          );
+                        }
+                        return null;
+                      })}
+                    </View>
                   )}
                 </View>
 
@@ -3307,6 +3964,171 @@ export function WorkflowBuilderCore({
                 </Pressable>
               </View>
             </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Agent Picker Modal */}
+      <Modal
+        title={`Select Agent (${currentProviderObj?.name || selectedProvider || "Provider"})`}
+        open={Boolean(agentPickerStepId)}
+        onOpenChange={(open) => {
+          if (!open) setAgentPickerStepId(null);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 6 }}>
+            {["orchestrator", ...providerAgents].map((agentName) => (
+              <Pressable
+                key={agentName}
+                accessibilityRole="button"
+                onPress={() => {
+                  const targetIdx = (doc?.steps ?? []).findIndex((s) => s.id === agentPickerStepId);
+                  if (targetIdx >= 0) {
+                    updateStep(targetIdx, (s) => ({
+                      ...s,
+                      executor: { ...(s.executor ?? {}), agent: agentName },
+                    }));
+                  }
+                  setAgentPickerStepId(null);
+                }}
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                    fontFamily: "monospace",
+                  }}
+                >
+                  {agentName === "orchestrator" ? "Auto (orchestrator decides)" : agentName}
+                </Text>
+              </Pressable>
+            ))}
+            {providerAgents.length === 0 && (
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                No custom agent files detected for this provider. You can type any custom agent name
+                directly in the Agent field.
+              </Text>
+            )}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Import YAML Modal */}
+      <Modal
+        title="Import Workflow YAML"
+        open={importModalOpen}
+        onOpenChange={setImportModalOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              Paste an AgenticWorkflow YAML document below to load it into the Builder.
+            </Text>
+            <TextInput
+              multiline
+              value={importYamlDraft}
+              onChangeText={(t) => {
+                setImportYamlDraft(t);
+                setImportError(null);
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              textAlignVertical="top"
+              placeholder={"specVersion: \"0.4\"\nkind: AgenticWorkflow\n..."}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={{
+                ...inputStyle,
+                minHeight: 180,
+                fontFamily: "monospace",
+              }}
+            />
+            {importError && (
+              <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>{importError}</Text>
+            )}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setImportModalOpen(false)}
+                style={btnStyle()}
+              >
+                <Text style={btnTextStyle()}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  if (!importYamlDraft.trim()) {
+                    setImportError("Paste YAML content first.");
+                    return;
+                  }
+                  void parseYamlRpc({ yaml: importYamlDraft })
+                    .then((res) => {
+                      if (res.doc) {
+                        setDoc(res.doc);
+                        setRawYaml(importYamlDraft);
+                        setYamlError(null);
+                        setServerDiagnostics(res.diagnostics);
+                        setDirty(true);
+                        setBuilderDraftRev((v) => v + 1);
+                        setImportModalOpen(false);
+                        toast.show("Imported workflow YAML", { variant: "success" });
+                      } else {
+                        setImportError(res.error || "Invalid workflow YAML.");
+                      }
+                    })
+                    .catch((err) => {
+                      setImportError(err instanceof Error ? err.message : String(err));
+                    });
+                }}
+                style={btnStyle({ primary: true })}
+              >
+                <Text style={btnTextStyle({ primary: true })}>Import YAML</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Export YAML Modal */}
+      <Modal
+        title="Export Workflow YAML"
+        open={exportModalOpen}
+        onOpenChange={setExportModalOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              Select and copy the serialized AgenticWorkflow YAML below.
+            </Text>
+            <ScrollView
+              style={{
+                maxHeight: 280,
+                padding: 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              }}
+            >
+              <Text
+                selectable
+                style={{
+                  fontSize: 11,
+                  fontFamily: "monospace",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {exportYamlText}
+              </Text>
+            </ScrollView>
           </View>
         </Modal.Content>
       </Modal>

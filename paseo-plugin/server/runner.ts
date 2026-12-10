@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 
@@ -105,6 +106,46 @@ function extractEffortsFromModels(models: ProviderModelOption[]): string[] {
   return ordered;
 }
 
+function detectProviderAgents(providerId: string, cwd?: string): string[] {
+  const pid = String(providerId || "").toLowerCase();
+  const home = os.homedir();
+  const dirs: string[] = [];
+  if (pid.includes("claude")) {
+    dirs.push(path.join(home, ".claude", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".claude", "agents"));
+  } else if (pid.includes("codex")) {
+    dirs.push(path.join(home, ".codex", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".codex", "agents"));
+  } else if (pid.includes("gemini") || pid.includes("antigravity") || pid === "agy") {
+    dirs.push(path.join(home, ".gemini", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".gemini", "agents"), path.join(cwd, ".agents"));
+  } else if (pid.includes("opencode")) {
+    dirs.push(path.join(home, ".config", "opencode", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".opencode", "agents"));
+  } else if (pid.includes("kiro")) {
+    dirs.push(path.join(home, ".kiro", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".kiro", "agents"));
+  } else if (pid.includes("hermes")) {
+    dirs.push(path.join(home, ".hermes", "agents"));
+    if (cwd) dirs.push(path.join(cwd, ".hermes", "agents"));
+  }
+  const found = new Set<string>();
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (!/\.(md|ya?ml|json|toml)$/i.test(entry.name)) continue;
+        const name = entry.name.replace(/\.(md|ya?ml|json|toml)$/i, "").trim();
+        if (name && name.toLowerCase() !== "readme") found.add(name);
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+  return Array.from(found).sort((a, b) => a.localeCompare(b));
+}
+
 export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<ProviderSummary[]> {
   try {
     let snap = await paseo.providers.snapshot(cwd ? { cwd } : undefined);
@@ -150,6 +191,7 @@ export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<Prov
         available,
         models: modelIds,
         efforts,
+        agents: available ? detectProviderAgents(entry.provider, cwd) : [],
         defaultModel,
       });
     }
@@ -184,6 +226,7 @@ export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<Prov
           available: p.available,
           models: modelIds,
           efforts: extractEffortsFromModels(selectable),
+          agents: p.available ? detectProviderAgents(p.provider, cwd) : [],
           defaultModel,
         });
       }

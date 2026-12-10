@@ -7515,11 +7515,30 @@ steps:
 
               ${
                 isSubworkflow
-                  ? `<div class="p-2.5 rounded-[10px] space-y-1.5" style="background-color: var(--panel-subtle);">
+                  ? (() => {
+                      const withEntries = step.with && typeof step.with === 'object' ? Object.entries(step.with) : [];
+                      const withRowsHtml = withEntries
+                        .map(
+                          ([wk, wv], wIdx) => `<div class="flex items-center gap-1.5">
+                            <input type="text" data-step-idx="${idx}" data-with-idx="${wIdx}" data-old-key="${escapeHtml(wk)}" value="${escapeHtml(wk)}" class="vb-with-key st-input flex-1 px-2 py-1 font-mono text-[11px]" style="background-color: var(--panel);" placeholder="param_key" />
+                            <input type="text" data-step-idx="${idx}" data-with-key="${escapeHtml(wk)}" value="${escapeHtml(String(wv ?? ''))}" class="vb-with-val st-input flex-1 px-2 py-1 font-mono text-[11px]" style="background-color: var(--panel);" placeholder="value or {var}" />
+                            <button type="button" data-step-idx="${idx}" data-with-key="${escapeHtml(wk)}" class="vb-del-with st-btn px-1.5 py-1 text-[10.5px]">✕</button>
+                          </div>`
+                        )
+                        .join('');
+                      return `<div class="p-2.5 rounded-[10px] space-y-2" style="background-color: var(--panel-subtle);">
                       <label class="block text-[11.5px] font-semibold" style="color: var(--ink);">Workflow to call</label>
                       <input type="text" data-step-idx="${idx}" value="${escapeHtml(step.uses || '')}" class="vb-uses-path st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" style="background-color: var(--panel);" placeholder="./.agenticWorkflows/qa-pipeline.yaml" />
                       <div class="text-[10.5px]" style="color: var(--muted);">Reuses another AgenticWorkflow YAML file or workflow ID as a single step.</div>
-                    </div>`
+                      <div class="pt-1.5 border-t space-y-1.5" style="border-color: var(--line);">
+                        <div class="flex items-center justify-between gap-2">
+                          <label class="text-[10.5px] font-semibold" style="color: var(--ink-secondary);">Parameters (with)</label>
+                          <button type="button" data-step-idx="${idx}" class="vb-add-with st-btn px-2 py-0.5 text-[10.5px]">+ Param</button>
+                        </div>
+                        <div class="space-y-1">${withRowsHtml || '<div class="text-[10.5px] italic" style="color: var(--muted);">No input parameters passed</div>'}</div>
+                      </div>
+                    </div>`;
+                    })()
                   : ''
               }
 
@@ -7670,6 +7689,16 @@ steps:
                         <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Effort" ${effortManaged ? 'disabled' : ''} class="vb-effort-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px] ${effortManaged ? 'opacity-50 cursor-not-allowed' : ''}">
                           ${effortOptionsHtml}
                         </select>
+                      </div>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                      <div class="space-y-1">
+                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Timeout (sec)</label>
+                        <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.executor?.budget?.timeoutSec ?? '')}" class="vb-budget-timeout st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="optional (e.g. 300)" />
+                      </div>
+                      <div class="space-y-1">
+                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Max total runs (bounds.max)</label>
+                        <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.bounds?.max ?? '')}" class="vb-step-bounds-max st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="unlimited" />
                       </div>
                     </div>`;
                 })()}
@@ -8465,6 +8494,91 @@ steps:
         });
       });
 
+      el.vbStepsList.querySelectorAll('.vb-add-with').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sIdx = parseInt(btn.dataset.stepIdx, 10);
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step) return;
+          step.with = step.with && typeof step.with === 'object' ? { ...step.with } : {};
+          let n = Object.keys(step.with).length + 1;
+          while (`param_${n}` in step.with) n++;
+          step.with[`param_${n}`] = '';
+          syncBuilderToYAML(true);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-with-key').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const sIdx = parseInt(inp.dataset.stepIdx, 10);
+          const oldKey = inp.dataset.oldKey;
+          const newKey = inp.value.trim();
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step?.with || !oldKey || !newKey || oldKey === newKey) return;
+          const next = {};
+          for (const [k, v] of Object.entries(step.with)) {
+            next[k === oldKey ? newKey : k] = v;
+          }
+          step.with = next;
+          syncBuilderToYAML(true);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-with-val').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const sIdx = parseInt(inp.dataset.stepIdx, 10);
+          const key = inp.dataset.withKey;
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step?.with || !key) return;
+          step.with[key] = inp.value;
+          syncBuilderToYAML(false);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-del-with').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sIdx = parseInt(btn.dataset.stepIdx, 10);
+          const key = btn.dataset.withKey;
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step?.with || !key) return;
+          delete step.with[key];
+          if (Object.keys(step.with).length === 0) delete step.with;
+          syncBuilderToYAML(true);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-budget-timeout').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const sIdx = parseInt(inp.dataset.stepIdx, 10);
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step) return;
+          const n = parseInt(inp.value, 10);
+          if (Number.isFinite(n) && n >= 1) {
+            step.executor = step.executor || {};
+            step.executor.budget = { ...(step.executor.budget || {}), timeoutSec: n };
+          } else if (step.executor?.budget) {
+            delete step.executor.budget.timeoutSec;
+            if (Object.keys(step.executor.budget).length === 0) delete step.executor.budget;
+          }
+          syncBuilderToYAML(false);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-step-bounds-max').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const sIdx = parseInt(inp.dataset.stepIdx, 10);
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step) return;
+          const n = parseInt(inp.value, 10);
+          if (Number.isFinite(n) && n >= 1) {
+            step.bounds = { ...(step.bounds || {}), max: n };
+          } else if (step.bounds) {
+            delete step.bounds.max;
+            if (Object.keys(step.bounds).length === 0) delete step.bounds;
+          }
+          syncBuilderToYAML(false);
+        });
+      });
+
       el.vbStepsList.querySelectorAll('.vb-exec-mode').forEach((sel) => {
         sel.addEventListener('change', () => {
           const sIdx = parseInt(sel.dataset.stepIdx, 10);
@@ -8600,18 +8714,6 @@ steps:
           const val = ta.value.trim();
           if (val) step.custom_instructions = val;
           else delete step.custom_instructions;
-          syncBuilderToYAML(false);
-        });
-      });
-
-      el.vbStepsList.querySelectorAll('.vb-retry-instruction').forEach((inp) => {
-        inp.addEventListener('change', () => {
-          const sIdx = parseInt(inp.dataset.stepIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          if (!step) return;
-          const val = inp.value.trim();
-          if (val) step.retry_instruction = val;
-          else delete step.retry_instruction;
           syncBuilderToYAML(false);
         });
       });
