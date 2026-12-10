@@ -1,372 +1,15 @@
+// AUTO-GENERATED FROM core/ — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
 /**
- * AgenticWorkflow Live Execution Engine (Pure TypeScript, Zero Imports)
+ * AgenticWorkflow Live Execution Engine (Pure ESM, Zero Imports)
  *
- * Shared pure-TS workflow execution primitives used across the Paseo plugin
- * (zero Node built-ins, zero React/React Native imports).
+ * Shared pure-JavaScript workflow execution primitives imported by BOTH:
+ *   - Herdr Desktop App GPUI JS engine (browser/embedded JS runtime, zero Node built-ins)
+ *   - Node.js CLI / headless runner (scripts/workflow-runner.mjs, scripts/test-live-engine.mjs)
  *
  * All filesystem / I/O operations are injected via callbacks:
  *   readFile(absPath) -> Promise<string | null>
  *   listMatches?(dir, pattern) -> Promise<string[]>
- *   listCommits?(producerStepId) -> Promise<string | unknown[] | null>
  */
-
-export interface EngineArtifact {
-  name?: string;
-  dir?: string;
-  path?: string;
-  required?: boolean;
-  source?: string;
-  mode?: "create" | "update" | string;
-}
-
-export type EngineArtifactSpec = string | EngineArtifact;
-
-export interface EngineVerificationGate {
-  id?: string;
-  type?: "deterministic" | "judge" | "human" | string;
-  command?: string;
-  expectExitCode?: number;
-  rule?: string;
-  rubric?: string;
-  prompt?: string;
-  message?: string;
-  show?: string[];
-}
-
-export interface EngineExecutor {
-  agent?: string;
-  role?: string;
-  model?: string;
-  modelPolicy?: string;
-  effort?: string;
-  budget?: {
-    timeoutSec?: number;
-    maxTokens?: number;
-  };
-  [key: string]: unknown;
-}
-
-export interface EnginePassEdge {
-  id?: string;
-  when?: string;
-  default?: boolean;
-  goto?: string;
-  parallel?: string[];
-}
-
-export interface EngineFailEdge {
-  id?: string;
-  when?: string;
-  default?: boolean;
-  goto?: string;
-  bounds?: { min?: number; max?: number; scope?: string };
-  inject?: Record<string, string>;
-  escalate?: { model?: string; effort?: string };
-  invalidate_ephemeral_inputs?: boolean;
-  onExhausted?: { goto?: string };
-}
-
-export interface EngineExecutionConfig {
-  mode?: "single" | "for_each" | string;
-  items?: string;
-  item_key?: string;
-  dependency_field?: string;
-  max_concurrency?: number;
-}
-
-export interface EngineStepTrigger {
-  type?: string;
-  from?: string[];
-  steps?: string[];
-  or_after_step?: string[];
-  join?: "all" | "any" | string;
-  [key: string]: unknown;
-}
-
-export interface EngineStepBounds {
-  min?: number;
-  max?: number;
-  scope?: string;
-}
-
-export interface EngineWorkflowStep {
-  id: string;
-  name?: string;
-  uses?: string;
-  with?: Record<string, string>;
-  trigger?: EngineStepTrigger;
-  bounds?: EngineStepBounds;
-  instructions?: string;
-  custom_instructions?: string;
-  retry_instruction?: string;
-  inputs?: EngineArtifactSpec[];
-  outputs?: EngineArtifactSpec[];
-  executor?: EngineExecutor;
-  execution?: EngineExecutionConfig;
-  verification?: EngineVerificationGate[];
-  transitions?: {
-    on_pass?: EnginePassEdge | EnginePassEdge[];
-    on_fail?: EngineFailEdge | EngineFailEdge[];
-  };
-}
-
-export interface EngineWorkflowDoc {
-  metadata?: {
-    id?: string;
-    name?: string;
-    [key: string]: unknown;
-  };
-  workspace?: {
-    dir?: string;
-    variables?: string[];
-    artifactRoot?: string;
-    [key: string]: unknown;
-  };
-  steps?: EngineWorkflowStep[];
-}
-
-export interface InjectedFileEntry {
-  slot: string;
-  path: string | null;
-  snippet: string;
-}
-
-export interface RetryContext {
-  attempt?: number;
-  max?: number;
-  fromStep?: string;
-  reason?: string;
-  humanComment?: string;
-  inject?: string | string[];
-  injectedFiles?: InjectedFileEntry[];
-  [key: string]: unknown;
-}
-
-export interface ForEachItem {
-  id: string;
-  label: string;
-  raw: unknown;
-  dependsOn: string[];
-}
-
-export interface ForEachPromptItem {
-  i?: number;
-  position?: number;
-  index?: number;
-  total?: number;
-  n?: number;
-  id?: string;
-  label?: string;
-  raw?: unknown;
-}
-
-export type ReadFileFn = (absPath: string) => Promise<string | null> | string | null;
-export type ListMatchesFn = (dir: string, pattern: string) => Promise<string[]> | string[];
-export type ListCommitsFn = (producerStepId: string | null) => Promise<string | unknown[] | null> | string | unknown[] | null;
-
-export interface EngineExtraCtx {
-  vars?: Record<string, unknown>;
-  workspace?: Record<string, unknown>;
-  doc?: EngineWorkflowDoc;
-  steps?: Record<string, Record<string, unknown>>;
-  commits?: string | unknown[];
-  git?: { commits?: string | unknown[] };
-  listMatches?: ListMatchesFn;
-  listCommits?: ListCommitsFn;
-  [key: string]: unknown;
-}
-
-export interface BuildStepPromptOptions {
-  cwd?: string;
-  retryContext?: RetryContext | null;
-  injectedFiles?: InjectedFileEntry[];
-  extraCtx?: EngineExtraCtx;
-  forEachItem?: string | ForEachPromptItem | null;
-}
-
-export interface StepOutputContext {
-  byName: Record<string, unknown>;
-  byStem: Record<string, unknown>;
-  missingRequired: Array<{ name: string; path: string }>;
-}
-
-export interface EdgeSelectionResult<T> {
-  edge: T | null;
-  matchedBy: "when" | "default" | "unconditional" | "none";
-}
-
-export interface RuntimeEffortProfile {
-  efforts?: string[];
-  defaultEffort?: string;
-}
-
-export interface ResolveInjectOptions {
-  step?: EngineWorkflowStep | null;
-  cwd?: string;
-  varValues?: Record<string, string>;
-  readFile?: ReadFileFn | null;
-  verificationResults?: Record<string, unknown>;
-  humanComment?: string;
-  extraCtx?: EngineExtraCtx;
-}
-
-export interface InjectPayloadResult {
-  lines: string[];
-  injectedFiles: InjectedFileEntry[];
-}
-
-export interface ForEachItemOutcome<T = unknown> {
-  id: string;
-  label: string;
-  item: ForEachItem;
-  index: number;
-  ok: boolean;
-  value?: T;
-  error?: unknown;
-  skipped?: boolean;
-  aborted?: boolean;
-  reason?: string;
-}
-
-export interface ForEachRunResult<T = unknown> {
-  results: Array<ForEachItemOutcome<T>>;
-  allPassed: boolean;
-  failedItems: Array<ForEachItemOutcome<T>>;
-}
-
-export interface RunWithConcurrencyOptions<T = unknown> {
-  maxConcurrency?: number;
-  runItem?: (item: ForEachItem, index: number, total: number) => Promise<T> | T;
-  isAborted?: () => boolean;
-}
-
-export interface JudgeVerdict {
-  verdict: "PASS" | "FAIL" | "UNKNOWN";
-  passed: boolean;
-  reason: string;
-}
-
-export interface CheckedInputArtifact {
-  name: string;
-  path: string;
-  required: boolean;
-}
-
-export interface CheckedOutputArtifact {
-  name: string;
-  path: string;
-  mode: string;
-}
-
-export interface ArtifactCheckResult {
-  missingInputs: CheckedInputArtifact[];
-  presentInputs: CheckedInputArtifact[];
-  missingOutputs: CheckedOutputArtifact[];
-  presentOutputs: CheckedOutputArtifact[];
-}
-
-export interface WorkflowGraphRunStepContext<TRetry = RetryContext> {
-  retryContext: TRetry | null;
-  epoch: number;
-  runToken: number;
-}
-
-export interface WorkflowGraphStepResult {
-  outcome: "passed" | "failed" | "abort";
-  evalCtx?: Record<string, unknown>;
-  reason?: string;
-  verificationResults?: Record<string, unknown>;
-  humanComment?: string;
-  outCtx?: StepOutputContext | Record<string, unknown> | null;
-}
-
-export interface WorkflowGraphRetryInfo<TStep extends EngineWorkflowStep = EngineWorkflowStep> {
-  fromStep: TStep;
-  failEdge: EngineFailEdge;
-  targetStep: TStep | null;
-  attempt: number;
-  max: number | null;
-  reason: string;
-  humanComment: string;
-  evalCtx: Record<string, unknown>;
-  verificationResults: Record<string, unknown>;
-}
-
-export interface WorkflowGraphExhaustedInfo<TStep extends EngineWorkflowStep = EngineWorkflowStep> {
-  fromStep: TStep;
-  failEdge: EngineFailEdge | null;
-  target: string;
-  max: number | null;
-  reason: string;
-}
-
-export type WorkflowGraphExhaustedAction<TRetry = RetryContext> =
-  | "continue"
-  | "abort"
-  | { goto: string; retryContext?: TRetry | null };
-
-export interface WorkflowGraphBoundsInfo<TStep extends EngineWorkflowStep = EngineWorkflowStep> {
-  step: TStep;
-  max: number;
-}
-
-export interface WorkflowGraphResumeSkipResult {
-  nextPass?: EdgeSelectionResult<EnginePassEdge> | null;
-}
-
-export interface WorkflowGraphHooks<
-  TStep extends EngineWorkflowStep = EngineWorkflowStep,
-  TRetry = RetryContext,
-> {
-  startStepId?: string;
-  initialCompletedSteps?: Iterable<string>;
-  isAborted?: () => boolean;
-  onResumeSkip?: (
-    step: TStep,
-  ) =>
-    | Promise<WorkflowGraphResumeSkipResult | null | void>
-    | WorkflowGraphResumeSkipResult
-    | null
-    | void;
-  runStep: (
-    step: TStep,
-    ctx: WorkflowGraphRunStepContext<TRetry>,
-  ) => Promise<WorkflowGraphStepResult> | WorkflowGraphStepResult;
-  onPassSelect?: (
-    step: TStep,
-    evalCtx: Record<string, unknown>,
-  ) => Promise<EdgeSelectionResult<EnginePassEdge>> | EdgeSelectionResult<EnginePassEdge>;
-  onFailSelect?: (
-    step: TStep,
-    evalCtx: Record<string, unknown>,
-  ) => Promise<EdgeSelectionResult<EngineFailEdge>> | EdgeSelectionResult<EngineFailEdge>;
-  onRetry?: (
-    info: WorkflowGraphRetryInfo<TStep>,
-  ) => Promise<TRetry | null | undefined> | TRetry | null | undefined;
-  onExhausted?: (
-    info: WorkflowGraphExhaustedInfo<TStep>,
-  ) => Promise<WorkflowGraphExhaustedAction<TRetry>> | WorkflowGraphExhaustedAction<TRetry>;
-  onBoundsExceeded?: (
-    info: WorkflowGraphBoundsInfo<TStep>,
-  ) => Promise<"continue" | "abort"> | "continue" | "abort";
-  onFork?: (fromStep: TStep, targets: string[]) => void | Promise<void>;
-  onJoinWait?: (joinStep: TStep, waitingParents: string[]) => void;
-  onJoinReady?: (joinStep: TStep, joinMode: "all" | "any", arrivedParents: string[]) => void;
-  onResetDownstream?: (targetId: string, downstreamSet: Set<string>) => void;
-  initialRetryCounts?: Map<string, number> | Iterable<[string, number]> | Record<string, number>;
-  initialStepRunCounts?: Map<string, number> | Iterable<[string, number]> | Record<string, number>;
-  maxTotalExecutions?: number;
-}
-
-export interface WorkflowGraphResult {
-  ok: boolean;
-  aborted: boolean;
-  terminal: "END" | "ABORT" | "HUMAN_ESCALATION" | string;
-  reason: string;
-  completedSteps: string[];
-  retryCounts: Map<string, number>;
-  stepRunCounts: Map<string, number>;
-}
 
 const DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_SNIPPET_CHARS = 2000;
@@ -376,21 +19,21 @@ const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-function getBaseName(p: string): string {
-  if (!p || typeof p !== "string") return "";
-  const clean = p.replace(/\/+$/, "");
-  const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
-}
-
-function stripExtension(name: string): string {
+function stripExtension(name) {
   if (!name || typeof name !== "string") return "";
   const base = getBaseName(name);
   const dot = base.lastIndexOf(".");
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
-function getDirName(p: string): string {
+function getBaseName(p) {
+  if (!p || typeof p !== "string") return "";
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function getDirName(p) {
   if (!p || typeof p !== "string") return ".";
   const clean = p.replace(/\/+$/, "");
   const idx = clean.lastIndexOf("/");
@@ -399,21 +42,22 @@ function getDirName(p: string): string {
   return clean.slice(0, idx);
 }
 
-function truncateSnippet(text: string, maxChars = MAX_SNIPPET_CHARS): string {
+function truncateSnippet(text, maxChars = MAX_SNIPPET_CHARS) {
   if (typeof text !== "string") return "";
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}\n... (truncated)`;
 }
 
-function stripAnsi(text: string): string {
+function stripAnsi(text) {
   if (typeof text !== "string") return "";
+  // Strip CSI and OSC escape sequences from terminal buffers
   return text
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
-function normalizeHeadingKey(s: string): string {
+function normalizeHeadingKey(s) {
   return String(s || "")
     .replace(/^#+\s*/, "")
     .trim()
@@ -422,7 +66,7 @@ function normalizeHeadingKey(s: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
-function slugifyId(s: string, fallback: string): string {
+function slugifyId(s, fallback) {
   const slug = String(s || "")
     .trim()
     .toLowerCase()
@@ -431,12 +75,8 @@ function slugifyId(s: string, fallback: string): string {
   return slug || fallback;
 }
 
-function buildEffectiveCtx(
-  doc: EngineWorkflowDoc | null | undefined,
-  varValues: Record<string, string> = {},
-  extraCtx: EngineExtraCtx = {},
-): EngineExtraCtx {
-  const merged: EngineExtraCtx = { ...(extraCtx || {}) };
+function buildEffectiveCtx(doc, varValues = {}, extraCtx = {}) {
+  const merged = { ...(extraCtx || {}) };
   if (doc?.workspace) {
     merged.workspace = { ...doc.workspace, ...(merged.workspace || {}) };
   }
@@ -448,55 +88,52 @@ function buildEffectiveCtx(
   return merged;
 }
 
-function lookupRaw(container: unknown, key: string): { found: boolean; value: unknown } {
+function lookupRaw(container, key) {
   if (container == null) return { found: false, value: undefined };
   if (container instanceof Map) {
     if (container.has(key)) return { found: true, value: container.get(key) };
     return { found: false, value: undefined };
   }
   if (typeof container === "object" && Object.prototype.hasOwnProperty.call(container, key)) {
-    return { found: true, value: (container as Record<string, unknown>)[key] };
+    return { found: true, value: container[key] };
   }
   return { found: false, value: undefined };
 }
 
-function lookupStemInContainer(container: unknown, stem: string): { found: boolean; value: unknown } {
+function lookupStemInContainer(container, stem) {
   if (container == null) return { found: false, value: undefined };
-  const keys =
-    container instanceof Map
-      ? Array.from(container.keys()).map(String)
-      : typeof container === "object"
-        ? Object.keys(container as Record<string, unknown>)
-        : [];
+  const keys = container instanceof Map
+    ? Array.from(container.keys())
+    : typeof container === "object"
+    ? Object.keys(container)
+    : [];
 
-  let fallbackKey: string | null = null;
+  // Prefer .json match when multiple files share a stem
+  let fallbackKey = null;
   for (const k of keys) {
     if (stripExtension(k) === stem) {
       if (k.toLowerCase().endsWith(".json")) {
-        const val =
-          container instanceof Map ? container.get(k) : (container as Record<string, unknown>)[k];
+        const val = container instanceof Map ? container.get(k) : container[k];
         return { found: true, value: val };
       }
       if (fallbackKey === null) fallbackKey = k;
     }
   }
   if (fallbackKey !== null) {
-    const val =
-      container instanceof Map
-        ? container.get(fallbackKey)
-        : (container as Record<string, unknown>)[fallbackKey];
+    const val = container instanceof Map ? container.get(fallbackKey) : container[fallbackKey];
     return { found: true, value: val };
   }
   return { found: false, value: undefined };
 }
 
-function resolveDottedSegments(root: unknown, segments: string[]): unknown {
-  let cur: unknown = root;
+function resolveDottedSegments(root, segments) {
+  let cur = root;
   let i = 0;
   while (i < segments.length) {
     if (cur == null) return undefined;
     const seg = segments[i];
 
+    // If current value is a raw string (e.g. markdown/text output), extract key:value fields
     if (typeof cur === "string") {
       const fields = extractTextFields(cur);
       const exact = lookupRaw(fields, seg);
@@ -514,6 +151,8 @@ function resolveDottedSegments(root: unknown, segments: string[]): unknown {
       return undefined;
     }
 
+    // Try greedy multi-segment filename match first when next segment looks like an extension
+    // e.g. ["design_meta", "json"] -> key "design_meta.json"
     if (i + 1 < segments.length) {
       const joined2 = `${seg}.${segments[i + 1]}`;
       const hit2 = lookupRaw(cur, joined2);
@@ -524,6 +163,7 @@ function resolveDottedSegments(root: unknown, segments: string[]): unknown {
       }
     }
 
+    // Direct property / Map key lookup
     const hit = lookupRaw(cur, seg);
     if (hit.found) {
       cur = hit.value;
@@ -531,33 +171,32 @@ function resolveDottedSegments(root: unknown, segments: string[]): unknown {
       continue;
     }
 
-    if (typeof cur === "object" && !(cur instanceof Map)) {
-      const obj = cur as Record<string, unknown>;
-      if (obj.byName || obj.byStem) {
-        if (i + 1 < segments.length) {
-          const joined2 = `${seg}.${segments[i + 1]}`;
-          const hitName2 = lookupRaw(obj.byName, joined2);
-          if (hitName2.found) {
-            cur = hitName2.value;
-            i += 2;
-            continue;
-          }
-        }
-        const hitStem = lookupRaw(obj.byStem, seg);
-        if (hitStem.found) {
-          cur = hitStem.value;
-          i += 1;
-          continue;
-        }
-        const hitName = lookupRaw(obj.byName, seg);
-        if (hitName.found) {
-          cur = hitName.value;
-          i += 1;
+    // Support loadStepOutputsContext shape ({ byName, byStem, missingRequired })
+    if (typeof cur === "object" && !(cur instanceof Map) && (cur.byName || cur.byStem)) {
+      if (i + 1 < segments.length) {
+        const joined2 = `${seg}.${segments[i + 1]}`;
+        const hitName2 = lookupRaw(cur.byName, joined2);
+        if (hitName2.found) {
+          cur = hitName2.value;
+          i += 2;
           continue;
         }
       }
+      const hitStem = lookupRaw(cur.byStem, seg);
+      if (hitStem.found) {
+        cur = hitStem.value;
+        i += 1;
+        continue;
+      }
+      const hitName = lookupRaw(cur.byName, seg);
+      if (hitName.found) {
+        cur = hitName.value;
+        i += 1;
+        continue;
+      }
     }
 
+    // Stem fallback (e.g. outputs.design_meta -> outputs["design_meta.json"])
     const stemHit = lookupStemInContainer(cur, seg);
     if (stemHit.found) {
       cur = stemHit.value;
@@ -565,17 +204,18 @@ function resolveDottedSegments(root: unknown, segments: string[]): unknown {
       continue;
     }
 
+    // Case-insensitive fallback on plain objects
     if (typeof cur === "object" && !(cur instanceof Map) && !Array.isArray(cur)) {
-      const obj = cur as Record<string, unknown>;
       const lowerSeg = String(seg).toLowerCase();
-      const matchedKey = Object.keys(obj).find((k) => k.toLowerCase() === lowerSeg);
+      const matchedKey = Object.keys(cur).find((k) => k.toLowerCase() === lowerSeg);
       if (matchedKey !== undefined) {
-        cur = obj[matchedKey];
+        cur = cur[matchedKey];
         i += 1;
         continue;
       }
     }
 
+    // Array numeric index
     if (Array.isArray(cur) && /^\d+$/.test(String(seg))) {
       cur = cur[Number(seg)];
       i += 1;
@@ -587,7 +227,7 @@ function resolveDottedSegments(root: unknown, segments: string[]): unknown {
   return cur;
 }
 
-function parseScalarValue(raw: string): string | number | boolean | null {
+function parseScalarValue(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   if (
@@ -596,10 +236,8 @@ function parseScalarValue(raw: string): string | number | boolean | null {
   ) {
     return s.slice(1, -1);
   }
-  const cleaned = s
-    .replace(/^\*\*(.*)\*\*$/, "$1")
-    .replace(/^`(.*)`$/, "$1")
-    .trim();
+  // Strip wrapping markdown bold/code markers
+  const cleaned = s.replace(/^\*\*(.*)\*\*$/, "$1").replace(/^`(.*)`$/, "$1").trim();
   if (cleaned === "true") return true;
   if (cleaned === "false") return false;
   if (cleaned === "null") return null;
@@ -607,17 +245,13 @@ function parseScalarValue(raw: string): string | number | boolean | null {
   return cleaned;
 }
 
-// ---------------------------------------------------------------------------
-// 0. extractTextFields
-// ---------------------------------------------------------------------------
-
 /**
  * Extracts simple `key: value` fields and `PASS`/`FAIL` status markers from
  * Markdown or plain-text artifacts so condition expressions like
  * `outputs.review_doc.status == 'PASS'` work seamlessly on non-JSON outputs.
  */
-export function extractTextFields(text: string): Record<string, string | number | boolean | null> {
-  const fields: Record<string, string | number | boolean | null> = {};
+export function extractTextFields(text) {
+  const fields = {};
   if (typeof text !== "string" || !text.trim()) return fields;
 
   const lines = text.split(/\r?\n/);
@@ -625,8 +259,9 @@ export function extractTextFields(text: string): Record<string, string | number 
     const line = rawLine.trim();
     if (!line) continue;
 
+    // Match markdown list / bold / heading / plain key: value
     const kv = line.match(
-      /^(?:[-*+>]\s+)?(?:#+\s+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{0,48})(?:\*\*|__)?\s*:\s*(.+)$/,
+      /^(?:[-*+>]\s+)?(?:#+\s+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{0,48})(?:\*\*|__)?\s*:\s*(.+)$/
     );
     if (kv) {
       const rawKey = kv[1].trim();
@@ -639,10 +274,12 @@ export function extractTextFields(text: string): Record<string, string | number 
     }
   }
 
+  // Mirror verdict -> status if status is absent
   if (fields.status === undefined && fields.verdict !== undefined) {
     fields.status = fields.verdict;
   }
 
+  // Fallback scan for explicit PASS/FAIL verdict lines if status still absent
   if (fields.status === undefined) {
     const verdictMatch = text.match(/\b(?:VERDICT|STATUS|RESULT)\s*[:=-]\s*(?:\*\*)?(PASS|FAIL)(?:\*\*)?\b/i);
     if (verdictMatch) {
@@ -665,13 +302,11 @@ export function extractTextFields(text: string): Record<string, string | number 
 /**
  * Replaces `{var}` placeholders from `varValues` and `${{ ... }}` template
  * expressions (`workspace.artifactRoot`, `trigger.payload.<k>`, `run.id`,
- * `steps.<id>.outputs.<name>`, etc.) from `extraCtx`. Runs up to 4 passes.
+ * `steps.<id>.outputs.<name>`, etc.) from `extraCtx`. Runs up to 4 passes
+ * so nested expressions like `${{ workspace.artifactRoot }}/design.md` where
+ * `artifactRoot` contains `${{ run.id }}` resolve completely.
  */
-export function substituteVars(
-  str: string | null | undefined,
-  varValues: Record<string, string> = {},
-  extraCtx: EngineExtraCtx = {},
-): string {
+export function substituteVars(str, varValues = {}, extraCtx = {}) {
   if (str == null || typeof str !== "string") return "";
   const vars = varValues && typeof varValues === "object" ? varValues : {};
   const ctx = extraCtx && typeof extraCtx === "object" ? extraCtx : {};
@@ -679,45 +314,42 @@ export function substituteVars(
   let out = str;
   for (let pass = 0; pass < 4; pass++) {
     let changed = false;
-    const next = out.replace(
-      /\$\{\{\s*([^}]+?)\s*\}\}|\{([a-zA-Z0-9_.-]+)\}/g,
-      (full: string, exprPath: string | undefined, varKey: string | undefined) => {
-        if (exprPath !== undefined) {
-          const trimmed = exprPath.trim();
-          const segs = trimmed.split(".").filter(Boolean);
-          let val = resolveDottedSegments(ctx, segs);
-          if (val === undefined && ctx.doc) {
-            val = resolveDottedSegments(ctx.doc, segs);
-          }
-          if (val === undefined) {
-            val = resolveDottedSegments(vars, segs);
-          }
-          if (val !== undefined && val !== null) {
-            const replacement = typeof val === "object" ? JSON.stringify(val) : String(val);
-            if (replacement !== full) changed = true;
-            return replacement;
-          }
-          return full;
+    const next = out.replace(/\$\{\{\s*([^}]+?)\s*\}\}|\{([a-zA-Z0-9_.-]+)\}/g, (full, exprPath, varKey) => {
+      if (exprPath !== undefined) {
+        const trimmed = exprPath.trim();
+        const segs = trimmed.split(".").filter(Boolean);
+        let val = resolveDottedSegments(ctx, segs);
+        if (val === undefined && ctx.doc) {
+          val = resolveDottedSegments(ctx.doc, segs);
         }
-
-        if (varKey !== undefined) {
-          let val: unknown = vars[varKey];
-          if ((val === undefined || val === "") && ctx.vars && typeof ctx.vars === "object") {
-            val = ctx.vars[varKey];
-          }
-          if (val === undefined && varKey.includes(".")) {
-            val = resolveDottedSegments(vars, varKey.split("."));
-          }
-          if (val !== undefined && val !== null && val !== "") {
-            const replacement = String(val);
-            if (replacement !== full) changed = true;
-            return replacement;
-          }
-          return full;
+        if (val === undefined) {
+          val = resolveDottedSegments(vars, segs);
+        }
+        if (val !== undefined && val !== null) {
+          const replacement = typeof val === "object" ? JSON.stringify(val) : String(val);
+          if (replacement !== full) changed = true;
+          return replacement;
         }
         return full;
-      },
-    );
+      }
+
+      if (varKey !== undefined) {
+        let val = vars[varKey];
+        if ((val === undefined || val === "") && ctx.vars && typeof ctx.vars === "object") {
+          val = ctx.vars[varKey];
+        }
+        if (val === undefined && varKey.includes(".")) {
+          val = resolveDottedSegments(vars, varKey.split("."));
+        }
+        if (val !== undefined && val !== null && val !== "") {
+          const replacement = String(val);
+          if (replacement !== full) changed = true;
+          return replacement;
+        }
+        return full;
+      }
+      return full;
+    });
     out = next;
     if (!changed) break;
   }
@@ -728,11 +360,11 @@ export function substituteVars(
 // 2. joinPath
 // ---------------------------------------------------------------------------
 
-function normalizePosixPath(raw: string): string {
+function normalizePosixPath(raw) {
   if (!raw || typeof raw !== "string") return ".";
   const isAbs = raw.startsWith("/");
   const parts = raw.split("/");
-  const stack: string[] = [];
+  const stack = [];
   for (const part of parts) {
     if (!part || part === ".") continue;
     if (part === "..") {
@@ -752,9 +384,9 @@ function normalizePosixPath(raw: string): string {
 }
 
 /**
- * Pure-TS POSIX path join (handles absolute paths, trailing slashes, `./`, `..`).
+ * Pure-JS POSIX path join (handles absolute paths, trailing slashes, `./`, `..`).
  */
-export function joinPath(base: string | null | undefined, rel: string | null | undefined): string {
+export function joinPath(base, rel) {
   const b = typeof base === "string" ? base.trim() : "";
   const r = typeof rel === "string" ? rel.trim() : "";
 
@@ -775,13 +407,12 @@ export function joinPath(base: string | null | undefined, rel: string | null | u
 
 /**
  * Resolves an input or output artifact specification to a concrete path.
+ * Handles both string paths and `{ name, dir, path }` objects:
+ * - Uses substituted `artifact.path` when present.
+ * - Otherwise joins substituted `artifact.dir || cwd` with substituted `artifact.name`.
+ * - Never drops `name` when `path` is absent.
  */
-export function resolveArtifactPath(
-  artifact: EngineArtifactSpec | null | undefined,
-  cwd = ".",
-  varValues: Record<string, string> = {},
-  extraCtx: EngineExtraCtx = {},
-): string {
+export function resolveArtifactPath(artifact, cwd = ".", varValues = {}, extraCtx = {}) {
   if (!artifact) return "";
   if (typeof artifact === "string") {
     const sub = substituteVars(artifact, varValues, extraCtx).trim();
@@ -794,14 +425,14 @@ export function resolveArtifactPath(
     return subPath ? joinPath(cwd || ".", subPath) : "";
   }
 
-  const name =
-    typeof artifact.name === "string" ? substituteVars(artifact.name, varValues, extraCtx).trim() : "";
-  const dirRaw =
-    typeof artifact.dir === "string" && artifact.dir.trim() !== ""
-      ? substituteVars(artifact.dir, varValues, extraCtx).trim()
-      : "";
+  const name = typeof artifact.name === "string"
+    ? substituteVars(artifact.name, varValues, extraCtx).trim()
+    : "";
+  const dirRaw = typeof artifact.dir === "string" && artifact.dir.trim() !== ""
+    ? substituteVars(artifact.dir, varValues, extraCtx).trim()
+    : "";
 
-  const baseDir = dirRaw ? joinPath(cwd || ".", dirRaw) : cwd || ".";
+  const baseDir = dirRaw ? joinPath(cwd || ".", dirRaw) : (cwd || ".");
   if (!name) return baseDir;
   return joinPath(baseDir, name);
 }
@@ -811,28 +442,34 @@ export function resolveArtifactPath(
 // ---------------------------------------------------------------------------
 
 /**
- * Builds the complete agent prompt for a workflow step.
+ * Builds the complete agent prompt for a workflow step, including:
+ * - Header (`[AgenticWorkflow: ... | Step: ...]` + optional `[Item i/n: ...]`)
+ * - Retry context (`attempt/max`, `fromStep`, `reason`, `humanComment`, `injectedFiles`, `step.retry_instruction`)
+ * - `step.instructions` and `step.custom_instructions` (substituted)
+ * - `inputs` via `resolveArtifactPath` (required vs optional)
+ * - `outputs` via `resolveArtifactPath` (noting `mode: "update"`)
+ * - `verification` criteria (`deterministic` commands + `expectExitCode`, `judge` `rule`/`rubric`)
  */
 export function buildStepPrompt(
-  step: EngineWorkflowStep | null | undefined,
-  doc: EngineWorkflowDoc | null | undefined,
-  varValues: Record<string, string> = {},
-  options: BuildStepPromptOptions = {},
-): string {
-  const {
+  step,
+  doc,
+  varValues = {},
+  {
     cwd = ".",
     retryContext = null,
     injectedFiles = [],
     extraCtx = {},
     forEachItem = null,
-  } = options;
-
+  } = {}
+) {
   const effCtx = buildEffectiveCtx(doc, varValues, extraCtx);
-  const sub = (s: string) => substituteVars(s, varValues, effCtx);
+  const sub = (s) => substituteVars(s, varValues, effCtx);
   const wfName = doc?.metadata?.name || doc?.metadata?.id || "Workflow";
   const stepLabel = step?.name || step?.id || "Step";
 
-  const lines: string[] = [`[AgenticWorkflow: ${wfName} | Step: ${stepLabel} (${step?.id || ""})]`];
+  const lines = [
+    `[AgenticWorkflow: ${wfName} | Step: ${stepLabel} (${step?.id || ""})]`,
+  ];
 
   if (forEachItem != null) {
     if (typeof forEachItem === "string") {
@@ -842,10 +479,10 @@ export function buildStepPrompt(
         forEachItem.i != null
           ? forEachItem.i
           : forEachItem.position != null
-            ? forEachItem.position
-            : typeof forEachItem.index === "number"
-              ? forEachItem.index + 1
-              : 1;
+          ? forEachItem.position
+          : typeof forEachItem.index === "number"
+          ? forEachItem.index + 1
+          : 1;
       const total = forEachItem.total ?? forEachItem.n ?? "?";
       const label = forEachItem.label || forEachItem.id || JSON.stringify(forEachItem.raw ?? forEachItem);
       lines.push(`[Item ${pos}/${total}: ${label}]`);
@@ -853,11 +490,14 @@ export function buildStepPrompt(
   }
   lines.push("");
 
+  // Optional for_each item detail block
   if (forEachItem && typeof forEachItem === "object") {
     const rawDetail = forEachItem.raw;
     if (rawDetail !== undefined && rawDetail !== null) {
       const detailStr =
-        typeof rawDetail === "string" ? rawDetail.trim() : JSON.stringify(rawDetail, null, 2);
+        typeof rawDetail === "string"
+          ? rawDetail.trim()
+          : JSON.stringify(rawDetail, null, 2);
       if (detailStr && detailStr !== forEachItem.label) {
         lines.push("Work Item:");
         lines.push(sub(detailStr));
@@ -866,6 +506,7 @@ export function buildStepPrompt(
     }
   }
 
+  // Retry context
   if (retryContext) {
     const attempt = retryContext.attempt ?? 1;
     const max = retryContext.max ?? "?";
@@ -887,8 +528,8 @@ export function buildStepPrompt(
       }
     }
 
-    const mergedInjected: InjectedFileEntry[] = [];
-    const seenSlots = new Set<string>();
+    const mergedInjected = [];
+    const seenSlots = new Set();
     const allInjected = [
       ...(Array.isArray(retryContext.injectedFiles) ? retryContext.injectedFiles : []),
       ...(Array.isArray(injectedFiles) ? injectedFiles : []),
@@ -927,13 +568,14 @@ export function buildStepPrompt(
           String(f.snippet)
             .split(/\r?\n/)
             .map((l) => `  ${l}`)
-            .join("\n"),
+            .join("\n")
         );
       }
     }
     lines.push("");
   }
 
+  // Primary & custom instructions
   if (step?.instructions) {
     lines.push("Instructions:");
     lines.push(sub(step.instructions).trim());
@@ -948,17 +590,20 @@ export function buildStepPrompt(
     lines.push("");
   }
 
+  // Inputs
   const inputs = Array.isArray(step?.inputs) ? step.inputs : [];
   if (inputs.length > 0) {
-    const inputLines: string[] = [];
+    const inputLines = [];
     for (const inp of inputs) {
       const p = resolveArtifactPath(inp, cwd, varValues, effCtx);
       if (!p) continue;
-      const opt = typeof inp === "object" && inp !== null && inp.required === false;
+      const opt = inp && typeof inp === "object" && inp.required === false;
       const srcNote =
-        typeof inp === "object" && inp !== null && inp.source ? ` [source: ${sub(inp.source)}]` : "";
+        inp && typeof inp === "object" && inp.source
+          ? ` [source: ${sub(inp.source)}]`
+          : "";
       inputLines.push(
-        `- ${p}${opt ? " (optional — read if present, skip if missing)" : " (required)"}${srcNote}`,
+        `- ${p}${opt ? " (optional — read if present, skip if missing)" : " (required)"}${srcNote}`
       );
     }
     if (inputLines.length > 0) {
@@ -966,20 +611,24 @@ export function buildStepPrompt(
     }
   }
 
+  // Outputs
   const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
   if (outputs.length > 0) {
-    const outputLines: string[] = [];
+    const outputLines = [];
     for (const out of outputs) {
       const p = resolveArtifactPath(out, cwd, varValues, effCtx);
       if (!p) continue;
-      const isUpdate = typeof out === "object" && out !== null && out.mode === "update";
-      outputLines.push(`- ${p}${isUpdate ? " (mode: update — modify existing file in place)" : ""}`);
+      const isUpdate = out && typeof out === "object" && out.mode === "update";
+      outputLines.push(
+        `- ${p}${isUpdate ? " (mode: update — modify existing file in place)" : ""}`
+      );
     }
     if (outputLines.length > 0) {
       lines.push("Expected Outputs:", ...outputLines, "");
     }
   }
 
+  // Verification criteria
   const checks = Array.isArray(step?.verification) ? step.verification : [];
   const detChecks = checks.filter((v) => v?.type === "deterministic" && v.command);
   const judgeChecks = checks.filter((v) => v?.type === "judge" && (v.rule || v.rubric));
@@ -987,10 +636,10 @@ export function buildStepPrompt(
     lines.push("Verification checks that will run after this step:");
     for (const v of detChecks) {
       const code = v.expectExitCode ?? 0;
-      lines.push(`- [deterministic:${v.id || "check"}] ${sub(v.command || "")} (expectExitCode: ${code})`);
+      lines.push(`- [deterministic:${v.id || "check"}] ${sub(v.command)} (expectExitCode: ${code})`);
     }
     for (const v of judgeChecks) {
-      const parts: string[] = [];
+      const parts = [];
       if (v.rule) parts.push(`rule: ${sub(v.rule)}`);
       if (v.rubric) parts.push(`rubric: ${sub(v.rubric)}`);
       lines.push(`- [judge:${v.id || "review"}] ${parts.join(" | ")}`);
@@ -998,6 +647,7 @@ export function buildStepPrompt(
     lines.push("");
   }
 
+  // Append retry_instruction on retry runs
   if (retryContext && step?.retry_instruction && String(step.retry_instruction).trim()) {
     lines.push("Retry Instruction:");
     lines.push(sub(step.retry_instruction).trim());
@@ -1008,16 +658,11 @@ export function buildStepPrompt(
 }
 
 // ---------------------------------------------------------------------------
-// 5. evaluateCondition (safe pure-TS tokenizer + recursive-descent parser)
+// 5. evaluateCondition (safe pure-JS tokenizer + recursive-descent parser)
 // ---------------------------------------------------------------------------
 
-interface ConditionToken {
-  type: "OP" | "PUNCT" | "STR" | "NUM" | "BOOL" | "NULL" | "UNDEF" | "IDENT";
-  value: string | number | boolean | null | undefined;
-}
-
-function tokenizeCondition(expr: string): ConditionToken[] | null {
-  const tokens: ConditionToken[] = [];
+function tokenizeCondition(expr) {
+  const tokens = [];
   let i = 0;
   const len = expr.length;
 
@@ -1028,6 +673,7 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // 3-char operators
     const three = expr.slice(i, i + 3);
     if (three === "===" || three === "!==") {
       tokens.push({ type: "OP", value: three });
@@ -1035,6 +681,7 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // 2-char operators
     const two = expr.slice(i, i + 2);
     if (two === "&&" || two === "||" || two === "==" || two === "!=" || two === ">=" || two === "<=") {
       tokens.push({ type: "OP", value: two });
@@ -1042,6 +689,7 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // 1-char punctuation / operators
     if (ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "," || ch === ".") {
       tokens.push({ type: "PUNCT", value: ch });
       i += 1;
@@ -1053,6 +701,7 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // String literals '...' or "..."
     if (ch === "'" || ch === '"') {
       const quote = ch;
       i += 1;
@@ -1082,13 +731,17 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // Numbers (including negative numbers when at start or after operator/open-bracket/comma)
     const prev = tokens[tokens.length - 1];
     const allowNeg =
       !prev ||
       prev.type === "OP" ||
       (prev.type === "PUNCT" && (prev.value === "(" || prev.value === "[" || prev.value === ","));
-    if (/[0-9]/.test(ch) || (ch === "-" && allowNeg && i + 1 < len && /[0-9]/.test(expr[i + 1]))) {
-      const start = i;
+    if (
+      /[0-9]/.test(ch) ||
+      (ch === "-" && allowNeg && i + 1 < len && /[0-9]/.test(expr[i + 1]))
+    ) {
+      let start = i;
       if (ch === "-") i += 1;
       while (i < len && /[0-9]/.test(expr[i])) i += 1;
       if (i < len && expr[i] === "." && i + 1 < len && /[0-9]/.test(expr[i + 1])) {
@@ -1099,8 +752,9 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // Identifiers & keywords (allow hyphens inside path segments after dot, or standard id chars)
     if (/[a-zA-Z_$]/.test(ch)) {
-      const start = i;
+      let start = i;
       i += 1;
       while (i < len && /[a-zA-Z0-9_$-]/.test(expr[i])) i += 1;
       const word = expr.slice(start, i);
@@ -1116,27 +770,27 @@ function tokenizeCondition(expr: string): ConditionToken[] | null {
       continue;
     }
 
+    // Unrecognized character
     return null;
   }
 
   return tokens;
 }
 
-function evalContains(left: unknown, right: unknown): boolean {
+function evalContains(left, right) {
   if (left == null) return false;
   if (Array.isArray(left)) return left.some((x) => x === right || x == right);
   if (typeof left === "string") return left.includes(String(right ?? ""));
   if (left instanceof Map) return left.has(right);
   if (typeof left === "object") {
-    const obj = left as Record<string, unknown>;
-    if (typeof obj._raw === "string") return obj._raw.includes(String(right ?? ""));
-    if (typeof obj.text === "string") return obj.text.includes(String(right ?? ""));
-    return Object.prototype.hasOwnProperty.call(obj, String(right));
+    if (typeof left._raw === "string") return left._raw.includes(String(right ?? ""));
+    if (typeof left.text === "string") return left.text.includes(String(right ?? ""));
+    return Object.prototype.hasOwnProperty.call(left, String(right));
   }
   return false;
 }
 
-function evalIn(left: unknown, right: unknown): boolean {
+function evalIn(left, right) {
   if (right == null) return false;
   if (Array.isArray(right)) return right.some((x) => x === left || x == left);
   if (typeof right === "string") return right.includes(String(left ?? ""));
@@ -1147,7 +801,7 @@ function evalIn(left: unknown, right: unknown): boolean {
   return false;
 }
 
-function compareOrdered(left: unknown, right: unknown, op: string): boolean {
+function compareOrdered(left, right, op) {
   if (left == null || right == null) return false;
   const ln = typeof left === "number" ? left : Number(left);
   const rn = typeof right === "number" ? right : Number(right);
@@ -1170,21 +824,18 @@ function compareOrdered(left: unknown, right: unknown, op: string): boolean {
  * Returns `true` / `false` for valid expressions, or `null` if `expr` is not
  * a parseable deterministic expression (e.g. a natural-language judge rubric).
  */
-export async function evaluateCondition(
-  expr: string | null | undefined,
-  ctx: Record<string, unknown> = {},
-): Promise<boolean | null> {
+export async function evaluateCondition(expr, ctx = {}) {
   if (typeof expr !== "string" || !expr.trim()) return false;
   const tokens = tokenizeCondition(expr.trim());
   if (!tokens || tokens.length === 0) return null;
 
   let pos = 0;
-  const peek = (): ConditionToken | undefined => tokens[pos];
-  const consume = (): ConditionToken => tokens[pos++];
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
 
-  function parseOr(): unknown {
+  function parseOr() {
     let left = parseAnd();
-    while (peek()?.type === "OP" && peek()?.value === "||") {
+    while (peek()?.type === "OP" && peek().value === "||") {
       consume();
       const right = parseAnd();
       left = Boolean(left) || Boolean(right);
@@ -1192,9 +843,9 @@ export async function evaluateCondition(
     return left;
   }
 
-  function parseAnd(): unknown {
+  function parseAnd() {
     let left = parseNot();
-    while (peek()?.type === "OP" && peek()?.value === "&&") {
+    while (peek()?.type === "OP" && peek().value === "&&") {
       consume();
       const right = parseNot();
       left = Boolean(left) && Boolean(right);
@@ -1202,20 +853,20 @@ export async function evaluateCondition(
     return left;
   }
 
-  function parseNot(): unknown {
-    if (peek()?.type === "OP" && peek()?.value === "!") {
+  function parseNot() {
+    if (peek()?.type === "OP" && peek().value === "!") {
       consume();
       return !Boolean(parseNot());
     }
     return parseComparison();
   }
 
-  function parseComparison(): unknown {
+  function parseComparison() {
     const left = parsePrimary();
     const tok = peek();
     if (!tok || tok.type !== "OP") return left;
 
-    const op = String(tok.value);
+    const op = tok.value;
     if (
       op === "==" ||
       op === "!=" ||
@@ -1241,14 +892,14 @@ export async function evaluateCondition(
     return left;
   }
 
-  function parsePrimary(): unknown {
+  function parsePrimary() {
     const tok = peek();
     if (!tok) throw new Error("Unexpected end of expression");
 
     if (tok.type === "PUNCT" && tok.value === "(") {
       consume();
       const val = parseOr();
-      if (peek()?.type !== "PUNCT" || peek()?.value !== ")") {
+      if (peek()?.type !== "PUNCT" || peek().value !== ")") {
         throw new Error("Missing closing parenthesis");
       }
       consume();
@@ -1257,47 +908,41 @@ export async function evaluateCondition(
 
     if (tok.type === "PUNCT" && tok.value === "[") {
       consume();
-      const arr: unknown[] = [];
-      while (peek() && !(peek()?.type === "PUNCT" && peek()?.value === "]")) {
+      const arr = [];
+      while (peek() && !(peek().type === "PUNCT" && peek().value === "]")) {
         arr.push(parseOr());
-        if (peek()?.type === "PUNCT" && peek()?.value === ",") {
+        if (peek()?.type === "PUNCT" && peek().value === ",") {
           consume();
         } else {
           break;
         }
       }
-      if (peek()?.type !== "PUNCT" || peek()?.value !== "]") {
+      if (peek()?.type !== "PUNCT" || peek().value !== "]") {
         throw new Error("Missing closing bracket");
       }
       consume();
       return arr;
     }
 
-    if (
-      tok.type === "STR" ||
-      tok.type === "NUM" ||
-      tok.type === "BOOL" ||
-      tok.type === "NULL" ||
-      tok.type === "UNDEF"
-    ) {
+    if (tok.type === "STR" || tok.type === "NUM" || tok.type === "BOOL" || tok.type === "NULL" || tok.type === "UNDEF") {
       consume();
       return tok.value;
     }
 
     if (tok.type === "IDENT") {
-      const segs = [String(consume().value)];
+      const segs = [consume().value];
       while (peek()) {
-        if (peek()?.type === "PUNCT" && peek()?.value === ".") {
+        if (peek().type === "PUNCT" && peek().value === ".") {
           consume();
           const next = peek();
           if (!next || (next.type !== "IDENT" && next.type !== "NUM" && next.type !== "OP")) {
             throw new Error("Expected property name after '.'");
           }
           segs.push(String(consume().value));
-        } else if (peek()?.type === "PUNCT" && peek()?.value === "[") {
+        } else if (peek().type === "PUNCT" && peek().value === "[") {
           consume();
           const keyVal = parseOr();
-          if (peek()?.type !== "PUNCT" || peek()?.value !== "]") {
+          if (peek()?.type !== "PUNCT" || peek().value !== "]") {
             throw new Error("Missing closing ']' in path index");
           }
           consume();
@@ -1313,16 +958,17 @@ export async function evaluateCondition(
       return resolved;
     }
 
-    throw new Error(`Unexpected token: ${String(tok.value)}`);
+    throw new Error(`Unexpected token: ${tok.value}`);
   }
 
   try {
     const value = parseOr();
     if (pos !== tokens.length) {
+      // Trailing unparsed tokens -> not a valid deterministic expression
       return null;
     }
     return Boolean(value);
-  } catch {
+  } catch (_) {
     return null;
   }
 }
@@ -1336,16 +982,10 @@ export async function evaluateCondition(
  * if `.json` or valid JSON, otherwise keeps text + extracts `key: value` / `PASS|FAIL`
  * fields, and returns `{ byName, byStem, missingRequired }`.
  */
-export async function loadStepOutputsContext(
-  step: EngineWorkflowStep | null | undefined,
-  cwd = ".",
-  varValues: Record<string, string> = {},
-  readFile?: ReadFileFn | null,
-  extraCtx: EngineExtraCtx = {},
-): Promise<StepOutputContext> {
-  const byName: Record<string, unknown> = {};
-  const byStem: Record<string, unknown> = {};
-  const missingRequired: Array<{ name: string; path: string }> = [];
+export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
+  const byName = {};
+  const byStem = {};
+  const missingRequired = [];
   const listMatches = typeof extraCtx?.listMatches === "function" ? extraCtx.listMatches : null;
 
   const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
@@ -1371,15 +1011,15 @@ export async function loadStepOutputsContext(
           const first = String(matches[0]);
           actualPath = first.includes("/") ? first : joinPath(getDirName(resolvedPath), first);
         }
-      } catch {
+      } catch (_) {
         // fall through to resolvedPath
       }
     }
 
-    let content: string | null = null;
+    let content = null;
     try {
       content = await readFile(actualPath);
-    } catch {
+    } catch (_) {
       content = null;
     }
 
@@ -1389,7 +1029,7 @@ export async function loadStepOutputsContext(
     }
 
     const text = String(content);
-    let parsedValue: unknown = null;
+    let parsedValue = null;
     const trimmed = text.trim();
     const actualBase = getBaseName(actualPath);
     const actualStem = stripExtension(actualBase);
@@ -1403,14 +1043,14 @@ export async function loadStepOutputsContext(
     if (looksJson && trimmed) {
       try {
         parsedValue = JSON.parse(trimmed);
-      } catch {
+      } catch (_) {
         parsedValue = null;
       }
     }
 
     if (parsedValue === null) {
       const fields = extractTextFields(text);
-      const record: Record<string, unknown> = { ...fields, text };
+      const record = { ...fields, text };
       Object.defineProperty(record, "_raw", { value: text, enumerable: false });
       Object.defineProperty(record, "toString", { value: () => text, enumerable: false });
       parsedValue = record;
@@ -1439,14 +1079,12 @@ export async function loadStepOutputsContext(
 // 7 & 8. selectPassEdge / selectFailEdge
 // ---------------------------------------------------------------------------
 
-async function selectTransitionEdge<T extends { when?: string; default?: boolean }>(
-  rawEdges: T | T[] | undefined | null,
-  ctx: Record<string, unknown> = {},
-): Promise<EdgeSelectionResult<T>> {
+async function selectTransitionEdge(rawEdges, ctx = {}) {
   if (!rawEdges) return { edge: null, matchedBy: "none" };
   const edges = Array.isArray(rawEdges) ? rawEdges : [rawEdges];
   if (edges.length === 0) return { edge: null, matchedBy: "none" };
 
+  // 1. Evaluate `when` edges in order
   for (const edge of edges) {
     if (edge && typeof edge.when === "string" && edge.when.trim()) {
       const matched = await evaluateCondition(edge.when, ctx);
@@ -1456,12 +1094,14 @@ async function selectTransitionEdge<T extends { when?: string; default?: boolean
     }
   }
 
+  // 2. Check explicit `default: true` edge
   for (const edge of edges) {
     if (edge && edge.default === true) {
       return { edge, matchedBy: "default" };
     }
   }
 
+  // 3. Fallback to first unconditional edge (no `when`)
   for (const edge of edges) {
     if (edge && (!edge.when || !String(edge.when).trim())) {
       return { edge, matchedBy: "unconditional" };
@@ -1474,20 +1114,14 @@ async function selectTransitionEdge<T extends { when?: string; default?: boolean
 /**
  * Selects the matching `transitions.on_pass` edge (supports `goto` and `parallel`).
  */
-export async function selectPassEdge(
-  step: EngineWorkflowStep | null | undefined,
-  ctx: Record<string, unknown> = {},
-): Promise<EdgeSelectionResult<EnginePassEdge>> {
+export async function selectPassEdge(step, ctx = {}) {
   return selectTransitionEdge(step?.transitions?.on_pass, ctx);
 }
 
 /**
  * Selects the matching `transitions.on_fail` edge.
  */
-export async function selectFailEdge(
-  step: EngineWorkflowStep | null | undefined,
-  ctx: Record<string, unknown> = {},
-): Promise<EdgeSelectionResult<EngineFailEdge>> {
+export async function selectFailEdge(step, ctx = {}) {
   return selectTransitionEdge(step?.transitions?.on_fail, ctx);
 }
 
@@ -1501,12 +1135,8 @@ export async function selectFailEdge(
  * - Applies `escalate.effort`: if `"+1"`, bumps one step higher in
  *   `runtimeProfile.efforts` (or `DEFAULT_EFFORTS`); otherwise sets explicit effort.
  */
-export function resolveEscalatedExecutor(
-  step: EngineWorkflowStep | null | undefined,
-  failEdge: EngineFailEdge | null | undefined,
-  runtimeProfile: RuntimeEffortProfile = {},
-): EngineExecutor {
-  const next: EngineExecutor = { ...(step?.executor || {}) };
+export function resolveEscalatedExecutor(step, failEdge, runtimeProfile = {}) {
+  const next = { ...(step?.executor || {}) };
   const esc = failEdge?.escalate;
   if (!esc || typeof esc !== "object") return next;
 
@@ -1522,14 +1152,15 @@ export function resolveEscalatedExecutor(
           ? runtimeProfile.efforts
           : DEFAULT_EFFORTS;
       const curRaw = String(next.effort || "").trim().toLowerCase();
-      const idx = scale.indexOf(curRaw);
+      let idx = scale.indexOf(curRaw);
 
       if (idx >= 0) {
         next.effort = scale[Math.min(idx + 1, scale.length - 1)];
       } else {
+        // Check if current effort is in DEFAULT_EFFORTS and find next higher level in `scale`
         const stdIdx = DEFAULT_EFFORTS.indexOf(curRaw);
         if (stdIdx >= 0) {
-          let bumped: string | null = null;
+          let bumped = null;
           for (let j = stdIdx + 1; j < DEFAULT_EFFORTS.length; j++) {
             if (scale.includes(DEFAULT_EFFORTS[j])) {
               bumped = DEFAULT_EFFORTS[j];
@@ -1538,6 +1169,7 @@ export function resolveEscalatedExecutor(
           }
           next.effort = bumped || scale[scale.length - 1];
         } else {
+          // Unknown / orchestrator / auto -> step above defaultEffort or upper half
           const defEff = String(runtimeProfile?.defaultEffort || "medium").toLowerCase();
           const defIdx = scale.indexOf(defEff);
           next.effort =
@@ -1561,12 +1193,12 @@ export function resolveEscalatedExecutor(
 /**
  * Resolves `failEdge.inject` (`{ targetSlot: sourceExpr }`) into:
  *   `{ lines: string[], injectedFiles: { slot, path, snippet }[] }`
+ * Supports `outputs.<file>`, `verification.<id>.stderr`,
+ * `verification.<id>.input.comment`, `steps.<id>.outputs.<file>`, etc.
  */
 export async function resolveInjectPayload(
-  failEdge: EngineFailEdge | null | undefined,
-  options: ResolveInjectOptions = {},
-): Promise<InjectPayloadResult> {
-  const {
+  failEdge,
+  {
     step = null,
     cwd = ".",
     varValues = {},
@@ -1574,16 +1206,16 @@ export async function resolveInjectPayload(
     verificationResults = {},
     humanComment = "",
     extraCtx = {},
-  } = options;
-
-  const lines: string[] = [];
-  const injectedFiles: InjectedFileEntry[] = [];
+  } = {}
+) {
+  const lines = [];
+  const injectedFiles = [];
   const injectMap = failEdge?.inject;
   if (!injectMap || typeof injectMap !== "object") {
     return { lines, injectedFiles };
   }
 
-  const sub = (s: string) =>
+  const sub = (s) =>
     substituteVars(s, varValues, {
       ...extraCtx,
       verification: verificationResults,
@@ -1609,11 +1241,11 @@ export async function resolveInjectPayload(
         ? resolveArtifactPath(matched, cwd, varValues, extraCtx)
         : resolveArtifactPath(targetName, cwd, varValues, extraCtx);
 
-      let content: string | null = null;
+      let content = null;
       if (typeof readFile === "function") {
         try {
           content = await readFile(resolvedPath);
-        } catch {
+        } catch (_) {
           content = null;
         }
       }
@@ -1622,7 +1254,7 @@ export async function resolveInjectPayload(
       lines.push(
         snippet
           ? `Injected ${slot} from ${resolvedPath}`
-          : `Injected ${slot} from ${resolvedPath} (not found on disk)`,
+          : `Injected ${slot} from ${resolvedPath} (not found on disk)`
       );
       continue;
     }
@@ -1634,17 +1266,10 @@ export async function resolveInjectPayload(
       const fieldSegs = verMatch[2].split(".").filter(Boolean);
       const gateRes = verificationResults?.[gateId];
       let val = resolveDottedSegments(gateRes, fieldSegs);
-      if (
-        (val === undefined || val === null || val === "") &&
-        fieldSegs[fieldSegs.length - 1] === "comment" &&
-        humanComment
-      ) {
+      if ((val === undefined || val === null || val === "") && fieldSegs[fieldSegs.length - 1] === "comment" && humanComment) {
         val = humanComment;
       }
-      const text =
-        val != null
-          ? truncateSnippet(typeof val === "object" ? JSON.stringify(val, null, 2) : String(val))
-          : "";
+      const text = val != null ? truncateSnippet(typeof val === "object" ? JSON.stringify(val, null, 2) : String(val)) : "";
       injectedFiles.push({ slot, path: null, snippet: text });
       if (text) {
         lines.push(`Injected ${slot} (${expr}): ${text}`);
@@ -1659,11 +1284,11 @@ export async function resolveInjectPayload(
     if (stepOutMatch) {
       const targetName = sub(stepOutMatch[2]);
       const resolvedPath = resolveArtifactPath(targetName, cwd, varValues, extraCtx);
-      let content: string | null = null;
+      let content = null;
       if (typeof readFile === "function") {
         try {
           content = await readFile(resolvedPath);
-        } catch {
+        } catch (_) {
           content = null;
         }
       }
@@ -1676,7 +1301,7 @@ export async function resolveInjectPayload(
     // 4. Generic template / literal / file path
     const evaluated = sub(expr);
     let snippet = evaluated;
-    let filePath: string | null = null;
+    let filePath = null;
     if (typeof readFile === "function" && evaluated && !evaluated.includes("\n")) {
       const candidate = resolveArtifactPath(evaluated, cwd, varValues, extraCtx);
       try {
@@ -1685,9 +1310,7 @@ export async function resolveInjectPayload(
           filePath = candidate;
           snippet = truncateSnippet(String(content));
         }
-      } catch {
-        // ignore
-      }
+      } catch (_) {}
     }
     injectedFiles.push({ slot, path: filePath, snippet });
     lines.push(filePath ? `Injected ${slot} from ${filePath}` : `Injected ${slot}: ${snippet}`);
@@ -1700,7 +1323,7 @@ export async function resolveInjectPayload(
 // 11. parseForEachItems
 // ---------------------------------------------------------------------------
 
-function parseDependencyList(raw: unknown): string[] {
+function parseDependencyList(raw) {
   if (!raw) return [];
   if (Array.isArray(raw)) {
     return raw.map((x) => String(x).trim()).filter((x) => x && !/^(none|n\/a|-)$/i.test(x));
@@ -1713,9 +1336,9 @@ function parseDependencyList(raw: unknown): string[] {
     .filter((s) => s && !/^(none|n\/a|-)$/i.test(s));
 }
 
-function extractDepsFromText(text: string, depField: string): string[] {
+function extractDepsFromText(text, depField) {
   if (!text) return [];
-  const fieldPatterns: string[] = [];
+  const fieldPatterns = [];
   if (depField) {
     const escaped = depField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     fieldPatterns.push(escaped);
@@ -1723,23 +1346,25 @@ function extractDepsFromText(text: string, depField: string): string[] {
   } else {
     fieldPatterns.push("depends[_\\s-]?on", "dependencies");
   }
-  const pat = new RegExp(`(?:${fieldPatterns.join("|")})(?:\\*\\*|__)?\\s*[:=]\\s*([^\\n)]+)`, "i");
+  const pat = new RegExp(
+    `(?:${fieldPatterns.join("|")})(?:\\*\\*|__)?\\s*[:=]\\s*([^\\n)]+)`,
+    "i"
+  );
   const m = text.match(pat);
   if (!m) return [];
   return parseDependencyList(m[1]);
 }
 
-function parseItemHeadingOrBullet(text: string, idx: number, depField: string, bodyText = ""): ForEachItem {
+function parseItemHeadingOrBullet(text, idx, depField, bodyText = "") {
   const cleanTitle = text
     .replace(/^#+\s*/, "")
     .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
     .trim();
 
+  // Extract ID prefix patterns like "UC-1: Login", "**UC-1**: Login", "[task-1] Build API"
   let id = "";
   const bracketMatch = cleanTitle.match(/^\[([A-Za-z0-9_.-]+)\]\s*(.*)$/);
-  const colonMatch = cleanTitle.match(
-    /^(?:\*\*|__)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40})(?:\*\*|__)?\s*[:–—-]\s+(.+)$/,
-  );
+  const colonMatch = cleanTitle.match(/^(?:\*\*|__)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40})(?:\*\*|__)?\s*[:–—-]\s+(.+)$/);
   if (bracketMatch) {
     id = bracketMatch[1];
   } else if (colonMatch) {
@@ -1759,7 +1384,7 @@ function parseItemHeadingOrBullet(text: string, idx: number, depField: string, b
   };
 }
 
-function parseMarkdownForEach(content: string, itemKey: string, depField: string): ForEachItem[] {
+function parseMarkdownForEach(content, itemKey, depField) {
   const lines = content.split(/\r?\n/);
   let sectionLines = lines;
   let sectionLevel = 0;
@@ -1793,7 +1418,8 @@ function parseMarkdownForEach(content: string, itemKey: string, depField: string
     }
   }
 
-  const subHeadingIndices: Array<{ index: number; level: number; title: string }> = [];
+  // 1. Try sub-headings inside the section (e.g., #### UC-1: ...)
+  const subHeadingIndices = [];
   let minSubLevel = 7;
   for (let i = 0; i < sectionLines.length; i++) {
     const hm = sectionLines[i].match(/^(#{1,6})\s+(.+)$/);
@@ -1806,13 +1432,18 @@ function parseMarkdownForEach(content: string, itemKey: string, depField: string
   const topSubHeadings = subHeadingIndices.filter((h) => h.level === minSubLevel);
   if (topSubHeadings.length > 0) {
     return topSubHeadings.map((h, idx) => {
-      const nextIdx = idx + 1 < topSubHeadings.length ? topSubHeadings[idx + 1].index : sectionLines.length;
-      const body = sectionLines.slice(h.index + 1, nextIdx).join("\n").trim();
+      const nextIdx =
+        idx + 1 < topSubHeadings.length ? topSubHeadings[idx + 1].index : sectionLines.length;
+      const body = sectionLines
+        .slice(h.index + 1, nextIdx)
+        .join("\n")
+        .trim();
       return parseItemHeadingOrBullet(h.title, idx, depField, body);
     });
   }
 
-  const listItems: Array<{ title: string; bodyLines: string[] }> = [];
+  // 2. Try top-level bullets or numbered list items inside the section
+  const listItems = [];
   for (let i = 0; i < sectionLines.length; i++) {
     const line = sectionLines[i];
     const bm = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$/);
@@ -1824,17 +1455,18 @@ function parseMarkdownForEach(content: string, itemKey: string, depField: string
   }
   if (listItems.length > 0) {
     return listItems.map((it, idx) =>
-      parseItemHeadingOrBullet(it.title, idx, depField, it.bodyLines.join("\n")),
+      parseItemHeadingOrBullet(it.title, idx, depField, it.bodyLines.join("\n"))
     );
   }
 
+  // 3. Fallback to non-empty non-heading lines
   const nonEmpty = sectionLines
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#") && !/^[-*_]{3,}$/.test(l));
   return nonEmpty.map((line, idx) => parseItemHeadingOrBullet(line, idx, depField, ""));
 }
 
-function normalizeCommitEntry(entry: unknown, idx: number): ForEachItem | null {
+function normalizeCommitEntry(entry, idx) {
   let sha = "";
   let subject = "";
 
@@ -1850,9 +1482,8 @@ function normalizeCommitEntry(entry: unknown, idx: number): ForEachItem | null {
       subject = trimmed;
     }
   } else if (entry && typeof entry === "object") {
-    const obj = entry as Record<string, unknown>;
-    sha = String(obj.sha ?? obj.hash ?? obj.commit ?? obj.id ?? "").trim();
-    const rawMsg = obj.subject ?? obj.message ?? obj.title ?? "";
+    sha = String(entry.sha ?? entry.hash ?? entry.commit ?? entry.id ?? "").trim();
+    const rawMsg = entry.subject ?? entry.message ?? entry.title ?? "";
     subject = String(rawMsg).split(/\r?\n/)[0].trim();
     if (!sha) {
       sha = slugifyId(subject, `commit-${idx + 1}`);
@@ -1872,14 +1503,14 @@ function normalizeCommitEntry(entry: unknown, idx: number): ForEachItem | null {
   };
 }
 
-function normalizeCommitItems(rawCommits: string | unknown[] | null | undefined): ForEachItem[] {
-  const list: unknown[] =
+function normalizeCommitItems(rawCommits) {
+  const list =
     typeof rawCommits === "string"
       ? rawCommits.split(/\r?\n/).filter((l) => l.trim())
       : Array.isArray(rawCommits)
-        ? rawCommits
-        : [];
-  const items: ForEachItem[] = [];
+      ? rawCommits
+      : [];
+  const items = [];
   for (let i = 0; i < list.length; i++) {
     const normalized = normalizeCommitEntry(list[i], i);
     if (normalized) items.push(normalized);
@@ -1893,14 +1524,7 @@ function normalizeCommitItems(rawCommits: string | unknown[] | null | undefined)
  * `extraCtx.steps[id].commits` / `extraCtx.listCommits`), and extracts work
  * items (`{ id, label, raw, dependsOn }`).
  */
-export async function parseForEachItems(
-  step: EngineWorkflowStep | null | undefined,
-  doc: EngineWorkflowDoc | null | undefined,
-  cwd = ".",
-  varValues: Record<string, string> = {},
-  readFile?: ReadFileFn | null,
-  extraCtx: EngineExtraCtx = {},
-): Promise<ForEachItem[]> {
+export async function parseForEachItems(step, doc, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
   const execCfg = step?.execution;
   if (!execCfg || typeof execCfg.items !== "string" || !execCfg.items.trim()) {
     return [];
@@ -1911,11 +1535,12 @@ export async function parseForEachItems(
   const itemKey = typeof execCfg.item_key === "string" ? execCfg.item_key.trim() : "";
   const depField = typeof execCfg.dependency_field === "string" ? execCfg.dependency_field.trim() : "";
 
+  // Special source: git commits produced by an upstream step or current git context
   const stepCommitsMatch = itemsExpr.match(/^steps\.([a-zA-Z0-9_-]+)\.commits$/);
   const isDirectCommits = itemsExpr === "commits" || itemsExpr === "git.commits";
   if (stepCommitsMatch || isDirectCommits) {
     const producerId = stepCommitsMatch ? stepCommitsMatch[1] : null;
-    let rawCommits: string | unknown[] | null = null;
+    let rawCommits = null;
 
     if (producerId) {
       const stored = effCtx?.steps?.[producerId]?.commits;
@@ -1941,7 +1566,7 @@ export async function parseForEachItems(
         if (Array.isArray(fetched) || typeof fetched === "string") {
           rawCommits = fetched;
         }
-      } catch {
+      } catch (_) {
         // ignore listCommits failure
       }
     }
@@ -1986,21 +1611,22 @@ export async function parseForEachItems(
         const first = String(matches[0]);
         resolvedPath = first.includes("/") ? first : joinPath(getDirName(resolvedPath), first);
       }
-    } catch {
+    } catch (_) {
       // keep resolvedPath
     }
   }
 
-  let content: string | null = null;
+  let content = null;
   if (typeof readFile === "function" && resolvedPath) {
     try {
       content = await readFile(resolvedPath);
-    } catch {
+    } catch (_) {
       content = null;
     }
   }
 
-  let parsedJson: unknown = null;
+  // Fallback to in-memory extraCtx (e.g. trigger.payload.items) when no file found
+  let parsedJson = null;
   if (content === null || content === undefined) {
     const inMem = resolveDottedSegments(effCtx, itemsExpr.split("."));
     if (inMem !== undefined && inMem !== null) {
@@ -2019,26 +1645,26 @@ export async function parseForEachItems(
     if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
       try {
         parsedJson = JSON.parse(trimmed);
-      } catch {
+      } catch (_) {
         parsedJson = null;
       }
     }
   }
 
+  // JSON array or object
   if (parsedJson !== null) {
-    let arr: unknown[] | null = null;
+    let arr = null;
     if (Array.isArray(parsedJson)) {
       arr = parsedJson;
     } else if (typeof parsedJson === "object") {
-      const obj = parsedJson as Record<string, unknown>;
       if (itemKey) {
         const candidate = itemKey.includes(".")
-          ? resolveDottedSegments(obj, itemKey.split("."))
-          : obj[itemKey];
+          ? resolveDottedSegments(parsedJson, itemKey.split("."))
+          : parsedJson[itemKey];
         if (Array.isArray(candidate)) arr = candidate;
       } else {
-        const firstArrKey = Object.keys(obj).find((k) => Array.isArray(obj[k]));
-        if (firstArrKey) arr = obj[firstArrKey] as unknown[];
+        const firstArrKey = Object.keys(parsedJson).find((k) => Array.isArray(parsedJson[k]));
+        if (firstArrKey) arr = parsedJson[firstArrKey];
       }
     }
     if (!Array.isArray(arr)) return [];
@@ -2048,14 +1674,13 @@ export async function parseForEachItems(
         const s = String(entry ?? `item-${idx + 1}`);
         return { id: s, label: s, raw: entry, dependsOn: [] };
       }
-      const obj = entry as Record<string, unknown>;
-      const id = String(obj.id ?? obj.key ?? obj.slug ?? obj.name ?? obj.title ?? `item-${idx + 1}`);
-      const label = String(obj.label ?? obj.title ?? obj.name ?? obj.description ?? id);
+      const id = String(entry.id ?? entry.key ?? entry.slug ?? entry.name ?? entry.title ?? `item-${idx + 1}`);
+      const label = String(entry.label ?? entry.title ?? entry.name ?? entry.description ?? id);
       const rawDeps = depField
-        ? obj[depField]
-        : obj.depends_on !== undefined
-          ? obj.depends_on
-          : obj.dependsOn;
+        ? entry[depField]
+        : entry.depends_on !== undefined
+        ? entry.depends_on
+        : entry.dependsOn;
       return {
         id,
         label,
@@ -2065,6 +1690,7 @@ export async function parseForEachItems(
     });
   }
 
+  // Markdown / plain text
   return parseMarkdownForEach(String(content), itemKey, depField);
 }
 
@@ -2076,11 +1702,10 @@ export async function parseForEachItems(
  * Async DAG fan-out scheduler honoring `item.dependsOn` prerequisites and
  * `maxConcurrency` limit. Returns `{ results, allPassed, failedItems }`.
  */
-export async function runWithConcurrencyAndDeps<T = unknown>(
-  items: ForEachItem[],
-  options: RunWithConcurrencyOptions<T> = {},
-): Promise<ForEachRunResult<T>> {
-  const { maxConcurrency = 3, runItem, isAborted = () => false } = options;
+export async function runWithConcurrencyAndDeps(
+  items,
+  { maxConcurrency = 3, runItem, isAborted = () => false } = {}
+) {
   if (!Array.isArray(items) || items.length === 0) {
     return { results: [], allPassed: true, failedItems: [] };
   }
@@ -2092,15 +1717,16 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
   const total = items.length;
   const knownIds = new Set(items.map((it, i) => String(it?.id ?? `item-${i + 1}`)));
 
-  const results: Array<ForEachItemOutcome<T>> = new Array(total);
-  const state: Array<"pending" | "running" | "passed" | "failed"> = new Array(total).fill("pending");
-  const statusById = new Map<string, "pending" | "running" | "passed" | "failed">();
+  const results = new Array(total);
+  const state = new Array(total).fill("pending"); // pending | running | passed | failed
+  const statusById = new Map();
   let inFlight = 0;
 
   return new Promise((resolve) => {
     const finishIfDone = () => {
       if (inFlight > 0) return;
 
+      // Check if any pending items remain (abort or cycle)
       for (let i = 0; i < total; i++) {
         if (state[i] === "pending") {
           const item = items[i];
@@ -2131,6 +1757,7 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
     };
 
     const schedule = () => {
+      // First propagate dependency failures to dependent pending items
       let propagated = true;
       while (propagated) {
         propagated = false;
@@ -2162,6 +1789,7 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
         return;
       }
 
+      // Launch ready items up to `limit`
       for (let i = 0; i < total && inFlight < limit; i++) {
         if (state[i] !== "pending") continue;
         const item = items[i];
@@ -2178,15 +1806,15 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
           .then(() => runItem(item, i, total))
           .then(
             (val) => {
-              const obj = val && typeof val === "object" ? (val as Record<string, unknown>) : null;
               const failed =
-                (val as unknown) === false ||
-                (obj !== null &&
-                  (obj.ok === false ||
-                    obj.outcome === "failed" ||
-                    obj.outcome === "fail" ||
-                    obj.outcome === "abort" ||
-                    obj.outcome === "error"));
+                val === false ||
+                (val &&
+                  typeof val === "object" &&
+                  (val.ok === false ||
+                    val.outcome === "failed" ||
+                    val.outcome === "fail" ||
+                    val.outcome === "abort" ||
+                    val.outcome === "error"));
               const ok = !failed;
               state[i] = ok ? "passed" : "failed";
               statusById.set(id, state[i]);
@@ -2197,13 +1825,10 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
                 index: i,
                 ok,
                 value: val,
-                reason:
-                  !ok && obj
-                    ? String(obj.reason || obj.error || "Item failed")
-                    : undefined,
+                reason: !ok && val && typeof val === "object" ? val.reason || val.error || "Item failed" : undefined,
               };
             },
-            (err: unknown) => {
+            (err) => {
               state[i] = "failed";
               statusById.set(id, "failed");
               results[i] = {
@@ -2213,9 +1838,9 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
                 index: i,
                 ok: false,
                 error: err,
-                reason: err instanceof Error ? err.message : String(err),
+                reason: err?.message || String(err),
               };
-            },
+            }
           )
           .finally(() => {
             inFlight -= 1;
@@ -2239,18 +1864,12 @@ export async function runWithConcurrencyAndDeps<T = unknown>(
 /**
  * Builds an objective judge evaluation prompt from `gate.rubric` / `gate.rule`.
  */
-export function buildJudgePrompt(
-  gate: EngineVerificationGate | null | undefined,
-  step: EngineWorkflowStep | null | undefined,
-  cwd = ".",
-  varValues: Record<string, string> = {},
-  outputsSummary: unknown = "",
-): string {
-  const sub = (s: string) => substituteVars(s, varValues, {});
+export function buildJudgePrompt(gate, step, cwd = ".", varValues = {}, outputsSummary = "") {
+  const sub = (s) => substituteVars(s, varValues, {});
   const stepLabel = step?.name || step?.id || "step";
   const gateId = gate?.id || "judge";
 
-  const lines: string[] = [
+  const lines = [
     `[AgenticWorkflow Judge Verification | Step: ${stepLabel} (${step?.id || ""}) | Gate: ${gateId}]`,
     `Working directory: ${cwd}`,
     "",
@@ -2265,7 +1884,7 @@ export function buildJudgePrompt(
     lines.push("Rubric:", sub(gate.rubric).trim(), "");
   }
   if (gate?.prompt || gate?.message) {
-    lines.push("Review Guidance:", sub(gate.prompt || gate.message || "").trim(), "");
+    lines.push("Review Guidance:", sub(gate.prompt || gate.message).trim(), "");
   }
 
   const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
@@ -2292,7 +1911,7 @@ export function buildJudgePrompt(
     "Response Format (required):",
     "Evaluate strictly against the rule and rubric above, then end your reply with two lines:",
     "VERDICT: PASS  (or FAIL)",
-    "REASON: <concise one-line justification>",
+    "REASON: <concise one-line justification>"
   );
 
   return lines.join("\n").trim();
@@ -2302,7 +1921,7 @@ export function buildJudgePrompt(
  * Parses `VERDICT: PASS` / `VERDICT: FAIL` + reason from judge model output
  * (ANSI-safe, ignores echoed prompt template lines).
  */
-export function parseJudgeVerdict(text: string | null | undefined): JudgeVerdict {
+export function parseJudgeVerdict(text) {
   if (typeof text !== "string" || !text.trim()) {
     return { verdict: "UNKNOWN", passed: false, reason: "Empty judge output" };
   }
@@ -2310,30 +1929,32 @@ export function parseJudgeVerdict(text: string | null | undefined): JudgeVerdict
   const clean = stripAnsi(text);
   const lines = clean.split(/\r?\n/);
 
-  let verdict: "PASS" | "FAIL" | "UNKNOWN" = "UNKNOWN";
+  let verdict = "UNKNOWN";
   let verdictLineIdx = -1;
   let inlineReason = "";
 
-  const isTemplateEcho = (line: string) =>
+  const isTemplateEcho = (line) =>
     /\(or\s+(?:VERDICT:\s*)?FAIL\)/i.test(line) ||
     /PASS\s*[|/]\s*FAIL/i.test(line) ||
     /<concise/i.test(line);
 
+  // Scan all lines and take the LAST real verdict match
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || isTemplateEcho(line)) continue;
 
     const m = line.match(
-      /^(?:[-*#>\s]*)(?:\*\*|__)?(?:VERDICT|RESULT|STATUS)(?:\*\*|__)?\s*[:=-]\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*[-–—:|]\s*(.+))?$/i,
+      /^(?:[-*#>\s]*)(?:\*\*|__)?(?:VERDICT|RESULT|STATUS)(?:\*\*|__)?\s*[:=-]\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*[-–—:|]\s*(.+))?$/i
     );
     if (m) {
-      verdict = m[1].toUpperCase() as "PASS" | "FAIL";
+      verdict = m[1].toUpperCase();
       verdictLineIdx = i;
       inlineReason = (m[2] || "").trim();
     }
   }
 
   let reason = inlineReason;
+  // Look for REASON: line after (or anywhere if none after) the verdict line
   for (let i = Math.max(0, verdictLineIdx); i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || isTemplateEcho(line)) continue;
@@ -2363,17 +1984,13 @@ export function parseJudgeVerdict(text: string | null | undefined): JudgeVerdict
 // 14. checkStepArtifacts
 // ---------------------------------------------------------------------------
 
-async function artifactExists(
-  resolvedPath: string,
-  readFile?: ReadFileFn | null,
-  listMatches?: ListMatchesFn | null,
-): Promise<boolean> {
+async function artifactExists(resolvedPath, readFile, listMatches) {
   if (!resolvedPath) return false;
   if (resolvedPath.includes("*") && typeof listMatches === "function") {
     try {
       const matches = await listMatches(getDirName(resolvedPath), getBaseName(resolvedPath));
       return Array.isArray(matches) && matches.length > 0;
-    } catch {
+    } catch (_) {
       return false;
     }
   }
@@ -2381,7 +1998,7 @@ async function artifactExists(
   try {
     const content = await readFile(resolvedPath);
     return content !== null && content !== undefined;
-  } catch {
+  } catch (_) {
     return false;
   }
 }
@@ -2389,18 +2006,13 @@ async function artifactExists(
 /**
  * Checks step `inputs` (`required !== false`) and `outputs` on disk via `readFile`
  * (and optional `extraCtx.listMatches` for wildcard patterns).
+ * Returns `{ missingInputs, presentInputs, missingOutputs, presentOutputs }`.
  */
-export async function checkStepArtifacts(
-  step: EngineWorkflowStep | null | undefined,
-  cwd = ".",
-  varValues: Record<string, string> = {},
-  readFile?: ReadFileFn | null,
-  extraCtx: EngineExtraCtx = {},
-): Promise<ArtifactCheckResult> {
-  const missingInputs: CheckedInputArtifact[] = [];
-  const presentInputs: CheckedInputArtifact[] = [];
-  const missingOutputs: CheckedOutputArtifact[] = [];
-  const presentOutputs: CheckedOutputArtifact[] = [];
+export async function checkStepArtifacts(step, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
+  const missingInputs = [];
+  const presentInputs = [];
+  const missingOutputs = [];
+  const presentOutputs = [];
   const listMatches = typeof extraCtx?.listMatches === "function" ? extraCtx.listMatches : null;
 
   const inputs = Array.isArray(step?.inputs) ? step.inputs : [];
@@ -2411,9 +2023,9 @@ export async function checkStepArtifacts(
       typeof inp === "string"
         ? getBaseName(resolvedPath)
         : substituteVars(inp.name || "", varValues, extraCtx).trim() || getBaseName(resolvedPath);
-    const required = !(typeof inp === "object" && inp !== null && inp.required === false);
+    const required = !(inp && typeof inp === "object" && inp.required === false);
     const exists = await artifactExists(resolvedPath, readFile, listMatches);
-    const entry: CheckedInputArtifact = { name, path: resolvedPath, required };
+    const entry = { name, path: resolvedPath, required };
     if (exists) {
       presentInputs.push(entry);
     } else if (required) {
@@ -2429,9 +2041,9 @@ export async function checkStepArtifacts(
       typeof out === "string"
         ? getBaseName(resolvedPath)
         : substituteVars(out.name || "", varValues, extraCtx).trim() || getBaseName(resolvedPath);
-    const mode = typeof out === "object" && out !== null && out.mode ? out.mode : "create";
+    const mode = out && typeof out === "object" && out.mode ? out.mode : "create";
     const exists = await artifactExists(resolvedPath, readFile, listMatches);
-    const entry: CheckedOutputArtifact = { name, path: resolvedPath, mode };
+    const entry = { name, path: resolvedPath, mode };
     if (exists) {
       presentOutputs.push(entry);
     } else {
@@ -2443,16 +2055,10 @@ export async function checkStepArtifacts(
 }
 
 // ---------------------------------------------------------------------------
-// 15. matchesCron
+// Bonus pure-JS helper: 5-field cron matcher (usable by Canvas & daemon)
 // ---------------------------------------------------------------------------
 
-function matchCronField(
-  field: string,
-  value: number,
-  min: number,
-  max: number,
-  isDow = false,
-): boolean {
+function matchCronField(field, value, min, max, isDow = false) {
   const parts = String(field).trim().split(",");
   for (const rawPart of parts) {
     const part = rawPart.trim();
@@ -2486,13 +2092,9 @@ function matchCronField(
 }
 
 /**
- * Pure-TS 5-field cron matcher (`min hour dom mon dow`) with optional IANA timezone.
+ * Pure-JS 5-field cron matcher (`min hour dom mon dow`) with optional IANA timezone.
  */
-export function matchesCron(
-  cronExpr: string | null | undefined,
-  date: Date | number | string = new Date(),
-  timezone: string | null = null,
-): boolean {
+export function matchesCron(cronExpr, date = new Date(), timezone = null) {
   if (typeof cronExpr !== "string") return false;
   const fields = cronExpr.trim().split(/\s+/);
   if (fields.length !== 5) return false;
@@ -2518,7 +2120,7 @@ export function matchesCron(
         minute: "numeric",
         weekday: "short",
       });
-      const map: Record<string, string> = {};
+      const map = {};
       for (const p of fmt.formatToParts(d)) {
         map[p.type] = p.value;
       }
@@ -2526,17 +2128,9 @@ export function matchesCron(
       hour = Number(map.hour) % 24;
       dom = Number(map.day);
       month = Number(map.month);
-      const dowMap: Record<string, number> = {
-        Sun: 0,
-        Mon: 1,
-        Tue: 2,
-        Wed: 3,
-        Thu: 4,
-        Fri: 5,
-        Sat: 6,
-      };
+      const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
       dow = dowMap[map.weekday] ?? dow;
-    } catch {
+    } catch (_) {
       return false;
     }
   }
@@ -2551,24 +2145,25 @@ export function matchesCron(
 }
 
 // ---------------------------------------------------------------------------
-// 16. collectDownstreamSteps
+// 15. collectDownstreamSteps
 // ---------------------------------------------------------------------------
 
 /**
  * Traverses `transitions.on_pass` (`goto` and `parallel`) forward from
  * `startStepId`, returning a `Set<string>` of all step IDs reachable from
- * `startStepId` (including `startStepId` itself, excluding terminal states).
+ * `startStepId` (including `startStepId` itself, excluding terminal states
+ * like `END`, `ABORT`, `HUMAN_ESCALATION`).
+ *
+ * Used when an `on_fail` retry loop jumps back to an earlier step so callers
+ * can clear `completedSteps` and `startedSteps` for every downstream step.
  */
-export function collectDownstreamSteps(
-  steps: EngineWorkflowStep[] | Map<string, EngineWorkflowStep> | null | undefined,
-  startStepId: string | null | undefined,
-): Set<string> {
-  const visited = new Set<string>();
+export function collectDownstreamSteps(steps, startStepId) {
+  const visited = new Set();
   if (!startStepId || typeof startStepId !== "string" || TERMINAL_STATES.has(startStepId)) {
     return visited;
   }
 
-  const stepMap = new Map<string, EngineWorkflowStep>();
+  const stepMap = new Map();
   if (steps instanceof Map) {
     for (const [k, v] of steps.entries()) {
       if (v && (v.id || k)) stepMap.set(v.id || k, v);
@@ -2579,7 +2174,7 @@ export function collectDownstreamSteps(
     }
   }
 
-  const stack: string[] = [startStepId];
+  const stack = [startStepId];
   while (stack.length > 0) {
     const id = stack.pop();
     if (!id || typeof id !== "string" || TERMINAL_STATES.has(id) || visited.has(id)) {
@@ -2611,13 +2206,11 @@ export function collectDownstreamSteps(
 }
 
 // ---------------------------------------------------------------------------
-// 17. executeWorkflowGraph (active-token, reachability-aware DAG scheduler)
+// 16. executeWorkflowGraph (active-token, reachability-aware DAG scheduler)
 // ---------------------------------------------------------------------------
 
-function toCountMap(
-  source: Map<string, number> | Iterable<[string, number]> | Record<string, number> | null | undefined,
-): Map<string, number> {
-  const out = new Map<string, number>();
+function toCountMap(source) {
+  const out = new Map();
   if (!source) return out;
   if (source instanceof Map) {
     for (const [k, v] of source.entries()) {
@@ -2625,8 +2218,8 @@ function toCountMap(
     }
     return out;
   }
-  if (Symbol.iterator in Object(source)) {
-    for (const entry of source as Iterable<[string, number]>) {
+  if (typeof source[Symbol.iterator] === "function") {
+    for (const entry of source) {
       if (Array.isArray(entry) && entry.length >= 2) {
         out.set(String(entry[0]), Number(entry[1]) || 0);
       }
@@ -2634,35 +2227,16 @@ function toCountMap(
     return out;
   }
   if (typeof source === "object") {
-    for (const [k, v] of Object.entries(source as Record<string, number>)) {
+    for (const [k, v] of Object.entries(source)) {
       out.set(String(k), Number(v) || 0);
     }
   }
   return out;
 }
 
-function normalizeTransitionList<T extends object>(raw: T | T[] | null | undefined): T[] {
+function normalizeTransitionList(raw) {
   if (!raw) return [];
-  if (Array.isArray(raw)) return raw.filter((e): e is T => Boolean(e && typeof e === "object"));
-  return typeof raw === "object" ? [raw] : [];
-}
-
-interface ActiveBranchToken {
-  id: number;
-  currentStepId: string;
-  epoch: number;
-}
-
-interface WaitingJoinEntry {
-  arrived: Set<string>;
-  waiting: boolean;
-}
-
-interface FatalGraphOutcome {
-  ok: false;
-  aborted: boolean;
-  terminal: string;
-  reason: string;
+  return Array.isArray(raw) ? raw.filter((e) => e && typeof e === "object") : typeof raw === "object" ? [raw] : [];
 }
 
 /**
@@ -2674,16 +2248,8 @@ interface FatalGraphOutcome {
  * asymmetric conditional exits inside forks, self-retry loops, `step.bounds.max`,
  * and checkpoint resume fast-forwarding.
  */
-export async function executeWorkflowGraph<
-  TStep extends EngineWorkflowStep = EngineWorkflowStep,
-  TRetry = RetryContext,
->(
-  doc: { steps?: TStep[] } | null | undefined,
-  hooks: WorkflowGraphHooks<TStep, TRetry>,
-): Promise<WorkflowGraphResult> {
-  const steps: TStep[] = Array.isArray(doc?.steps)
-    ? doc.steps.filter((s): s is TStep => Boolean(s && typeof s.id === "string" && s.id))
-    : [];
+export async function executeWorkflowGraph(doc, hooks = {}) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && typeof s.id === "string" && s.id) : [];
   const retryCounts = toCountMap(hooks?.initialRetryCounts);
   const stepRunCounts = toCountMap(hooks?.initialStepRunCounts);
 
@@ -2699,7 +2265,7 @@ export async function executeWorkflowGraph<
     };
   }
 
-  const stepMap = new Map<string, TStep>();
+  const stepMap = new Map();
   for (const s of steps) {
     stepMap.set(s.id, s);
   }
@@ -2719,14 +2285,14 @@ export async function executeWorkflowGraph<
   }
 
   // 1. Build incomingPassParents strictly from transitions.on_pass (goto + parallel), never on_fail
-  const incomingPassParents = new Map<string, string[]>();
+  const incomingPassParents = new Map();
   for (const s of steps) {
     incomingPassParents.set(s.id, []);
   }
   for (const s of steps) {
     const passEdges = normalizeTransitionList(s.transitions?.on_pass);
     for (const edge of passEdges) {
-      const targets: string[] = [];
+      const targets = [];
       if (Array.isArray(edge.parallel)) {
         for (const t of edge.parallel) {
           if (typeof t === "string" && t) targets.push(t);
@@ -2745,8 +2311,8 @@ export async function executeWorkflowGraph<
   }
 
   // Cached on_pass reachability (includes the node itself, excludes terminals)
-  const downstreamCache = new Map<string, Set<string>>();
-  const getDownstream = (id: string): Set<string> => {
+  const downstreamCache = new Map();
+  const getDownstream = (id) => {
     let cached = downstreamCache.get(id);
     if (!cached) {
       cached = collectDownstreamSteps(stepMap, id);
@@ -2756,18 +2322,18 @@ export async function executeWorkflowGraph<
   };
 
   // 2. Scheduler runtime state
-  const completedSteps = new Set<string>();
-  if (hooks?.initialCompletedSteps) {
+  const completedSteps = new Set();
+  if (hooks?.initialCompletedSteps && typeof hooks.initialCompletedSteps[Symbol.iterator] === "function") {
     for (const id of hooks.initialCompletedSteps) {
       if (typeof id === "string" && stepMap.has(id)) {
         completedSteps.add(id);
       }
     }
   }
-  const resumeSkipSet = new Set<string>(completedSteps);
-  const activeTokens = new Set<ActiveBranchToken>();
-  const waitingJoins = new Map<string, WaitingJoinEntry>();
-  const firedJoins = new Set<string>();
+  const resumeSkipSet = new Set(completedSteps);
+  const activeTokens = new Set();
+  const waitingJoins = new Map(); // joinStepId -> { arrived: Set<string>, waiting: boolean }
+  const firedJoins = new Set();
 
   let currentEpoch = 0;
   let tokenSeq = 0;
@@ -2777,16 +2343,16 @@ export async function executeWorkflowGraph<
       ? Number(hooks.maxTotalExecutions)
       : 200;
 
-  let fatalOutcome: FatalGraphOutcome | null = null;
-  const isAborted = (): boolean => {
+  let fatalOutcome = null;
+  const isAborted = () => {
     try {
       return typeof hooks?.isAborted === "function" ? Boolean(hooks.isAborted()) : false;
-    } catch {
+    } catch (_) {
       return false;
     }
   };
 
-  const setFatal = (info: FatalGraphOutcome): void => {
+  const setFatal = (info) => {
     if (!fatalOutcome) {
       fatalOutcome = {
         ok: false,
@@ -2797,20 +2363,14 @@ export async function executeWorkflowGraph<
     }
   };
 
-  const selectPass = async (
-    step: TStep,
-    evalCtx: Record<string, unknown>,
-  ): Promise<EdgeSelectionResult<EnginePassEdge>> => {
+  const selectPass = async (step, evalCtx) => {
     if (typeof hooks?.onPassSelect === "function") {
       return (await hooks.onPassSelect(step, evalCtx)) || { edge: null, matchedBy: "none" };
     }
     return selectPassEdge(step, evalCtx);
   };
 
-  const selectFail = async (
-    step: TStep,
-    evalCtx: Record<string, unknown>,
-  ): Promise<EdgeSelectionResult<EngineFailEdge>> => {
+  const selectFail = async (step, evalCtx) => {
     if (typeof hooks?.onFailSelect === "function") {
       return (await hooks.onFailSelect(step, evalCtx)) || { edge: null, matchedBy: "none" };
     }
@@ -2818,16 +2378,12 @@ export async function executeWorkflowGraph<
   };
 
   // Reachability-aware parent check for `join: all`
-  const computeStillReachableParents = (
-    joinId: string,
-    arrivedSet: Set<string>,
-    excludeToken: ActiveBranchToken | null = null,
-  ): string[] => {
+  const computeStillReachableParents = (joinId, arrivedSet, excludeToken = null) => {
     const parents = incomingPassParents.get(joinId) || [];
     const unarrived = parents.filter((p) => !arrivedSet.has(p));
     if (unarrived.length === 0) return [];
 
-    const stillReachable: string[] = [];
+    const stillReachable = [];
     for (const parentId of unarrived) {
       let reachable = false;
       for (const tok of activeTokens) {
@@ -2853,11 +2409,7 @@ export async function executeWorkflowGraph<
   };
 
   // Synchronous atomic join evaluation on pass arrival
-  const deliverPassArrival = (
-    srcId: string,
-    targetId: string,
-    retiringToken: ActiveBranchToken,
-  ): { action: "schedule"; stepId: string } | { action: "park" } | { action: "retire" } => {
+  const deliverPassArrival = (srcId, targetId, retiringToken) => {
     const parents = incomingPassParents.get(targetId) || [];
     if (parents.length <= 1) {
       return { action: "schedule", stepId: targetId };
@@ -2869,12 +2421,12 @@ export async function executeWorkflowGraph<
 
     let entry = waitingJoins.get(targetId);
     if (!entry) {
-      entry = { arrived: new Set<string>(), waiting: false };
+      entry = { arrived: new Set(), waiting: false };
     }
     entry.arrived.add(srcId);
 
     const joinStep = stepMap.get(targetId);
-    const joinMode: "all" | "any" = joinStep?.trigger?.join === "any" ? "any" : "all";
+    const joinMode = joinStep?.trigger?.join === "any" ? "any" : "all";
 
     if (joinMode === "any") {
       waitingJoins.delete(targetId);
@@ -2904,7 +2456,7 @@ export async function executeWorkflowGraph<
   };
 
   // Downstream reset + ancestor rollback epoch bump on retry/goto-rollback
-  const applyDownstreamReset = (targetId: string, initiatorToken: ActiveBranchToken): void => {
+  const applyDownstreamReset = (targetId, initiatorToken) => {
     const downstream = getDownstream(targetId);
     let hasOtherActiveInDownstream = false;
     for (const tok of activeTokens) {
@@ -2944,16 +2496,16 @@ export async function executeWorkflowGraph<
     }
   };
 
-  const inFlight = new Set<Promise<void>>();
+  const inFlight = new Set();
   let settled = false;
-  let resolveGraph!: (result: WorkflowGraphResult) => void;
-  let rejectGraph!: (err: unknown) => void;
-  const donePromise = new Promise<WorkflowGraphResult>((resolve, reject) => {
+  let resolveGraph;
+  let rejectGraph;
+  const donePromise = new Promise((resolve, reject) => {
     resolveGraph = resolve;
     rejectGraph = reject;
   });
 
-  const recheckWaitingJoins = (): void => {
+  const recheckWaitingJoins = () => {
     if (fatalOutcome || isAborted()) return;
     let progress = true;
     while (progress) {
@@ -2966,7 +2518,7 @@ export async function executeWorkflowGraph<
         const stillReachable = computeStillReachableParents(joinId, entry.arrived, null);
         if (stillReachable.length === 0) {
           const joinStep = stepMap.get(joinId);
-          const joinMode: "all" | "any" = joinStep?.trigger?.join === "any" ? "any" : "all";
+          const joinMode = joinStep?.trigger?.join === "any" ? "any" : "all";
           const arrivedList = Array.from(entry.arrived);
           waitingJoins.delete(joinId);
           firedJoins.add(joinId);
@@ -2980,7 +2532,7 @@ export async function executeWorkflowGraph<
     }
   };
 
-  const maybeFinish = (): void => {
+  const maybeFinish = () => {
     if (settled) return;
     if (inFlight.size > 0) return;
 
@@ -3032,13 +2584,10 @@ export async function executeWorkflowGraph<
     }
   };
 
-  const launchTokens = (
-    specs: Array<{ stepId: string; retryContext: TRetry | null }>,
-    retiringToken: ActiveBranchToken | null = null,
-  ): void => {
-    const created: Array<{ token: ActiveBranchToken; retryContext: TRetry | null }> = [];
+  const launchTokens = (specs, retiringToken = null) => {
+    const created = [];
     for (const spec of specs) {
-      const tok: ActiveBranchToken = {
+      const tok = {
         id: ++tokenSeq,
         currentStepId: spec.stepId,
         epoch: currentEpoch,
@@ -3066,20 +2615,20 @@ export async function executeWorkflowGraph<
             settled = true;
             rejectGraph(err);
           }
-        },
+        }
       );
       inFlight.add(p);
     }
   };
 
-  const retireTokenSync = (token: ActiveBranchToken): void => {
+  const retireTokenSync = (token) => {
     const wasActive = activeTokens.delete(token);
     if (wasActive && !fatalOutcome && !isAborted() && token.epoch === currentEpoch) {
       recheckWaitingJoins();
     }
   };
 
-  const clearPerAttemptRetries = (step: TStep): void => {
+  const clearPerAttemptRetries = (step) => {
     for (const fe of normalizeTransitionList(step.transitions?.on_fail)) {
       if (fe?.bounds?.scope === "per_attempt") {
         const key = fe.id || `${step.id}->${fe.goto || ""}`;
@@ -3088,11 +2637,7 @@ export async function executeWorkflowGraph<
     }
   };
 
-  const handlePassTransition = async (
-    token: ActiveBranchToken,
-    step: TStep,
-    passSel: EdgeSelectionResult<EnginePassEdge>,
-  ): Promise<{ done: true } | { done: false; retryContext: TRetry | null }> => {
+  const handlePassTransition = async (token, step, passSel) => {
     if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
       retireTokenSync(token);
       return { done: true };
@@ -3106,7 +2651,7 @@ export async function executeWorkflowGraph<
 
     if (Array.isArray(passEdge.parallel) && passEdge.parallel.length > 0) {
       const targets = Array.from(
-        new Set(passEdge.parallel.filter((t): t is string => typeof t === "string" && Boolean(t))),
+        new Set(passEdge.parallel.filter((t) => typeof t === "string" && t))
       );
       if (targets.length === 0) {
         retireTokenSync(token);
@@ -3121,8 +2666,9 @@ export async function executeWorkflowGraph<
         return { done: true };
       }
 
-      const singleTargets: string[] = [];
-      const joinTargets: string[] = [];
+      // Validate all fork targets before mutating activeTokens
+      const singleTargets = [];
+      const joinTargets = [];
       for (const tid of targets) {
         if (tid === "END") continue;
         if (TERMINAL_STATES.has(tid)) {
@@ -3153,21 +2699,24 @@ export async function executeWorkflowGraph<
         }
       }
 
-      const pendingTokens: Array<{ token: ActiveBranchToken; retryContext: TRetry | null }> = [];
-      for (const tid of singleTargets) {
-        const tok: ActiveBranchToken = {
+      // Register all single-parent targets first so join targets see them as active
+      const specsToLaunch = singleTargets.map((tid) => ({ stepId: tid, retryContext: null }));
+      const pendingTokens = [];
+      for (const spec of specsToLaunch) {
+        const tok = {
           id: ++tokenSeq,
-          currentStepId: tid,
+          currentStepId: spec.stepId,
           epoch: currentEpoch,
         };
         activeTokens.add(tok);
         pendingTokens.push({ token: tok, retryContext: null });
       }
 
+      // Now evaluate any multi-parent targets atomically
       for (const tid of joinTargets) {
         const arrival = deliverPassArrival(step.id, tid, token);
         if (arrival.action === "schedule") {
-          const tok: ActiveBranchToken = {
+          const tok = {
             id: ++tokenSeq,
             currentStepId: tid,
             epoch: currentEpoch,
@@ -3177,6 +2726,7 @@ export async function executeWorkflowGraph<
         }
       }
 
+      // Retire parent token synchronously, launch all child tokens, and recheck waiting joins
       activeTokens.delete(token);
       for (const item of pendingTokens) {
         const p = runTokenLoop(item.token, item.retryContext).then(
@@ -3195,7 +2745,7 @@ export async function executeWorkflowGraph<
               settled = true;
               rejectGraph(err);
             }
-          },
+          }
         );
         inFlight.add(p);
       }
@@ -3242,16 +2792,8 @@ export async function executeWorkflowGraph<
     return { done: true };
   };
 
-  const handleExhausted = async (
-    token: ActiveBranchToken,
-    step: TStep,
-    failEdge: EngineFailEdge | null,
-    target: string,
-    max: number | null,
-    reason: string,
-    evalCtx: Record<string, unknown>,
-  ): Promise<{ done: true } | { done: false; retryContext: TRetry | null }> => {
-    let action: WorkflowGraphExhaustedAction<TRetry>;
+  const handleExhausted = async (token, step, failEdge, target, max, reason, evalCtx) => {
+    let action = null;
     if (typeof hooks?.onExhausted === "function") {
       action = await hooks.onExhausted({
         fromStep: step,
@@ -3327,11 +2869,8 @@ export async function executeWorkflowGraph<
     return { done: true };
   };
 
-  async function runTokenLoop(
-    token: ActiveBranchToken,
-    initialRetryContext: TRetry | null,
-  ): Promise<void> {
-    let retryContext: TRetry | null = initialRetryContext ?? null;
+  async function runTokenLoop(token, initialRetryContext) {
+    let retryContext = initialRetryContext ?? null;
 
     while (true) {
       if (token.epoch !== currentEpoch || fatalOutcome) {
@@ -3359,7 +2898,7 @@ export async function executeWorkflowGraph<
       // Resume fast-forward for already-completed steps
       if (resumeSkipSet.has(step.id) && !retryContext) {
         resumeSkipSet.delete(step.id);
-        let passSel: EdgeSelectionResult<EnginePassEdge> | null = null;
+        let passSel = null;
         if (typeof hooks?.onResumeSkip === "function") {
           const skipRes = await hooks.onResumeSkip(step);
           if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
@@ -3386,7 +2925,7 @@ export async function executeWorkflowGraph<
       const maxStepRuns = Number(step.bounds?.max) || 0;
       const usedRuns = stepRunCounts.get(step.id) || 0;
       if (maxStepRuns > 0 && usedRuns >= maxStepRuns) {
-        let decision: "continue" | "abort" = "abort";
+        let decision = "abort";
         if (typeof hooks?.onBoundsExceeded === "function") {
           decision = await hooks.onBoundsExceeded({ step, max: maxStepRuns });
         }
@@ -3436,21 +2975,16 @@ export async function executeWorkflowGraph<
         return;
       }
 
-      const outcome =
-        typeof stepRes === "string"
-          ? stepRes
-          : stepRes?.outcome || "failed";
+      const outcome = typeof stepRes === "string" ? stepRes : stepRes?.outcome || "failed";
       const reason = typeof stepRes === "object" && stepRes?.reason ? String(stepRes.reason) : "";
       const humanComment =
         typeof stepRes === "object" && stepRes?.humanComment ? String(stepRes.humanComment) : "";
       const verificationResults =
-        typeof stepRes === "object" &&
-        stepRes?.verificationResults &&
-        typeof stepRes.verificationResults === "object"
+        typeof stepRes === "object" && stepRes?.verificationResults && typeof stepRes.verificationResults === "object"
           ? stepRes.verificationResults
           : {};
       const outCtx = typeof stepRes === "object" ? stepRes?.outCtx ?? null : null;
-      const evalCtx: Record<string, unknown> =
+      const evalCtx =
         typeof stepRes === "object" && stepRes?.evalCtx && typeof stepRes.evalCtx === "object"
           ? stepRes.evalCtx
           : { outputs: outCtx || {}, verification: verificationResults };
@@ -3522,7 +3056,7 @@ export async function executeWorkflowGraph<
           "HUMAN_ESCALATION",
           null,
           reason,
-          evalCtx,
+          evalCtx
         );
         if (exhRes.done) return;
         retryContext = exhRes.retryContext ?? null;
@@ -3538,13 +3072,9 @@ export async function executeWorkflowGraph<
           : null;
 
       if (maxRetries !== null && attempt > maxRetries) {
-        const rawExh: unknown = failEdge.onExhausted;
+        const rawExh = failEdge.onExhausted;
         const exhTarget =
-          (typeof rawExh === "string"
-            ? rawExh
-            : rawExh && typeof rawExh === "object"
-              ? (rawExh as { goto?: string }).goto
-              : undefined) || "ABORT";
+          (typeof rawExh === "string" ? rawExh : rawExh?.goto) || "ABORT";
         const exhRes = await handleExhausted(
           token,
           step,
@@ -3552,7 +3082,7 @@ export async function executeWorkflowGraph<
           exhTarget,
           maxRetries,
           reason,
-          evalCtx,
+          evalCtx
         );
         if (exhRes.done) return;
         retryContext = exhRes.retryContext ?? null;
@@ -3573,20 +3103,19 @@ export async function executeWorkflowGraph<
 
       retryCounts.set(edgeKey, attempt);
 
-      let nextRetryCtx: TRetry | null = null;
+      let nextRetryCtx = null;
       if (typeof hooks?.onRetry === "function") {
-        nextRetryCtx =
-          (await hooks.onRetry({
-            fromStep: step,
-            failEdge,
-            targetStep,
-            attempt,
-            max: maxRetries,
-            reason,
-            humanComment,
-            evalCtx,
-            verificationResults,
-          })) ?? null;
+        nextRetryCtx = await hooks.onRetry({
+          fromStep: step,
+          failEdge,
+          targetStep,
+          attempt,
+          max: maxRetries,
+          reason,
+          humanComment,
+          evalCtx,
+          verificationResults,
+        });
       } else {
         nextRetryCtx = {
           attempt,
@@ -3594,7 +3123,7 @@ export async function executeWorkflowGraph<
           fromStep: step.id,
           reason,
           humanComment,
-        } as TRetry;
+        };
       }
 
       if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {

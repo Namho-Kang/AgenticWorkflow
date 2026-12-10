@@ -1,5 +1,5 @@
 // AUTO-GENERATED FROM core/ — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
-import type { WorkflowDoc, WorkflowStep } from "./contracts";
+import type { WorkflowDiagnostic, WorkflowDoc, WorkflowStep } from "./contracts";
 
 export declare const BUILDER_TERMINAL_STATES: Set<string>;
 export declare const DEFAULT_RETRY_INSTRUCTION: string;
@@ -75,3 +75,4 @@ export declare function insertStepAndRewire(
   doc: WorkflowDoc,
   afterIdx: number,
 ): { doc: WorkflowDoc; newStep: WorkflowStep };
+export declare function validateBuilderDoc(doc: WorkflowDoc | null | undefined): WorkflowDiagnostic[];

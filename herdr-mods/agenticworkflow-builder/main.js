@@ -27,6 +27,7 @@ import {
   getDefaultRetryAppendix,
   syncAutoStepInstructions,
   createBlankWorkflow,
+  validateBuilderDoc,
 } from "./builder-core.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -36,44 +37,7 @@ const BASE_DASH_AGENTS = [];
 const FALLBACK_EFFORTS = ["low", "medium", "high"];
 
 function validateDoc(doc) {
-  const issues = [];
-  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
-  if (steps.length === 0) issues.push("Workflow has no steps.");
-  const isDash = doc?.orchestration === "dashboard";
-  const declaredVars = new Set(doc?.workspace?.variables || []);
-  const ids = new Set();
-
-  for (const s of steps) {
-    if (!s?.id) { issues.push("A step is missing an id."); continue; }
-    if (ids.has(s.id)) issues.push(`Duplicate step id "${s.id}".`);
-    ids.add(s.id);
-    if (!s.uses) {
-      if (!String(s.instructions || "").trim()) issues.push(`Step "${s.name || s.id}": instructions cannot be empty.`);
-      if (isDash) {
-        if (s.executor?.agent === "orchestrator" || s.executor?.model === "orchestrator" || s.executor?.effort === "orchestrator") {
-          issues.push(`Step "${s.name || s.id}": Dashboard mode requires explicit agent, model, and effort.`);
-        }
-        if ((s.verification || []).some((v) => v.type === "judge")) {
-          issues.push(`Step "${s.name || s.id}": AI Review (judge) is not allowed in Dashboard mode.`);
-        }
-      }
-    }
-    for (const f of [...(s.inputs || []), ...(s.outputs || [])]) {
-      if (!f?.name) continue;
-      if (!/\.[a-zA-Z0-9]{1,10}$/.test(f.name)) {
-        issues.push(`Step "${s.name || s.id}": file "${f.name}" must include an extension (e.g. .md).`);
-      }
-      for (const m of String(f.name).matchAll(/\{([a-zA-Z0-9_]+)\}/g)) {
-        if (!declaredVars.has(m[1])) issues.push(`Step "${s.name || s.id}": variable {${m[1]}} is not declared in workspace.variables.`);
-      }
-    }
-    for (const fe of getEdges(s.transitions?.on_fail)) {
-      if (fe?.goto && !TERMINAL_STATES.has(fe.goto) && !(fe.bounds?.max >= 1)) {
-        issues.push(`Step "${s.name || s.id}": retry loop to "${fe.goto}" requires bounds.max >= 1.`);
-      }
-    }
-  }
-  return issues;
+  return validateBuilderDoc(doc).map((d) => d.message);
 }
 
 function serializeYaml(doc) {

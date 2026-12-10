@@ -4,13 +4,14 @@
  *
  * Single Source of Truth:
  *   - core/builder-core.js (+ core/builder-core.d.ts)
- *   - core/live-engine.js
+ *   - core/live-engine.js  (+ core/live-engine.d.ts)
  *
  * Sync targets:
  *   - herdr-mods/agenticworkflow-builder/builder-core.js
  *   - herdr-mods/agenticworkflow-canvas/live-engine.js
  *   - paseo-plugin/shared/builder-core.js (+ .d.ts)
- *   - index.html (inline `// === BEGIN CORE: builder-core.js ===` block)
+ *   - paseo-plugin/shared/live-engine.js  (+ .d.ts)
+ *   - index.html (inline `AWF_BUILDER_CORE` and `AWF_LIVE_ENGINE` blocks)
  *
  * Usage:
  *   node scripts/sync-core.mjs          # sync all targets from core/
@@ -28,12 +29,12 @@ const ROOT = path.resolve(__dirname, "..");
 const GENERATED_BANNER =
   "// AUTO-GENERATED FROM core/ — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.\n";
 
-function buildBrowserCoreBundle(esmSource) {
+function buildBrowserCoreBundle(esmSource, fileName, globalVarName) {
   const exportNames = [];
   const stripped = esmSource
-    .replace(/^export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)/gm, (_m, name) => {
+    .replace(/^export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)/gm, (m, name) => {
       exportNames.push(name);
-      return `function ${name}`;
+      return m.replace(/^export\s+/, "");
     })
     .replace(/^export\s+const\s+([A-Za-z0-9_$]+)/gm, (_m, name) => {
       exportNames.push(name);
@@ -44,13 +45,13 @@ function buildBrowserCoreBundle(esmSource) {
     .map((line) => (line ? `      ${line}` : ""))
     .join("\n");
   return [
-    "    // === BEGIN CORE: builder-core.js ===",
-    "    // AUTO-GENERATED FROM core/builder-core.js — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.",
-    "    const AWF_BUILDER_CORE = (() => {",
+    `    // === BEGIN CORE: ${fileName} ===`,
+    `    // AUTO-GENERATED FROM core/${fileName} — DO NOT EDIT DIRECTLY. Run \`node scripts/sync-core.mjs\`.`,
+    `    const ${globalVarName} = (() => {`,
     indented,
     `      return { ${exportNames.join(", ")} };`,
     "    })();",
-    "    // === END CORE: builder-core.js ===",
+    `    // === END CORE: ${fileName} ===`,
   ].join("\n");
 }
 
@@ -58,6 +59,7 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
   const builderCoreSrc = fs.readFileSync(path.join(ROOT, "core/builder-core.js"), "utf8");
   const builderCoreDts = fs.readFileSync(path.join(ROOT, "core/builder-core.d.ts"), "utf8");
   const liveEngineSrc = fs.readFileSync(path.join(ROOT, "core/live-engine.js"), "utf8");
+  const liveEngineDts = fs.readFileSync(path.join(ROOT, "core/live-engine.d.ts"), "utf8");
 
   const fileTargets = [
     {
@@ -78,6 +80,14 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
         GENERATED_BANNER +
         builderCoreDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
     },
+    {
+      rel: "paseo-plugin/shared/live-engine.js",
+      content: GENERATED_BANNER + liveEngineSrc,
+    },
+    {
+      rel: "paseo-plugin/shared/live-engine.d.ts",
+      content: GENERATED_BANNER + liveEngineDts,
+    },
   ];
 
   const drifted = [];
@@ -97,27 +107,36 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
     }
   }
 
-  // Inline bundle in index.html if markers are present
+  // Inline bundles in index.html where markers are present
   const indexPath = path.join(ROOT, "index.html");
   if (fs.existsSync(indexPath)) {
-    const html = fs.readFileSync(indexPath, "utf8");
-    const beginTag = "    // === BEGIN CORE: builder-core.js ===";
-    const endTag = "    // === END CORE: builder-core.js ===";
-    const bIdx = html.indexOf(beginTag);
-    const eIdx = html.indexOf(endTag);
-    if (bIdx >= 0 && eIdx > bIdx) {
-      const expectedBlock = buildBrowserCoreBundle(builderCoreSrc);
-      const nextHtml =
-        html.slice(0, bIdx) + expectedBlock + html.slice(eIdx + endTag.length);
-      if (nextHtml !== html) {
-        drifted.push("index.html (builder-core.js)");
-        if (!checkOnly) {
-          fs.writeFileSync(indexPath, nextHtml, "utf8");
-          if (!quiet) console.log("  [SYNC] index.html (builder-core.js)");
+    let html = fs.readFileSync(indexPath, "utf8");
+    let changed = false;
+    const inlineSpecs = [
+      { fileName: "builder-core.js", globalName: "AWF_BUILDER_CORE", src: builderCoreSrc },
+      { fileName: "live-engine.js", globalName: "AWF_LIVE_ENGINE", src: liveEngineSrc },
+    ];
+    for (const spec of inlineSpecs) {
+      const beginTag = `    // === BEGIN CORE: ${spec.fileName} ===`;
+      const endTag = `    // === END CORE: ${spec.fileName} ===`;
+      const bIdx = html.indexOf(beginTag);
+      const eIdx = html.indexOf(endTag);
+      if (bIdx >= 0 && eIdx > bIdx) {
+        const expectedBlock = buildBrowserCoreBundle(spec.src, spec.fileName, spec.globalName);
+        const nextHtml =
+          html.slice(0, bIdx) + expectedBlock + html.slice(eIdx + endTag.length);
+        if (nextHtml !== html) {
+          drifted.push(`index.html (${spec.fileName})`);
+          html = nextHtml;
+          changed = true;
+          if (!checkOnly && !quiet) console.log(`  [SYNC] index.html (${spec.fileName})`);
+        } else if (!quiet && !checkOnly) {
+          console.log(`  [OK]   index.html (${spec.fileName})`);
         }
-      } else if (!quiet && !checkOnly) {
-        console.log("  [OK]   index.html (builder-core.js)");
       }
+    }
+    if (changed && !checkOnly) {
+      fs.writeFileSync(indexPath, html, "utf8");
     }
   }
 

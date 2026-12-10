@@ -48,6 +48,7 @@ import {
   computeBuilderGraph,
   deleteStepAndRewire,
   insertStepAndRewire,
+  validateBuilderDoc,
 } from "../shared/builder-core";
 import type { WorkflowPanelParams } from "./canvas";
 import {
@@ -90,80 +91,7 @@ function appendVarToFilenameBase(base: string, varName: string): string {
 }
 
 function computeLocalDiagnostics(doc: WorkflowDoc | null): WorkflowDiagnostic[] {
-  if (!doc) return [];
-  const diags: WorkflowDiagnostic[] = [];
-  const steps = doc.steps ?? [];
-  if (steps.length === 0) {
-    diags.push({ severity: "error", path: "steps", message: "Workflow must have at least one step." });
-  }
-  const declaredVars = new Set(doc.workspace?.variables ?? []);
-  const ids = new Set<string>();
-  const isDash = doc.orchestration === "dashboard";
-
-  for (const s of steps) {
-    if (!s.id.trim()) {
-      diags.push({ severity: "error", path: "steps", message: "A step is missing an id." });
-      continue;
-    }
-    if (ids.has(s.id)) {
-      diags.push({ severity: "error", path: `steps.${s.id}`, message: `Duplicate step id "${s.id}".` });
-    }
-    ids.add(s.id);
-    if (!s.uses) {
-      if (!(s.instructions || "").trim()) {
-        diags.push({
-          severity: "warning",
-          path: `steps.${s.id}.instructions`,
-          message: `Step "${s.name || s.id}" has empty instructions.`,
-        });
-      }
-      if (isDash) {
-        if (
-          s.executor?.agent === "orchestrator" ||
-          s.executor?.model === "orchestrator" ||
-          s.executor?.effort === "orchestrator"
-        ) {
-          diags.push({
-            severity: "error",
-            path: `steps.${s.id}.executor`,
-            message: `Step "${s.name || s.id}": Dashboard mode requires explicit agent, model, and effort.`,
-          });
-        }
-        if ((s.verification ?? []).some((v) => v.type === "judge")) {
-          diags.push({
-            severity: "error",
-            path: `steps.${s.id}.verification`,
-            message: `Step "${s.name || s.id}": Judge gates are not supported in Dashboard mode.`,
-          });
-        }
-      }
-    }
-    for (const art of [...(s.inputs ?? []), ...(s.outputs ?? [])]) {
-      for (const m of String(art.name || "").matchAll(/\{([a-zA-Z0-9_]+)\}/g)) {
-        if (!declaredVars.has(m[1])) {
-          diags.push({
-            severity: "error",
-            path: `steps.${s.id}`,
-            message: `Step "${s.name || s.id}": undeclared variable {${m[1]}}.`,
-          });
-        }
-      }
-    }
-    for (const fe of asArray(s.transitions?.on_fail)) {
-      if (
-        fe.goto &&
-        !TERMINAL_TARGETS.includes(fe.goto as (typeof TERMINAL_TARGETS)[number]) &&
-        !(fe.bounds && fe.bounds.max >= 1)
-      ) {
-        diags.push({
-          severity: "error",
-          path: `steps.${s.id}.transitions.on_fail`,
-          message: `Step "${s.name || s.id}": retry loop to "${fe.goto}" requires bounds.max >= 1.`,
-        });
-      }
-    }
-  }
-  return diags;
+  return validateBuilderDoc(doc);
 }
 
 export interface WorkflowBuilderCoreProps {

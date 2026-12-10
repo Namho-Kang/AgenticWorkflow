@@ -37,7 +37,7 @@ import {
   parseJudgeVerdict,
   checkStepArtifacts,
   executeWorkflowGraph,
-} from '../herdr-mods/agenticworkflow-canvas/live-engine.js';
+} from '../core/live-engine.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

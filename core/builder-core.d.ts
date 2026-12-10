@@ -1,4 +1,4 @@
-import type { WorkflowDoc, WorkflowStep } from "../paseo-plugin/shared/contracts";
+import type { WorkflowDiagnostic, WorkflowDoc, WorkflowStep } from "../paseo-plugin/shared/contracts";
 
 export declare const BUILDER_TERMINAL_STATES: Set<string>;
 export declare const DEFAULT_RETRY_INSTRUCTION: string;
@@ -74,3 +74,4 @@ export declare function insertStepAndRewire(
   doc: WorkflowDoc,
   afterIdx: number,
 ): { doc: WorkflowDoc; newStep: WorkflowStep };
+export declare function validateBuilderDoc(doc: WorkflowDoc | null | undefined): WorkflowDiagnostic[];

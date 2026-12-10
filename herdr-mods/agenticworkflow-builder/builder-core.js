@@ -653,3 +653,112 @@ export function insertStepAndRewire(doc, afterIdx) {
   steps.splice(afterIdx + 1, 0, newStep);
   return { doc: syncAutoStepInstructions({ ...doc, steps }), newStep };
 }
+
+export function validateBuilderDoc(doc) {
+  if (!doc) return [];
+  const diags = [];
+  const steps = Array.isArray(doc.steps) ? doc.steps : [];
+  if (steps.length === 0) {
+    diags.push({ severity: "error", path: "steps", message: "Workflow must have at least one step." });
+  }
+  const declaredVars = new Set(doc.workspace?.variables || []);
+  const ids = new Set();
+  const isDash = doc.orchestration === "dashboard";
+
+  for (const s of steps) {
+    if (!s?.id || !String(s.id).trim()) {
+      diags.push({ severity: "error", path: "steps", message: "A step is missing an id." });
+      continue;
+    }
+    if (ids.has(s.id)) {
+      diags.push({ severity: "error", path: `steps.${s.id}`, message: `Duplicate step id "${s.id}".` });
+    }
+    ids.add(s.id);
+    if (!s.uses) {
+      if (!String(s.instructions || "").trim()) {
+        diags.push({
+          severity: "warning",
+          path: `steps.${s.id}.instructions`,
+          message: `Step "${s.name || s.id}" has empty instructions.`,
+        });
+      }
+      if (
+        isDash &&
+        (!s.executor?.agent ||
+          s.executor.agent === "orchestrator" ||
+          !s.executor?.model ||
+          s.executor.model === "orchestrator")
+      ) {
+        diags.push({
+          severity: "warning",
+          path: `steps.${s.id}.executor`,
+          message: `Dashboard mode: "${s.name || s.id}" should specify explicit agent and model.`,
+        });
+      }
+    }
+    if (s.execution?.mode === "for_each" && !String(s.execution.items || "").trim()) {
+      diags.push({
+        severity: "error",
+        path: `steps.${s.id}.execution.items`,
+        message: `Step "${s.name || s.id}" uses for_each without an items source.`,
+      });
+    }
+    for (const art of [...(s.inputs || []), ...(s.outputs || [])]) {
+      const m = String(art?.name || "").match(/\{([a-zA-Z0-9_]+)\}/g) || [];
+      for (const tok of m) {
+        const vn = tok.slice(1, -1);
+        if (!declaredVars.has(vn)) {
+          diags.push({
+            severity: "warning",
+            path: `steps.${s.id}`,
+            message: `Undeclared variable {${vn}} in "${art.name}" (step "${s.name || s.id}").`,
+          });
+        }
+      }
+    }
+    for (const fe of asArray(s.transitions?.on_fail)) {
+      if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto) && !(fe.bounds?.max >= 1)) {
+        diags.push({
+          severity: "error",
+          path: `steps.${s.id}.transitions.on_fail`,
+          message: `Step "${s.name || s.id}": retry loop to "${fe.goto}" requires bounds.max >= 1.`,
+        });
+      }
+    }
+  }
+
+  for (const s of steps) {
+    if (!s?.id) continue;
+    for (const pe of asArray(s.transitions?.on_pass)) {
+      if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto) && !ids.has(pe.goto)) {
+        diags.push({
+          severity: "error",
+          path: `steps.${s.id}.transitions.on_pass`,
+          message: `Step "${s.name || s.id}" references unknown on_pass target "${pe.goto}".`,
+        });
+      }
+      if (Array.isArray(pe?.parallel)) {
+        for (const t of pe.parallel) {
+          if (!BUILDER_TERMINAL_STATES.has(t) && !ids.has(t)) {
+            diags.push({
+              severity: "error",
+              path: `steps.${s.id}.transitions.on_pass`,
+              message: `Step "${s.name || s.id}" references unknown parallel target "${t}".`,
+            });
+          }
+        }
+      }
+    }
+    for (const fe of asArray(s.transitions?.on_fail)) {
+      if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto) && !ids.has(fe.goto)) {
+        diags.push({
+          severity: "error",
+          path: `steps.${s.id}.transitions.on_fail`,
+          message: `Step "${s.name || s.id}" references unknown on_fail target "${fe.goto}".`,
+        });
+      }
+    }
+  }
+
+  return diags;
+}
