@@ -49,6 +49,7 @@ import {
   deleteStepAndRewire,
   insertStepAndRewire,
   validateBuilderDoc,
+  buildBuilderRenderTree,
 } from "../shared/builder-core";
 import type { WorkflowPanelParams } from "./canvas";
 import {
@@ -145,6 +146,7 @@ export function WorkflowBuilderCore({
   const [dirty, setDirty] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string | undefined>(undefined);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [forkFilter, setForkFilter] = useState<Record<string, "all" | number>>({});
   const [confirmDeleteStepId, setConfirmDeleteStepId] = useState<string | null>(null);
   const [newVarName, setNewVarName] = useState("");
   const [filePickerOpen, setFilePickerOpen] = useState(false);
@@ -622,6 +624,21 @@ export function WorkflowBuilderCore({
 
   // Precompute true-bypass skips, retry loops, lane routing, parallel peers, and incoming edges via shared core
   const gutterInfo = useMemo(() => computeBuilderGraph(doc?.steps ?? []), [doc?.steps]);
+  const renderTree = useMemo(() => buildBuilderRenderTree(doc), [doc]);
+  const branchRailColors = useMemo(
+    () => [
+      theme.colors.accent,
+      theme.colors.statusSuccess,
+      theme.colors.statusWarning,
+      theme.colors.statusDanger,
+    ],
+    [
+      theme.colors.accent,
+      theme.colors.statusSuccess,
+      theme.colors.statusWarning,
+      theme.colors.statusDanger,
+    ],
+  );
 
   const currentProviderObj = providers.find((p) => p.id === selectedProvider);
   const providerAgents = currentProviderObj?.agents ?? [];
@@ -1376,8 +1393,16 @@ export function WorkflowBuilderCore({
             </View>
           </View>
 
-          {/* Step List with Left Skip Gutter (sky-blue / accent) & Right Retry Gutter (crimson / danger) */}
-          {doc.steps.map((step, idx) => {
+          {/* Step List with Fork/Join grouping (1 + 2-column when collapsed) & Left Skip / Right Retry Gutters */}
+          {(() => {
+            const renderStepCard = (
+              step: WorkflowStep,
+              idx: number,
+              opts?: { inFork?: boolean; isTwoColCard?: boolean; hideBottomConnector?: boolean },
+            ) => {
+            const inFork = Boolean(opts?.inFork);
+            const isTwoColCard = Boolean(opts?.isTwoColCard);
+            const hideBottomConnector = Boolean(opts?.hideBottomConnector);
             const expanded = Boolean(expandedSteps[step.id]);
             const skipNotes = gutterInfo.bypassByStep.get(step.id) ?? [];
             const retryNotes = gutterInfo.retryByStep.get(step.id) ?? [];
@@ -1457,7 +1482,7 @@ export function WorkflowBuilderCore({
               >
                 <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
                   {/* Left True-Bypass Skip Gutter (dashed sky-blue lane arrows on wide layouts) */}
-                  {!compact && gutterInfo.skipLanes.length > 0 && (
+                  {!compact && !inFork && gutterInfo.skipLanes.length > 0 && (
                     <View
                       style={{
                         width: gutterInfo.skipLanes.length * 16 + 10,
@@ -1568,10 +1593,10 @@ export function WorkflowBuilderCore({
                         flexDirection: "row",
                         alignItems: "center",
                         justifyContent: "space-between",
-                        paddingHorizontal: 12,
-                        paddingVertical: 10,
+                        paddingHorizontal: isTwoColCard ? 9 : 12,
+                        paddingVertical: isTwoColCard ? 8 : 10,
                         backgroundColor: theme.colors.surface2,
-                        gap: 8,
+                        gap: isTwoColCard ? 6 : 8,
                       }}
                     >
                       <View style={{ flex: 1, gap: 2 }}>
@@ -1646,7 +1671,7 @@ export function WorkflowBuilderCore({
                       </View>
 
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                        {idx > 0 && (
+                        {!isTwoColCard && idx > 0 && (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel="Move step up"
@@ -1663,7 +1688,7 @@ export function WorkflowBuilderCore({
                             <Icon name="ArrowUp" size={14} color={theme.colors.foregroundMuted} />
                           </Pressable>
                         )}
-                        {idx < doc.steps.length - 1 && (
+                        {!isTwoColCard && idx < doc.steps.length - 1 && (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel="Move step down"
@@ -3976,7 +4001,7 @@ export function WorkflowBuilderCore({
                   </View>
 
                   {/* Right Crimson Retry Loop Gutter (dashed lane arrows on wide layouts) */}
-                  {!compact && gutterInfo.retryLanes.length > 0 && (
+                  {!compact && !inFork && gutterInfo.retryLanes.length > 0 && (
                     <View
                       style={{
                         width: gutterInfo.retryLanes.length * 16 + 10,
@@ -4096,7 +4121,7 @@ export function WorkflowBuilderCore({
                 </View>
 
                 {/* Between-step connector arrow with centered + button (matches Web & Herdr) */}
-                {idx < doc.steps.length - 1 && (
+                {!hideBottomConnector && idx < doc.steps.length - 1 && (
                   <View style={{ alignItems: "center", paddingVertical: 2 }}>
                     <View
                       style={{
@@ -4155,7 +4180,481 @@ export function WorkflowBuilderCore({
                 )}
               </View>
             );
-          })}
+            };
+
+            return renderTree.items.map((item, itemIdx) => {
+              const nextItem = renderTree.items[itemIdx + 1] ?? null;
+              if (item.type === "step") {
+                const step = doc.steps[item.stepIndex];
+                if (!step) return null;
+                const nextIsForkFromHere =
+                  nextItem?.type === "fork" && nextItem.sourceStepId === step.id;
+                return (
+                  <View key={`tree-step-${step.id}-${item.stepIndex}`} style={{ gap: 4 }}>
+                    {item.joinBanner ? (
+                      <View style={{ alignItems: "center", paddingVertical: 2 }}>
+                        <View
+                          style={{
+                            width: 2,
+                            height: 10,
+                            backgroundColor: theme.colors.border,
+                          }}
+                        />
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 6,
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 999,
+                            borderWidth: 1,
+                            borderColor: theme.colors.accent,
+                            backgroundColor: theme.colors.surface1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "700",
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {`⑃ Join (${item.joinBanner.joinMode})`}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {item.joinBanner.fromStepNames.join(" + ")}
+                          </Text>
+                        </View>
+                        <View
+                          style={{
+                            width: 2,
+                            height: 10,
+                            backgroundColor: theme.colors.border,
+                          }}
+                        />
+                      </View>
+                    ) : null}
+                    {renderStepCard(step, item.stepIndex, {
+                      hideBottomConnector: nextIsForkFromHere || itemIdx === renderTree.items.length - 1,
+                    })}
+                    {nextIsForkFromHere ? (
+                      <View style={{ alignItems: "center" }}>
+                        <View
+                          style={{
+                            width: 2,
+                            height: 12,
+                            backgroundColor: theme.colors.border,
+                          }}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              }
+
+              // Fork Container Block (1 + 2-column when collapsed on non-compact viewports)
+              const rawFilter = forkFilter[item.id];
+              const activeFilter: "all" | number =
+                typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
+                  ? rawFilter
+                  : "all";
+              const anyExpanded = item.branches.some((br) =>
+                br.stepIds.some((sid) => Boolean(expandedSteps[sid])),
+              );
+              const isTwoCol =
+                !compact && activeFilter === "all" && !anyExpanded && item.branches.length >= 2;
+              const visibleBranches =
+                activeFilter === "all"
+                  ? item.branches
+                  : [item.branches[activeFilter]].filter(Boolean);
+
+              return (
+                <View
+                  key={`tree-fork-${item.id}`}
+                  style={{
+                    borderRadius: 12,
+                    borderWidth: 1.5,
+                    borderStyle: "dashed",
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    padding: compact ? 8 : 10,
+                    gap: 8,
+                  }}
+                >
+                  {/* Fork Header */}
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 2,
+                          borderRadius: 999,
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: theme.colors.accent,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: "700",
+                            color: theme.colors.accent,
+                          }}
+                        >
+                          {item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"}
+                        </Text>
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 11, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+                      >
+                        {`from ${item.sourceStepName} · ${item.branches.length} branches`}
+                      </Text>
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        color: theme.colors.foregroundMuted,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {isTwoCol ? "2-col overview · tap step to edit" : "1-col editing"}
+                    </Text>
+                  </View>
+
+                  {/* Branch Filter Tabs */}
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setForkFilter((prev) => ({ ...prev, [item.id]: "all" }))}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 7,
+                        borderWidth: 1,
+                        borderColor:
+                          activeFilter === "all" ? theme.colors.accent : theme.colors.border,
+                        backgroundColor:
+                          activeFilter === "all" ? theme.colors.accent : theme.colors.surface1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "700",
+                          color:
+                            activeFilter === "all"
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                        }}
+                      >
+                        {`All (${item.totalStepCount})`}
+                      </Text>
+                    </Pressable>
+                    {item.branches.map((br) => {
+                      const railColor = branchRailColors[br.index % branchRailColors.length];
+                      const isSelTab = activeFilter === br.index;
+                      return (
+                        <Pressable
+                          key={`ftab-${item.id}-${br.index}`}
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setForkFilter((prev) => ({ ...prev, [item.id]: br.index }))
+                          }
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 7,
+                            borderWidth: 1,
+                            borderColor: isSelTab ? railColor : theme.colors.border,
+                            backgroundColor: isSelTab ? railColor : theme.colors.surface1,
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 4,
+                              backgroundColor: isSelTab
+                                ? theme.colors.accentForeground
+                                : railColor,
+                            }}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "700",
+                              color: isSelTab
+                                ? theme.colors.accentForeground
+                                : theme.colors.foreground,
+                            }}
+                          >
+                            {`${br.label} (${br.stepIds.length})`}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {/* Branch Columns (2-col when collapsed on desktop/tablet, 1-col when editing or mobile) */}
+                  <View
+                    style={
+                      isTwoCol
+                        ? { flexDirection: "row", alignItems: "flex-start", gap: 8 }
+                        : { gap: 10 }
+                    }
+                  >
+                    {visibleBranches.map((br) => {
+                      const railColor = branchRailColors[br.index % branchRailColors.length];
+                      return (
+                        <View
+                          key={`fcol-${item.id}-${br.index}`}
+                          style={{
+                            ...(isTwoCol ? { flex: 1, minWidth: 0 } : {}),
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            borderLeftWidth: 3.5,
+                            borderLeftColor: railColor,
+                            backgroundColor: theme.colors.surface1,
+                            padding: 8,
+                            gap: 6,
+                          }}
+                        >
+                          {/* Branch Header */}
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                            }}
+                          >
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: "800",
+                                  color: railColor,
+                                }}
+                              >
+                                {`BRANCH ${br.index + 1}`}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "700",
+                                  color: theme.colors.foreground,
+                                  flex: 1,
+                                }}
+                              >
+                                {br.label}
+                              </Text>
+                            </View>
+                            {br.condition ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontSize: 10,
+                                  color: theme.colors.foregroundMuted,
+                                  fontFamily: "monospace",
+                                  maxWidth: 120,
+                                }}
+                              >
+                                {br.condition}
+                              </Text>
+                            ) : null}
+                          </View>
+
+                          {/* Branch Steps */}
+                          {br.isDirectBypass ? (
+                            <View
+                              style={{
+                                padding: 8,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderStyle: "dashed",
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                gap: 2,
+                              }}
+                            >
+                              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                                {`↳ Direct to ${br.exitTargetName}`}
+                              </Text>
+                              {br.condition ? (
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    color: theme.colors.foregroundMuted,
+                                    fontFamily: "monospace",
+                                  }}
+                                >
+                                  {`when: ${br.condition}`}
+                                </Text>
+                              ) : null}
+                            </View>
+                          ) : (
+                            <View style={{ gap: 4 }}>
+                              {br.stepIndices.map((sIdx, pos) => {
+                                const st = doc.steps[sIdx];
+                                if (!st) return null;
+                                return (
+                                  <View key={`fstep-${item.id}-${br.index}-${st.id}`}>
+                                    {renderStepCard(st, sIdx, {
+                                      inFork: true,
+                                      isTwoColCard: isTwoCol,
+                                      hideBottomConnector: true,
+                                    })}
+                                    {pos < br.stepIndices.length - 1 ? (
+                                      isTwoCol ? (
+                                        <View style={{ alignItems: "center", paddingVertical: 1 }}>
+                                          <View
+                                            style={{
+                                              width: 2,
+                                              height: 7,
+                                              backgroundColor: railColor,
+                                            }}
+                                          />
+                                          <Text
+                                            style={{
+                                              fontSize: 8,
+                                              lineHeight: 8,
+                                              color: railColor,
+                                            }}
+                                          >
+                                            ▼
+                                          </Text>
+                                        </View>
+                                      ) : (
+                                        <View style={{ alignItems: "center", paddingVertical: 2 }}>
+                                          <View
+                                            style={{
+                                              width: 2,
+                                              height: 8,
+                                              backgroundColor: theme.colors.border,
+                                            }}
+                                          />
+                                          <Pressable
+                                            accessibilityRole="button"
+                                            accessibilityLabel="Insert step in branch"
+                                            onPress={() => {
+                                              const inserted = insertStepAndRewire(doc, sIdx);
+                                              updateDoc(() => inserted.doc);
+                                              setExpandedSteps((prev) => ({
+                                                ...prev,
+                                                [inserted.newStep.id]: true,
+                                              }));
+                                            }}
+                                            style={{
+                                              width: 20,
+                                              height: 20,
+                                              borderRadius: 10,
+                                              borderWidth: 1,
+                                              borderColor: theme.colors.border,
+                                              backgroundColor: theme.colors.surface0,
+                                              alignItems: "center",
+                                              justifyContent: "center",
+                                            }}
+                                          >
+                                            <Text
+                                              style={{
+                                                fontSize: 12,
+                                                fontWeight: "700",
+                                                lineHeight: 14,
+                                                color: theme.colors.foregroundMuted,
+                                              }}
+                                            >
+                                              +
+                                            </Text>
+                                          </Pressable>
+                                          <View
+                                            style={{
+                                              width: 2,
+                                              height: 6,
+                                              backgroundColor: theme.colors.border,
+                                            }}
+                                          />
+                                          <Text
+                                            style={{
+                                              fontSize: 8,
+                                              lineHeight: 8,
+                                              color: theme.colors.foregroundMuted,
+                                            }}
+                                          >
+                                            ▼
+                                          </Text>
+                                        </View>
+                                      )
+                                    ) : null}
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          )}
+
+                          {/* Branch Exit Pill */}
+                          <View style={{ alignItems: "flex-end", paddingTop: 2 }}>
+                            <View
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 2,
+                                borderRadius: 999,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  color: theme.colors.foregroundMuted,
+                                  fontFamily: "monospace",
+                                }}
+                              >
+                                {item.joinStepId
+                                  ? `↳ Join: ${item.joinStepName || item.joinStepId}`
+                                  : `↳ ${br.exitTargetName || "END"}`}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              );
+            });
+          })()}
 
           {doc.steps.length > 0 && (
             <View style={{ alignItems: "center", paddingTop: 4 }}>

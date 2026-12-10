@@ -2106,7 +2106,303 @@
         return diags;
       }
 
-      return { slugifyId, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION };
+      /**
+       * Compute a structured render tree for the Visual Builder so parallel & conditional
+       * branches are grouped cleanly into Fork -> Branches -> Join blocks while guaranteeing
+       * every step in doc.steps appears exactly once (zero drops, zero duplicates).
+       */
+      function buildBuilderRenderTree(doc) {
+        const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+        const stepById = new Map();
+        const indexById = new Map();
+        steps.forEach((s, idx) => {
+          if (s && s.id && !stepById.has(s.id)) {
+            stepById.set(s.id, s);
+            indexById.set(s.id, idx);
+          }
+        });
+
+        const getStepLabel = (id) => {
+          const s = stepById.get(id);
+          return s?.name || humanizeIdentifier(id);
+        };
+
+        // Extract ordered forward non-terminal branch specs from a step's on_pass
+        const getForwardBranchSpecs = (step) => {
+          if (!step?.id) return { kind: "linear", specs: [] };
+          const srcIdx = indexById.get(step.id) ?? -1;
+          const specs = [];
+          const seen = new Set();
+          let hasParallel = false;
+          let hasConditional = false;
+
+          for (const pe of asArray(step.transitions?.on_pass)) {
+            if (!pe || typeof pe !== "object") continue;
+            if (Array.isArray(pe.parallel) && pe.parallel.length > 0) {
+              if (pe.parallel.length >= 2) hasParallel = true;
+              for (const t of pe.parallel) {
+                if (!t || BUILDER_TERMINAL_STATES.has(t) || !stepById.has(t)) continue;
+                if ((indexById.get(t) ?? -1) <= srcIdx) continue;
+                if (seen.has(t)) continue;
+                seen.add(t);
+                specs.push({ target: t, condition: String(pe.when || "").trim() });
+              }
+            } else if (pe.goto) {
+              const t = pe.goto;
+              if (pe.when) hasConditional = true;
+              if (BUILDER_TERMINAL_STATES.has(t) || !stepById.has(t)) continue;
+              if ((indexById.get(t) ?? -1) <= srcIdx) continue;
+              if (seen.has(t)) continue;
+              seen.add(t);
+              specs.push({
+                target: t,
+                condition: String(pe.when || (pe.default ? "default" : "")).trim(),
+              });
+            }
+          }
+
+          const kind = hasParallel ? "parallel" : hasConditional || specs.length >= 2 ? "conditional" : "linear";
+          return { kind, specs };
+        };
+
+        // Build forward DAG adjacency (on_pass forward edges + fallback trigger.from forward edges)
+        const forwardAdj = new Map();
+        for (const s of steps) {
+          if (!s?.id) continue;
+          const { specs } = getForwardBranchSpecs(s);
+          forwardAdj.set(
+            s.id,
+            specs.map((sp) => sp.target),
+          );
+        }
+        for (const s of steps) {
+          if (!s?.id) continue;
+          const sIdx = indexById.get(s.id) ?? -1;
+          if (s.trigger?.type === "after_step" && Array.isArray(s.trigger.from)) {
+            for (const prevId of s.trigger.from) {
+              if (!stepById.has(prevId)) continue;
+              const pIdx = indexById.get(prevId) ?? -1;
+              if (pIdx >= sIdx) continue;
+              const list = forwardAdj.get(prevId) || [];
+              if (!list.includes(s.id)) {
+                list.push(s.id);
+                forwardAdj.set(prevId, list);
+              }
+            }
+          }
+        }
+
+        const reachCache = new Map();
+        const computeReachable = (startId) => {
+          if (reachCache.has(startId)) return reachCache.get(startId);
+          const vis = new Set();
+          const queue = [startId];
+          while (queue.length > 0) {
+            const cur = queue.shift();
+            if (!cur || vis.has(cur) || !stepById.has(cur)) continue;
+            vis.add(cur);
+            for (const nxt of forwardAdj.get(cur) || []) {
+              if (!vis.has(nxt)) queue.push(nxt);
+            }
+          }
+          reachCache.set(startId, vis);
+          return vis;
+        };
+
+        const findMergeStepId = (roots) => {
+          const reachSets = roots.map((r) => computeReachable(r));
+          const counts = new Map();
+          for (const set of reachSets) {
+            for (const id of set) {
+              counts.set(id, (counts.get(id) || 0) + 1);
+            }
+          }
+          const candidates = [];
+          for (const [id, cnt] of counts.entries()) {
+            if (cnt >= 2) candidates.push(id);
+          }
+          if (candidates.length === 0) return null;
+
+          // Earliest merge node: not strictly reachable from any other candidate
+          const earliest = candidates.filter((cand) => {
+            for (const other of candidates) {
+              if (other === cand) continue;
+              if (computeReachable(other).has(cand)) return false;
+            }
+            return true;
+          });
+          const pool = earliest.length > 0 ? earliest : candidates;
+          pool.sort((a, b) => (indexById.get(a) ?? 0) - (indexById.get(b) ?? 0));
+          return pool[0] || null;
+        };
+
+        const collectBranchSteps = (rootId, stopAtId, blockedSet) => {
+          const collected = [];
+          const localVisited = new Set();
+          const queue = [rootId];
+          while (queue.length > 0) {
+            const cur = queue.shift();
+            if (!cur || cur === stopAtId || blockedSet.has(cur) || localVisited.has(cur)) continue;
+            if (!stepById.has(cur)) continue;
+            localVisited.add(cur);
+            collected.push(cur);
+            const nexts = forwardAdj.get(cur) || [];
+            for (const nxt of nexts) {
+              if (nxt !== stopAtId && !blockedSet.has(nxt) && !localVisited.has(nxt)) {
+                queue.push(nxt);
+              }
+            }
+          }
+          collected.sort((a, b) => (indexById.get(a) ?? 0) - (indexById.get(b) ?? 0));
+          return collected;
+        };
+
+        const getStepExitTarget = (stepId, fallbackTarget) => {
+          const s = stepById.get(stepId);
+          if (!s) return fallbackTarget || "END";
+          for (const pe of asArray(s.transitions?.on_pass)) {
+            if (pe?.goto) return pe.goto;
+            if (Array.isArray(pe?.parallel) && pe.parallel.length > 0) return pe.parallel[0];
+          }
+          return fallbackTarget || "END";
+        };
+
+        const items = [];
+        const emitted = new Set();
+        const pendingJoinBanners = new Map();
+
+        const emitStep = (stepId) => {
+          if (!stepId || emitted.has(stepId) || !stepById.has(stepId)) return;
+          emitted.add(stepId);
+          const step = stepById.get(stepId);
+          const stepIndex = indexById.get(stepId);
+          const joinBanner = pendingJoinBanners.get(stepId) || null;
+          if (joinBanner) pendingJoinBanners.delete(stepId);
+
+          items.push({
+            type: "step",
+            stepId,
+            stepIndex,
+            joinBanner,
+          });
+
+          const { kind, specs } = getForwardBranchSpecs(step);
+          const unemittedSpecs = specs.filter((sp) => !emitted.has(sp.target));
+          if (specs.length >= 2 && unemittedSpecs.length >= 1) {
+            const roots = specs.map((sp) => sp.target);
+            const joinStepId = findMergeStepId(roots);
+
+            // Reserve other branch roots & their exclusive subtrees so branches don't steal each other's steps
+            const branches = [];
+            const claimedByFork = new Set(emitted);
+            if (joinStepId) claimedByFork.add(joinStepId);
+
+            // Compute nodes reachable from each branch (excluding joinStepId and downstream of joinStepId)
+            const joinDownstream = joinStepId ? computeReachable(joinStepId) : new Set();
+
+            specs.forEach((sp, bIdx) => {
+              if (sp.target === joinStepId) {
+                branches.push({
+                  id: `${stepId}_b${bIdx}`,
+                  index: bIdx,
+                  label: sp.condition ? `Skip (${sp.condition})` : `Direct → ${getStepLabel(joinStepId)}`,
+                  condition: sp.condition,
+                  rootTargetId: sp.target,
+                  stepIds: [],
+                  stepIndices: [],
+                  exitTarget: joinStepId,
+                  exitTargetName: getStepLabel(joinStepId),
+                  isDirectBypass: true,
+                });
+                return;
+              }
+              const blocked = new Set(claimedByFork);
+              for (const d of joinDownstream) blocked.add(d);
+              // Prevent stealing another branch's root
+              for (let j = 0; j < specs.length; j++) {
+                if (j !== bIdx && specs[j].target !== joinStepId) {
+                  blocked.add(specs[j].target);
+                }
+              }
+              const branchStepIds = collectBranchSteps(sp.target, joinStepId, blocked);
+              for (const bid of branchStepIds) {
+                claimedByFork.add(bid);
+                emitted.add(bid);
+              }
+              const lastId = branchStepIds.length > 0 ? branchStepIds[branchStepIds.length - 1] : sp.target;
+              const exitTarget = joinStepId || getStepExitTarget(lastId, "END");
+              const exitTargetName = BUILDER_TERMINAL_STATES.has(exitTarget)
+                ? exitTarget
+                : getStepLabel(exitTarget);
+
+              branches.push({
+                id: `${stepId}_b${bIdx}`,
+                index: bIdx,
+                label:
+                  branchStepIds.length > 0
+                    ? getStepLabel(branchStepIds[0])
+                    : sp.condition || getStepLabel(sp.target),
+                condition: sp.condition,
+                rootTargetId: sp.target,
+                stepIds: branchStepIds,
+                stepIndices: branchStepIds.map((id) => indexById.get(id)),
+                exitTarget,
+                exitTargetName,
+                isDirectBypass: branchStepIds.length === 0,
+              });
+            });
+
+            const totalStepCount = branches.reduce((acc, b) => acc + b.stepIds.length, 0);
+            if (totalStepCount > 0) {
+              const joinStep = joinStepId ? stepById.get(joinStepId) : null;
+              const joinMode = joinStep?.trigger?.join || (kind === "parallel" ? "all" : "any");
+              const fromStepIds = branches.map((b) =>
+                b.stepIds.length > 0 ? b.stepIds[b.stepIds.length - 1] : stepId,
+              );
+              const fromStepNames = fromStepIds.map((id) => getStepLabel(id));
+
+              items.push({
+                type: "fork",
+                id: `fork_${stepId}`,
+                kind: kind === "parallel" ? "parallel" : "conditional",
+                sourceStepId: stepId,
+                sourceStepName: getStepLabel(stepId),
+                joinStepId: joinStepId || null,
+                joinStepName: joinStepId ? getStepLabel(joinStepId) : null,
+                joinMode,
+                totalStepCount,
+                branches,
+              });
+
+              if (joinStepId && !emitted.has(joinStepId)) {
+                pendingJoinBanners.set(joinStepId, {
+                  fromStepIds,
+                  fromStepNames,
+                  joinMode,
+                  forkKind: kind === "parallel" ? "parallel" : "conditional",
+                });
+                emitStep(joinStepId);
+              }
+            }
+          }
+        };
+
+        for (const s of steps) {
+          if (!s?.id || emitted.has(s.id)) continue;
+          emitStep(s.id);
+        }
+
+        // Fallback for any malformed steps without valid ids
+        steps.forEach((s, idx) => {
+          if (!s?.id) {
+            items.push({ type: "step", stepId: `__idx_${idx}`, stepIndex: idx, joinBanner: null });
+          }
+        });
+
+        return { items };
+      }
+
+      return { slugifyId, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION };
     })();
     // === END CORE: builder-core.js ===
 
@@ -5785,7 +6081,8 @@ steps:
       flowLayout: null,
       zoom: 1.0,
       selectedStepId: null,
-      expandedBuilderSteps: new Set(['implement']),
+      expandedBuilderSteps: new Set(),
+      builderForkFilter: {},
       viewMode: 'english',
       diagramEngine: 'mermaid',
       diagramType: 'flow',
@@ -10418,6 +10715,16 @@ steps:
       });
 
       const { getBypassSkippedIds: vbGetBypassSkippedIds } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
+      const twoColStepIds = new Set();
+      el.vbStepsList.querySelectorAll('[data-vb-two-col="true"] [data-vb-step-id]').forEach((node) => {
+        if (node.dataset?.vbStepId) twoColStepIds.add(node.dataset.vbStepId);
+      });
+      const forkSourceIds = new Set();
+      el.vbStepsList.querySelectorAll('[data-vb-fork-source]').forEach((node) => {
+        if (node.dataset?.vbForkSource) forkSourceIds.add(node.dataset.vbForkSource);
+      });
+      const hasTwoColFork = twoColStepIds.size > 0;
+
       const upwardLoops = [];
       const forwardSkips = [];
       steps.forEach((step, srcIdx) => {
@@ -10429,6 +10736,7 @@ steps:
             if (!edge || !edge.goto || TERMINAL_STATES.has(edge.goto)) return;
             const dstIdx = stepIndexMap.get(edge.goto);
             if (typeof dstIdx === 'number' && dstIdx <= srcIdx) {
+              if (twoColStepIds.has(step.id) && twoColStepIds.has(edge.goto)) return;
               upwardLoops.push({
                 srcId: step.id,
                 dstId: edge.goto,
@@ -10440,6 +10748,7 @@ steps:
                 label: edge.when ? humanizeCondition(edge.when) : '',
               });
             } else if (kind === 'pass' && typeof dstIdx === 'number' && vbGetBypassSkippedIds(step.id, edge.goto).length > 0) {
+              if (forkSourceIds.has(step.id) || twoColStepIds.has(step.id)) return;
               forwardSkips.push({
                 srcId: step.id,
                 dstId: edge.goto,
@@ -10455,7 +10764,7 @@ steps:
         collectLoops(step.transitions.on_pass, 'pass');
       });
 
-      const CARD_MAX_W = 500;
+      const CARD_MAX_W = hasTwoColFork ? 680 : 500;
       if (upwardLoops.length === 0 && forwardSkips.length === 0) {
         svg.innerHTML = '';
         el.vbStepsList.style.paddingRight = '0px';
@@ -10753,10 +11062,16 @@ steps:
 
       const parallelPeersMap = getParallelPeersMap(doc);
       const { labelByStep: vbStepLabels } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
-      let html = renderInsertDividerButton(0, 'Add First Step');
+      const BRANCH_PALETTE = [
+        { rail: '#6366f1', soft: 'rgba(99, 102, 241, 0.12)', text: '#6366f1' },
+        { rail: '#10b981', soft: 'rgba(16, 185, 129, 0.12)', text: '#10b981' },
+        { rail: '#f59e0b', soft: 'rgba(245, 158, 11, 0.14)', text: '#d97706' },
+        { rail: '#ec4899', soft: 'rgba(236, 72, 153, 0.12)', text: '#db2777' },
+      ];
 
-      steps.forEach((step, idx) => {
-        if (!step || typeof step !== 'object') return;
+      const renderStepCardHtml = (step, idx, { compact = false } = {}) => {
+        if (!step || typeof step !== 'object') return '';
+        let cardHtml = '';
         const isExpanded = state.expandedBuilderSteps.has(step.id);
         const parallelPeers = parallelPeersMap.get(step.id) || new Set();
         const failList = step.transitions?.on_fail
@@ -11187,37 +11502,41 @@ steps:
         const hasRetryIncoming = retryInjectInputs.length > 0 || (incomingTransitionsMap.get(step.id) || []).some((d) => d.kind === 'fail');
         const stepStaleReasons = isSubworkflow ? [] : getPromptStaleReasons(step, doc);
 
-        html += `
+        cardHtml += `
           <div data-vb-step-id="${escapeHtml(step.id)}" class="vb-step-item ${state.selectedStepId === step.id ? 'active-step' : ''} overflow-hidden">
-            <div class="vb-step-header px-3.5 py-3 flex items-center justify-between gap-2" style="background-color: var(--panel);">
-              <button type="button" data-toggle-step="${escapeHtml(step.id)}" class="vb-step-toggle flex items-center gap-3 min-w-0 flex-1 text-left">
+            <div class="vb-step-header ${compact ? 'px-2.5 py-2' : 'px-3.5 py-3'} flex items-center justify-between gap-2" style="background-color: var(--panel);">
+              <button type="button" data-toggle-step="${escapeHtml(step.id)}" class="vb-step-toggle flex items-center gap-2 min-w-0 flex-1 text-left">
                 <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="text-[13.5px] font-bold tracking-[-0.015em] truncate" style="color: var(--ink);">${escapeHtml(step.name || humanizeIdentifier(step.id))}</span>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span class="${compact ? 'text-[12.5px]' : 'text-[13.5px]'} font-bold tracking-[-0.015em] truncate" style="color: var(--ink);">${escapeHtml(step.name || humanizeIdentifier(step.id))}</span>
                     ${
                       isSubworkflow
-                        ? `<span class="px-2 py-0.5 rounded-[6px] font-mono text-[10.5px] font-semibold max-w-full truncate" style="background-color: var(--action-soft); color: var(--action);">Sub-workflow</span>`
-                        : `<span class="px-2 py-0.5 rounded-[6px] font-mono text-[10.5px] font-semibold max-w-full truncate ${effortBadgeClass}">${escapeHtml(humanizeAgentName(step.executor?.agent || step.executor?.role || 'agent'))} · ${escapeHtml(effortVal)}</span>`
+                        ? `<span class="px-1.5 py-0.5 rounded-[6px] font-mono text-[10px] font-semibold max-w-full truncate" style="background-color: var(--action-soft); color: var(--action);">Sub-workflow</span>`
+                        : `<span class="px-1.5 py-0.5 rounded-[6px] font-mono text-[10px] font-semibold max-w-full truncate ${effortBadgeClass}">${escapeHtml(humanizeAgentName(step.executor?.agent || step.executor?.role || 'agent'))} · ${escapeHtml(effortVal)}</span>`
                     }
-                    ${isForEach ? `<span class="px-2 py-0.5 rounded-full font-mono text-[10.5px] font-semibold whitespace-nowrap" style="background-color: var(--action-soft); color: var(--action);">⚡ for_each</span>` : ''}
-                    ${parallelPeers.size > 0 ? `<span class="px-2 py-0.5 rounded-full font-mono text-[10.5px] font-semibold whitespace-nowrap" style="background-color: var(--action-soft); color: var(--action);" title="Runs in parallel at the same level as ${escapeHtml(Array.from(parallelPeers).join(', '))}">∥ Parallel</span>` : ''}
-                    ${loopCount > 0 ? `<span class="px-2 py-0.5 rounded-full font-mono text-[10.5px] font-semibold whitespace-nowrap" style="background-color: var(--danger-soft); color: var(--danger-text);">↺ ${loopCount} loop</span>` : ''}
+                    ${isForEach ? `<span class="px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold whitespace-nowrap" style="background-color: var(--action-soft); color: var(--action);">⚡ for_each</span>` : ''}
+                    ${!compact && parallelPeers.size > 0 ? `<span class="px-2 py-0.5 rounded-full font-mono text-[10.5px] font-semibold whitespace-nowrap" style="background-color: var(--action-soft); color: var(--action);" title="Runs in parallel at the same level as ${escapeHtml(Array.from(parallelPeers).join(', '))}">∥ Parallel</span>` : ''}
+                    ${loopCount > 0 ? `<span class="px-1.5 py-0.5 rounded-full font-mono text-[10px] font-semibold whitespace-nowrap" style="background-color: var(--danger-soft); color: var(--danger-text);">↺ ${loopCount} loop</span>` : ''}
                   </div>
-                  <div class="text-[11.5px] truncate mt-0.5" style="color: var(--muted);">
+                  <div class="${compact ? 'text-[10.5px]' : 'text-[11.5px]'} truncate mt-0.5" style="color: var(--muted);">
                     <span>In: ${escapeHtml(reqInputNames.join(', ') || 'None')}</span>
                   </div>
                 </div>
               </button>
 
               <div class="flex items-center gap-0.5 shrink-0" style="color: var(--muted);">
-                <button type="button" data-step-idx="${idx}" data-move="-1" ${idx === 0 ? 'disabled' : ''} class="vb-move-btn px-1.5 py-1 rounded-[6px] text-xs hover:opacity-100 disabled:opacity-25" title="Move up">↑</button>
-                <button type="button" data-step-idx="${idx}" data-move="1" ${idx === steps.length - 1 ? 'disabled' : ''} class="vb-move-btn px-1.5 py-1 rounded-[6px] text-xs hover:opacity-100 disabled:opacity-25" title="Move down">↓</button>
-                <button type="button" data-step-idx="${idx}" ${steps.length <= 1 ? 'disabled' : ''} class="vb-del-step p-1.5 rounded-[6px] ${steps.length <= 1 ? 'opacity-20 cursor-not-allowed' : 'hover:text-red-500'}" title="${steps.length <= 1 ? 'Workflow must keep at least 1 step' : 'Delete step'}">
-                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                  </svg>
-                </button>
-                <button type="button" data-toggle-step="${escapeHtml(step.id)}" class="vb-step-toggle p-1.5 rounded-[6px]">
+                ${
+                  compact
+                    ? ''
+                    : `<button type="button" data-step-idx="${idx}" data-move="-1" ${idx === 0 ? 'disabled' : ''} class="vb-move-btn px-1.5 py-1 rounded-[6px] text-xs hover:opacity-100 disabled:opacity-25" title="Move up">↑</button>
+                       <button type="button" data-step-idx="${idx}" data-move="1" ${idx === steps.length - 1 ? 'disabled' : ''} class="vb-move-btn px-1.5 py-1 rounded-[6px] text-xs hover:opacity-100 disabled:opacity-25" title="Move down">↓</button>
+                       <button type="button" data-step-idx="${idx}" ${steps.length <= 1 ? 'disabled' : ''} class="vb-del-step p-1.5 rounded-[6px] ${steps.length <= 1 ? 'opacity-20 cursor-not-allowed' : 'hover:text-red-500'}" title="${steps.length <= 1 ? 'Workflow must keep at least 1 step' : 'Delete step'}">
+                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                           <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                         </svg>
+                       </button>`
+                }
+                <button type="button" data-toggle-step="${escapeHtml(step.id)}" class="vb-step-toggle p-1 rounded-[6px]" title="${isExpanded ? 'Collapse step' : 'Expand step to edit'}">
                   <svg class="w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
                   </svg>
@@ -11621,28 +11940,125 @@ steps:
           </div>`;
 
         const nextStepObj = steps[idx + 1];
-        if (nextStepObj && parallelPeers.has(nextStepObj.id)) {
-          html += `<div class="flex items-center justify-center py-0.5"><span class="text-[10.5px] font-mono font-medium px-2 py-0.5 rounded-full" style="background-color: var(--action-soft); color: var(--action);">∥ parallel</span></div>`;
-        } else {
-          const curPassEdges = getStepEdges(step.transitions?.on_pass);
-          const linksDirectlyToNext = Boolean(nextStepObj && curPassEdges.some((e) => e && e.goto === nextStepObj.id));
-          let nextLabel = 'Add Next Step';
-          if (idx < steps.length - 1) {
-            if (linksDirectlyToNext) {
-              nextLabel = 'Insert Step';
-            } else if (nextStepObj) {
-              const directParents = steps.filter((s) => {
-                if (!s || !s.id || s.id === nextStepObj.id) return false;
-                const pe = getStepEdges(s.transitions?.on_pass);
-                return !pe.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) && pe.some((e) => e && e.goto === nextStepObj.id);
-              });
-              nextLabel =
-                directParents.length === 1
-                  ? `Insert before ${nextStepObj.name || nextStepObj.id}`
-                  : 'Add Step';
-            }
+        return cardHtml;
+      };
+
+      const renderTree = AWF_BUILDER_CORE.buildBuilderRenderTree(doc);
+      let html = renderInsertDividerButton(0, 'Add First Step');
+
+      renderTree.items.forEach((item, itemIdx) => {
+        const nextItem = renderTree.items[itemIdx + 1] || null;
+        if (item.type === 'step') {
+          const step = steps[item.stepIndex];
+          if (!step) return;
+          if (item.joinBanner) {
+            const jb = item.joinBanner;
+            html += `
+              <div class="flex flex-col items-center py-0.5">
+                <div class="w-px h-2.5" style="background-color: var(--line);"></div>
+                <div class="inline-flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold" style="background-color: var(--action-soft); color: var(--action); border: 1px solid var(--line);">
+                  <span>⑃ Join (${escapeHtml(jb.joinMode)})</span>
+                  <span style="color: var(--ink-secondary); font-weight: 500;">${escapeHtml(jb.fromStepNames.join(' + '))}</span>
+                </div>
+                <div class="w-px h-2.5" style="background-color: var(--line);"></div>
+              </div>`;
           }
-          html += renderInsertDividerButton(idx + 1, nextLabel);
+          html += renderStepCardHtml(step, item.stepIndex, { compact: false });
+
+          const nextIsForkFromHere = nextItem && nextItem.type === 'fork' && nextItem.sourceStepId === step.id;
+          if (nextIsForkFromHere) {
+            html += `<div class="flex justify-center"><div class="w-px h-3" style="background-color: var(--line);"></div></div>`;
+          } else {
+            const nextStepObj = nextItem && nextItem.type === 'step' ? steps[nextItem.stepIndex] : null;
+            const curPassEdges = getStepEdges(step.transitions?.on_pass);
+            const linksDirectlyToNext = Boolean(nextStepObj && curPassEdges.some((e) => e && e.goto === nextStepObj.id));
+            let nextLabel = itemIdx < renderTree.items.length - 1 ? (linksDirectlyToNext ? 'Insert Step' : 'Add Step') : 'Add Next Step';
+            html += renderInsertDividerButton(item.stepIndex + 1, nextLabel);
+          }
+        } else if (item.type === 'fork') {
+          const rawFilter = state.builderForkFilter[item.id];
+          const activeFilter =
+            typeof rawFilter === 'number' && rawFilter >= 0 && rawFilter < item.branches.length
+              ? rawFilter
+              : 'all';
+          const anyExpanded = item.branches.some((br) =>
+            br.stepIds.some((sid) => state.expandedBuilderSteps.has(sid))
+          );
+          const isTwoCol = activeFilter === 'all' && !anyExpanded && item.branches.length >= 2;
+          const visibleBranches =
+            activeFilter === 'all' ? item.branches : [item.branches[activeFilter]].filter(Boolean);
+
+          const tabsHtml = [
+            `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="all" class="vb-fork-tab px-2 py-1 rounded-[7px] text-[11px] font-semibold cursor-pointer transition-colors" style="${
+              activeFilter === 'all'
+                ? 'background-color: var(--action); color: #ffffff;'
+                : 'background-color: var(--panel); color: var(--ink-secondary); border: 1px solid var(--line);'
+            }">All (${item.totalStepCount})</button>`,
+            ...item.branches.map((br) => {
+              const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
+              const isSel = activeFilter === br.index;
+              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab inline-flex items-center gap-1.5 px-2 py-1 rounded-[7px] text-[11px] font-semibold cursor-pointer transition-colors" style="${
+                isSel
+                  ? `background-color: ${pal.rail}; color: #ffffff;`
+                  : `background-color: var(--panel); color: var(--ink-secondary); border: 1px solid var(--line);`
+              }"><span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${isSel ? '#ffffff' : pal.rail};"></span><span class="truncate max-w-[140px]">${escapeHtml(br.label)}</span><span class="opacity-80">(${br.stepIds.length})</span></button>`;
+            }),
+          ].join('');
+
+          const branchesHtml = visibleBranches
+            .map((br) => {
+              const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
+              let innerHtml = '';
+              if (br.isDirectBypass) {
+                innerHtml = `<div class="px-2.5 py-2 rounded-[9px] text-[11.5px] font-medium" style="background-color: var(--panel); border: 1px dashed var(--line); color: var(--ink-secondary);">↳ Direct to <strong style="color: var(--ink);">${escapeHtml(br.exitTargetName)}</strong>${br.condition ? `<div class="font-mono text-[10.5px] mt-0.5" style="color: var(--muted);">when: ${escapeHtml(br.condition)}</div>` : ''}</div>`;
+              } else {
+                br.stepIndices.forEach((sIdx, pos) => {
+                  const st = steps[sIdx];
+                  if (!st) return;
+                  innerHtml += renderStepCardHtml(st, sIdx, { compact: isTwoCol });
+                  if (pos < br.stepIndices.length - 1) {
+                    innerHtml += isTwoCol
+                      ? `<div class="flex flex-col items-center py-0.5"><div class="w-px h-2" style="background-color: ${pal.rail}; opacity: 0.45;"></div><span class="text-[9px] leading-none" style="color: ${pal.rail};">▼</span></div>`
+                      : renderInsertDividerButton(sIdx + 1, 'Insert Step');
+                  } else if (!isTwoCol) {
+                    innerHtml += renderInsertDividerButton(sIdx + 1, 'Add Step to Branch');
+                  }
+                });
+              }
+
+              return `
+                <div class="rounded-[11px] p-2.5 space-y-1.5 min-w-0" style="background-color: var(--panel-subtle); border: 1px solid var(--line); border-left: 3.5px solid ${pal.rail};">
+                  <div class="flex items-center justify-between gap-1.5 px-0.5">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="px-1.5 py-0.5 rounded-[5px] text-[10px] font-bold uppercase tracking-wide shrink-0" style="background-color: ${pal.soft}; color: ${pal.text};">Branch ${br.index + 1}</span>
+                      <span class="text-[11.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(br.label)}</span>
+                    </div>
+                    ${br.condition ? `<span class="font-mono text-[10px] truncate max-w-[120px]" style="color: var(--muted);" title="${escapeHtml(br.condition)}">${escapeHtml(br.condition)}</span>` : ''}
+                  </div>
+                  <div class="space-y-1">${innerHtml}</div>
+                  <div class="flex items-center justify-end pt-0.5">
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium" style="background-color: var(--panel); color: var(--muted); border: 1px solid var(--line);">
+                      ${item.joinStepId ? `↳ Join: ${escapeHtml(item.joinStepName || item.joinStepId)}` : `↳ ${escapeHtml(br.exitTargetName || 'END')}`}
+                    </span>
+                  </div>
+                </div>`;
+            })
+            .join('');
+
+          html += `
+            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" data-vb-two-col="${isTwoCol ? 'true' : 'false'}" class="rounded-[14px] p-3 space-y-2.5" style="background-color: var(--surface); border: 1.5px dashed var(--line);">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold" style="background-color: var(--action-soft); color: var(--action);">${item.kind === 'parallel' ? '⑂ Parallel Fork' : '⑂ Conditional Fork'}</span>
+                  <span class="text-[11px] truncate" style="color: var(--muted);">from <strong style="color: var(--ink);">${escapeHtml(item.sourceStepName)}</strong> · ${item.branches.length} branches</span>
+                </div>
+                <span class="text-[10.5px] font-mono px-1.5 py-0.5 rounded" style="background-color: var(--panel); color: var(--muted);">${isTwoCol ? '2-col overview · click step to edit' : '1-col editing'}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">${tabsHtml}</div>
+              <div class="${isTwoCol ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-start' : 'space-y-2.5'}">
+                ${branchesHtml}
+              </div>
+            </div>`;
         }
       });
 
@@ -11691,6 +12107,15 @@ steps:
     }
 
     function bindVisualBuilderEvents() {
+      el.vbStepsList.querySelectorAll('.vb-fork-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const fid = btn.dataset.forkId;
+          const val = btn.dataset.branchVal;
+          state.builderForkFilter[fid] = val === 'all' ? 'all' : parseInt(val, 10);
+          renderVisualBuilder();
+        });
+      });
+
       el.vbStepsList.querySelectorAll('.vb-insert-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           insertStepAt(parseInt(btn.dataset.insertIdx, 10));

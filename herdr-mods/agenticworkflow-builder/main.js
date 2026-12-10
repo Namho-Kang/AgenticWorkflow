@@ -28,6 +28,7 @@ import {
   syncAutoStepInstructions,
   createBlankWorkflow,
   validateBuilderDoc,
+  buildBuilderRenderTree,
 } from "./builder-core.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -245,6 +246,7 @@ export default class AgenticWorkflowBuilder extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.expanded = new Set();
+    this.forkFilter = {};
     this.viewTab = "builder";
     this.showDiagnostics = false;
     this.installedAgents = [];
@@ -1474,6 +1476,16 @@ export default class AgenticWorkflowBuilder extends View {
                   );
                 };
 
+                const renderTree = buildBuilderRenderTree(doc);
+                const forkStepIds = new Set();
+                const forkSourceIds = new Set();
+                renderTree.items.forEach((it) => {
+                  if (it.type === "fork") {
+                    forkSourceIds.add(it.sourceStepId);
+                    it.branches.forEach((b) => b.stepIds.forEach((sid) => forkStepIds.add(sid)));
+                  }
+                });
+
                 const builderLoops = [];
                 const builderSkips = [];
                 steps.forEach((s, srcIdx) => {
@@ -1481,6 +1493,7 @@ export default class AgenticWorkflowBuilder extends View {
                     if (!fe?.goto || TERMINAL_STATES.has(fe.goto)) return;
                     const dstIdx = stepIdxMap.get(fe.goto);
                     if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+                      if (forkStepIds.has(s.id) || forkStepIds.has(fe.goto)) return;
                       builderLoops.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
                     }
                   });
@@ -1488,8 +1501,10 @@ export default class AgenticWorkflowBuilder extends View {
                     if (!pe?.goto || TERMINAL_STATES.has(pe.goto)) return;
                     const dstIdx = stepIdxMap.get(pe.goto);
                     if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+                      if (forkStepIds.has(s.id) || forkStepIds.has(pe.goto)) return;
                       builderLoops.push({ srcIdx, dstIdx, max: pe.bounds?.max ?? 1 });
                     } else if (typeof dstIdx === "number" && isTrueBypass(s.id, pe.goto)) {
+                      if (forkSourceIds.has(s.id) || forkStepIds.has(s.id)) return;
                       builderSkips.push({ srcIdx, dstIdx });
                     }
                   });
@@ -1633,7 +1648,14 @@ export default class AgenticWorkflowBuilder extends View {
                     );
                 };
 
-                return steps.flatMap((step, idx) => {
+                const BRANCH_PALETTE = [
+                  { rail: "#6366f1", soft: "#6366f124", text: "#a5b4fc" },
+                  { rail: "#10b981", soft: "#10b98124", text: "#6ee7b7" },
+                  { rail: "#f59e0b", soft: "#f59e0b24", text: "#fcd34d" },
+                  { rail: "#ec4899", soft: "#ec489924", text: "#f9a8d4" },
+                ];
+
+                const buildStepCard = (step, idx, { compact = false } = {}) => {
                 const isSel = st.selectedStepId === step.id;
                 const isOpen = this.expanded.has(step.id);
                 const status = st.stepStatus?.[step.id] || "idle";
@@ -1829,8 +1851,8 @@ export default class AgenticWorkflowBuilder extends View {
                     );
                 };
 
-                const stepCard = v_flex().id(`b-step-${step.id}`).w_full().max_w(500).rounded(12).bg("#16181d").border_1()
-                  .border_color(isSel ? "#3b82f6" : t.border).p(11).gap(9)
+                const stepCard = v_flex().id(`b-step-${step.id}`).w_full().when(!compact, (el) => el.max_w(500)).rounded(compact ? 10 : 12).bg("#16181d").border_1()
+                  .border_color(isSel ? "#3b82f6" : t.border).p(compact ? 8 : 11).gap(compact ? 6 : 9)
                   // Step Header
                   .child(
                     h_flex().items_center().justify_between().gap(6).cursor_pointer()
@@ -1838,41 +1860,44 @@ export default class AgenticWorkflowBuilder extends View {
                       .child(
                         v_flex().gap(2).min_w(0).flex_1()
                           .child(
-                            h_flex().items_center().gap(6).flex_wrap()
+                            h_flex().items_center().gap(5).flex_wrap()
                               .child(div().size(7).rounded_full().bg(status === "running" ? "#60a5fa" : status === "passed" ? "#34d399" : status === "waiting_human" ? "#fbbf24" : status === "failed" ? "#f87171" : "#4b5563"))
-                              .child(div().text_size(13).text_color("#f3f4f6").truncate().child(step.name || step.id))
-                              .child(div().px(6).py(1).rounded(5).bg("#3b82f622").text_size(10).text_color("#93c5fd").child(isSubworkflow ? "Sub-workflow" : `${step.executor?.agent || "orchestrator"} · ${step.executor?.effort || "medium"}`))
-                              .when(!isSubworkflow && step.executor?.budget?.timeoutSec > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#f59e0b22").text_size(10).text_color("#fbbf24").child(`⏱ ${step.executor.budget.timeoutSec}s`)))
-                              .when(isForEach, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("⚡ for_each")))
-                              .when(parallelPeers.size > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("∥ Parallel")))
-                              .when(failList.length > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#dc262626").text_size(10).text_color("#fca5a5").child(`↺ ${failList.length} loop`)))
+                              .child(div().text_size(compact ? 12 : 13).text_color("#f3f4f6").truncate().child(step.name || step.id))
+                              .child(div().px(5).py(1).rounded(5).bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child(isSubworkflow ? "Sub-workflow" : `${step.executor?.agent || "orchestrator"} · ${step.executor?.effort || "medium"}`))
+                              .when(!compact && !isSubworkflow && step.executor?.budget?.timeoutSec > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#f59e0b22").text_size(10).text_color("#fbbf24").child(`⏱ ${step.executor.budget.timeoutSec}s`)))
+                              .when(isForEach, (r) => r.child(div().px(5).py(1).rounded_full().bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child("⚡ for_each")))
+                              .when(!compact && parallelPeers.size > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("∥ Parallel")))
+                              .when(failList.length > 0, (r) => r.child(div().px(5).py(1).rounded_full().bg("#dc262626").text_size(9.5).text_color("#fca5a5").child(`↺ ${failList.length} loop`)))
                           )
-                          .child(div().text_size(10.5).text_color("#848c99").truncate().child(`In: ${(step.inputs || []).filter((i) => i && i.required !== false && i.name).map((i) => i.name).join(", ") || "None"}`))
+                          .child(div().text_size(compact ? 10 : 10.5).text_color("#848c99").truncate().child(`In: ${(step.inputs || []).filter((i) => i && i.required !== false && i.name).map((i) => i.name).join(", ") || "None"}`))
                       )
                       .child(
                         h_flex().items_center().gap(3).flex_none()
-                          .child(
-                            div().id(`up-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
-                              .text_color(idx === 0 ? "#3f4654" : "#848c99")
-                              .when(idx > 0, (el) => el.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.moveStep(idx, -1, cx)))
-                              .child("↑")
-                          )
-                          .child(
-                            div().id(`dn-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
-                              .text_color(idx === steps.length - 1 ? "#3f4654" : "#848c99")
-                              .when(idx < steps.length - 1, (el) => el.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.moveStep(idx, 1, cx)))
-                              .child("↓")
-                          )
-                          .child(
-                            div().id(`del-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
-                              .text_color(steps.length <= 1 ? "#3f4654" : "#f87171")
-                              .when(steps.length > 1, (el) =>
-                                el.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => {
-                                  this.pendingDeleteIdx = idx;
-                                  cx.notify();
-                                })
+                          .when(!compact, (el) =>
+                            el
+                              .child(
+                                div().id(`up-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
+                                  .text_color(idx === 0 ? "#3f4654" : "#848c99")
+                                  .when(idx > 0, (b) => b.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.moveStep(idx, -1, cx)))
+                                  .child("↑")
                               )
-                              .child("✕")
+                              .child(
+                                div().id(`dn-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
+                                  .text_color(idx === steps.length - 1 ? "#3f4654" : "#848c99")
+                                  .when(idx < steps.length - 1, (b) => b.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.moveStep(idx, 1, cx)))
+                                  .child("↓")
+                              )
+                              .child(
+                                div().id(`del-${step.id}`).px(6).py(3).rounded(6).bg("#1d2027").text_size(10.5)
+                                  .text_color(steps.length <= 1 ? "#3f4654" : "#f87171")
+                                  .when(steps.length > 1, (b) =>
+                                    b.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => {
+                                      this.pendingDeleteIdx = idx;
+                                      cx.notify();
+                                    })
+                                  )
+                                  .child("✕")
+                              )
                           )
                           .child(div().id(`tog-${step.id}`).px(5).py(3).rounded(6).text_size(10.5).text_color("#848c99").cursor_pointer().on_click((_, cx) => this.selectStep(step, cx)).child(isOpen ? "⌃" : "⌄"))
                       )
@@ -2564,46 +2589,179 @@ export default class AgenticWorkflowBuilder extends View {
                     )
                   );
 
-                const nextStep = steps[idx + 1];
-                const isNextParallelPeer = Boolean(nextStep && parallelPeers.has(nextStep.id));
+                  return stepCard;
+                };
 
-                // Exact 1:1 divider label logic from index.html lines 7163-7181
-                const curPassEdges = getEdges(step.transitions?.on_pass);
-                const linksDirectlyToNext = Boolean(nextStep && curPassEdges.some((e) => e && e.goto === nextStep.id));
-                let nextLabel = "+ Add Next Step";
-                if (idx < steps.length - 1) {
-                  if (linksDirectlyToNext) {
-                    nextLabel = "+ Insert Step";
-                  } else if (nextStep) {
-                    const directParents = steps.filter((s) => {
-                      if (!s || !s.id || s.id === nextStep.id) return false;
-                      const pe = getEdges(s.transitions?.on_pass);
-                      return !pe.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) && pe.some((e) => e && e.goto === nextStep.id);
-                    });
-                    nextLabel = directParents.length === 1 ? `+ Insert before ${nextStep.name || nextStep.id}` : "+ Add Step";
+                return renderTree.items.flatMap((item, itemIdx) => {
+                  const nextItem = renderTree.items[itemIdx + 1] || null;
+                  if (item.type === "step") {
+                    const step = steps[item.stepIndex];
+                    if (!step) return [];
+                    const idx = item.stepIndex;
+                    const outRows = [];
+
+                    if (item.joinBanner) {
+                      const jb = item.joinBanner;
+                      outRows.push(
+                        v_flex().id(`b-join-${step.id}`).w_full().max_w(500).items_center().py(2)
+                          .child(div().w(1).h(10).bg("#242832"))
+                          .child(
+                            h_flex().gap(6).px(10).py(4).rounded_full().bg("#3b82f61f").border_1().border_color("#3b82f644").items_center()
+                              .child(div().text_size(10.5).text_color("#93c5fd").child(`⑃ Join (${jb.joinMode})`))
+                              .child(div().text_size(10.5).text_color("#cbd5e1").child(jb.fromStepNames.join(" + ")))
+                          )
+                          .child(div().w(1).h(10).bg("#242832"))
+                      );
+                    }
+
+                    const stepCard = buildStepCard(step, idx, { compact: false });
+                    const cardRow = h_flex().id(`b-row-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
+                      .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`c-${idx}`, idx, false)))
+                      .child(stepCard)
+                      .when(gutterW > 0, (r) => r.child(renderGutter(`c-${idx}`, idx, false)));
+                    outRows.push(cardRow);
+
+                    const nextIsForkFromHere = nextItem && nextItem.type === "fork" && nextItem.sourceStepId === step.id;
+                    if (nextIsForkFromHere) {
+                      outRows.push(
+                        h_flex().id(`b-fstem-${step.id}`).w_full().max_w(500).justify_center().py(1)
+                          .child(div().w(1).h(12).bg("#242832"))
+                      );
+                    } else {
+                      const nextStep = nextItem && nextItem.type === "step" ? steps[nextItem.stepIndex] : null;
+                      const curPassEdges = getEdges(step.transitions?.on_pass);
+                      const linksDirectlyToNext = Boolean(nextStep && curPassEdges.some((e) => e && e.goto === nextStep.id));
+                      const nextLabel = itemIdx < renderTree.items.length - 1 ? (linksDirectlyToNext ? "+ Insert Step" : "+ Add Step") : "+ Add Next Step";
+                      const betweenInner = h_flex().id(`b-conn-${step.id}`).w_full().max_w(500).items_center().gap(8).py(5)
+                        .child(div().flex_1().h(1).bg("#242832"))
+                        .child(this.pill(`ins-mid-${idx}`, nextLabel, false, (_, cx) => this.insertStepAt(idx + 1, cx)))
+                        .child(div().flex_1().h(1).bg("#242832"));
+                      const betweenRow = h_flex().id(`b-brow-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
+                        .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`b-${idx}`, idx, true)))
+                        .child(betweenInner)
+                        .when(gutterW > 0, (r) => r.child(renderGutter(`b-${idx}`, idx, true)));
+                      outRows.push(betweenRow);
+                    }
+                    return outRows;
                   }
-                }
 
-                const cardRow = h_flex().id(`b-row-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
-                  .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`c-${idx}`, idx, false)))
-                  .child(stepCard)
-                  .when(gutterW > 0, (r) => r.child(renderGutter(`c-${idx}`, idx, false)));
+                  // Fork Container Block (1 + 2-column when collapsed)
+                  const rawFilter = this.forkFilter[item.id];
+                  const activeFilter =
+                    typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
+                      ? rawFilter
+                      : "all";
+                  const anyExpanded = item.branches.some((br) => br.stepIds.some((sid) => this.expanded.has(sid)));
+                  const isTwoCol = activeFilter === "all" && !anyExpanded && item.branches.length >= 2;
+                  const visibleBranches =
+                    activeFilter === "all" ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
-                const betweenInner = isNextParallelPeer
-                  ? h_flex().id(`b-par-${step.id}`).w_full().max_w(500).justify_center().items_center().py(4)
-                      .child(div().px(10).py(2).rounded_full().bg("#3b82f61f").border_1().border_color("#3b82f644").text_size(10.5).text_color("#93c5fd").child("∥ parallel"))
-                  : h_flex().id(`b-conn-${step.id}`).w_full().max_w(500).items_center().gap(8).py(5)
-                      .child(div().flex_1().h(1).bg("#242832"))
-                      .child(this.pill(`ins-mid-${idx}`, nextLabel, false, (_, cx) => this.insertStepAt(idx + 1, cx)))
-                      .child(div().flex_1().h(1).bg("#242832"));
+                  const renderBranchColumn = (br) => {
+                    const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
+                    const branchCards = [];
+                    if (br.isDirectBypass) {
+                      branchCards.push(
+                        v_flex().id(`b-byp-${item.id}-${br.index}`).p(8).rounded(8).bg("#16181d").border_1().border_dashed().border_color(t.border).gap(3)
+                          .child(div().text_size(11).text_color("#cbd5e1").child(`↳ Direct to ${br.exitTargetName}`))
+                          .when(Boolean(br.condition), (el) => el.child(div().text_size(10).text_color("#848c99").child(`when: ${br.condition}`)))
+                      );
+                    } else {
+                      br.stepIndices.forEach((sIdx, pos) => {
+                        const s = steps[sIdx];
+                        if (!s) return;
+                        branchCards.push(buildStepCard(s, sIdx, { compact: isTwoCol }));
+                        if (pos < br.stepIndices.length - 1) {
+                          if (isTwoCol) {
+                            branchCards.push(
+                              v_flex().id(`b-barr-${item.id}-${br.index}-${pos}`).w_full().items_center().py(1)
+                                .child(div().w(1).h(7).bg(pal.rail))
+                                .child(div().text_size(9).text_color(pal.rail).child("▼"))
+                            );
+                          } else {
+                            branchCards.push(
+                              h_flex().id(`b-bins-${item.id}-${br.index}-${pos}`).w_full().items_center().gap(6).py(4)
+                                .child(div().flex_1().h(1).bg("#242832"))
+                                .child(this.pill(`ins-br-${sIdx}`, "+ Insert Step", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
+                                .child(div().flex_1().h(1).bg("#242832"))
+                            );
+                          }
+                        } else if (!isTwoCol) {
+                          branchCards.push(
+                            h_flex().id(`b-badd-${item.id}-${br.index}`).w_full().items_center().gap(6).py(4)
+                              .child(div().flex_1().h(1).bg("#242832"))
+                              .child(this.pill(`ins-brend-${sIdx}`, "+ Add Step to Branch", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
+                              .child(div().flex_1().h(1).bg("#242832"))
+                          );
+                        }
+                      });
+                    }
 
-                const betweenRow = h_flex().id(`b-brow-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
-                  .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`b-${idx}`, idx, true)))
-                  .child(betweenInner)
-                  .when(gutterW > 0, (r) => r.child(renderGutter(`b-${idx}`, idx, true)));
+                    return h_flex().id(`b-br-${item.id}-${br.index}`).when(isTwoCol, (el) => el.flex_1()).min_w(0).w_full().rounded(10).bg("#111318").border_1().border_color(t.border).items_stretch().overflow_hidden()
+                      .child(div().w(4).flex_none().bg(pal.rail))
+                      .child(
+                        v_flex().flex_1().min_w(0).p(8).gap(6)
+                          .child(
+                            h_flex().items_center().justify_between().gap(6)
+                              .child(
+                                h_flex().items_center().gap(6).min_w(0).flex_1()
+                                  .child(div().px(6).py(1).rounded(5).bg(pal.soft).text_size(9.5).text_color(pal.text).flex_none().child(`Branch ${br.index + 1}`))
+                                  .child(div().text_size(11).text_color("#e5e7eb").truncate().child(br.label))
+                              )
+                              .when(Boolean(br.condition), (el) => el.child(div().text_size(9.5).text_color("#848c99").truncate().child(br.condition)))
+                          )
+                          .children(branchCards)
+                          .child(
+                            h_flex().justify_end().pt(2)
+                              .child(
+                                div().px(7).py(2).rounded_full().bg("#16181d").border_1().border_color(t.border).text_size(9.5).text_color("#94a3b8")
+                                  .child(item.joinStepId ? `↳ Join: ${item.joinStepName || item.joinStepId}` : `↳ ${br.exitTargetName || "END"}`)
+                              )
+                          )
+                      );
+                  };
 
-                return [cardRow, betweenRow];
-              });
+                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(isTwoCol ? 720 : 540).rounded(12).bg("#0e1015").border_1().border_dashed().border_color("#334155").p(10).gap(8).my(2)
+                    .child(
+                      h_flex().items_center().justify_between().gap(8).flex_wrap()
+                        .child(
+                          h_flex().items_center().gap(6)
+                            .child(div().px(8).py(2).rounded_full().bg("#3b82f624").text_size(10.5).text_color("#93c5fd").child(item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"))
+                            .child(div().text_size(10.5).text_color("#94a3b8").child(`from ${item.sourceStepName} · ${item.branches.length} branches`))
+                        )
+                        .child(div().px(7).py(2).rounded(5).bg("#16181d").text_size(9.5).text_color("#848c99").child(isTwoCol ? "2-col overview · click step to edit" : "1-col editing"))
+                    )
+                    .child(
+                      h_flex().items_center().gap(6).flex_wrap()
+                        .child(
+                          this.pill(`ftab-${item.id}-all`, `All (${item.totalStepCount})`, activeFilter === "all", (_, cx) => {
+                            this.forkFilter[item.id] = "all";
+                            cx.notify();
+                          }, true)
+                        )
+                        .children(
+                          item.branches.map((br) => {
+                            const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
+                            const isSelTab = activeFilter === br.index;
+                            return h_flex().id(`ftab-${item.id}-${br.index}`).items_center().gap(5).px(8).py(3).rounded(6).cursor_pointer()
+                              .bg(isSelTab ? pal.rail : "#16181d")
+                              .border_1().border_color(isSelTab ? pal.rail : t.border)
+                              .on_click((_, cx) => {
+                                this.forkFilter[item.id] = br.index;
+                                cx.notify();
+                              })
+                              .child(div().size(6).rounded_full().bg(isSelTab ? "#ffffff" : pal.rail))
+                              .child(div().text_size(10).text_color(isSelTab ? "#ffffff" : "#cbd5e1").child(`${br.label} (${br.stepIds.length})`));
+                          })
+                        )
+                    )
+                    .child(
+                      isTwoCol
+                        ? h_flex().id(`b-fcols-${item.id}`).w_full().gap(8).items_start().children(visibleBranches.map(renderBranchColumn))
+                        : v_flex().id(`b-frows-${item.id}`).w_full().gap(8).children(visibleBranches.map(renderBranchColumn))
+                    );
+
+                  return [forkBox];
+                });
               })()
             )
         )

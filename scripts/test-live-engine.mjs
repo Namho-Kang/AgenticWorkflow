@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseYaml } from "./install-workflow.mjs";
 import { syncCore } from "./sync-core.mjs";
 import { listMatches as runnerListMatches } from "./workflow-runner.mjs";
+import { buildBuilderRenderTree } from "../core/builder-core.js";
 import {
   substituteVars,
   joinPath,
@@ -1716,6 +1717,71 @@ test("executeWorkflowGraph supports Resume fast-forward across parallel forks, o
   assert.equal(boundsRes.ok, false);
   assert.equal(boundsRes.terminal, "ABORT");
   assert.equal(boundsRes.stepRunCounts.get("loop"), 2);
+});
+
+test("buildBuilderRenderTree groups parallel and conditional forks cleanly without dropping or duplicating steps", async () => {
+  // 1. PCPB parallel fork topology (interleaved YAML order)
+  const pcpbDoc = {
+    steps: [
+      { id: "fs_analysis", name: "FS Analysis", transitions: { on_pass: { goto: "plan" } } },
+      { id: "plan", name: "Plan", transitions: { on_pass: { parallel: ["design_proposal", "test_analysis"] } } },
+      { id: "design_proposal", name: "Design Proposal", transitions: { on_pass: { goto: "implement" } } },
+      { id: "test_analysis", name: "Test Analysis", transitions: { on_pass: { goto: "test_implement" } } },
+      { id: "implement", name: "Implement", transitions: { on_pass: { goto: "code_review" } } },
+      { id: "code_review", name: "Code Review", transitions: { on_pass: { goto: "test" }, on_fail: { goto: "implement", bounds: { max: 2 } } } },
+      { id: "test_implement", name: "Test Implement", transitions: { on_pass: { goto: "test_review" } } },
+      { id: "test_review", name: "Test Review", transitions: { on_pass: { goto: "test" }, on_fail: { goto: "test_implement", bounds: { max: 2 } } } },
+      { id: "test", name: "Test", trigger: { type: "after_step", from: ["code_review", "test_review"], join: "all" }, transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+  const pcpbTree = buildBuilderRenderTree(pcpbDoc);
+  assert.equal(pcpbTree.items.length, 4); // fs_analysis, plan, fork, test
+  assert.equal(pcpbTree.items[0].type, "step");
+  assert.equal(pcpbTree.items[0].stepId, "fs_analysis");
+  assert.equal(pcpbTree.items[1].type, "step");
+  assert.equal(pcpbTree.items[1].stepId, "plan");
+  assert.equal(pcpbTree.items[2].type, "fork");
+  assert.equal(pcpbTree.items[2].kind, "parallel");
+  assert.equal(pcpbTree.items[2].joinStepId, "test");
+  assert.equal(pcpbTree.items[2].branches.length, 2);
+  assert.deepEqual(pcpbTree.items[2].branches[0].stepIds, ["design_proposal", "implement", "code_review"]);
+  assert.deepEqual(pcpbTree.items[2].branches[1].stepIds, ["test_analysis", "test_implement", "test_review"]);
+  assert.equal(pcpbTree.items[3].type, "step");
+  assert.equal(pcpbTree.items[3].stepId, "test");
+  assert.equal(pcpbTree.items[3].joinBanner?.joinMode, "all");
+  assert.deepEqual(pcpbTree.items[3].joinBanner?.fromStepIds, ["code_review", "test_review"]);
+
+  // Every step emitted exactly once
+  const pcpbSeen = [];
+  for (const it of pcpbTree.items) {
+    if (it.type === "step") pcpbSeen.push(it.stepId);
+    else for (const br of it.branches) pcpbSeen.push(...br.stepIds);
+  }
+  assert.equal(pcpbSeen.length, pcpbDoc.steps.length);
+  assert.equal(new Set(pcpbSeen).size, pcpbDoc.steps.length);
+
+  // 2. Conditional bypass (examples/workflow.yaml)
+  const exampleYaml = fs.readFileSync(path.join(ROOT, "examples", "workflow.yaml"), "utf8");
+  const exampleDoc = parseYaml(exampleYaml);
+  const exTree = buildBuilderRenderTree(exampleDoc);
+  assert.equal(exTree.items.length, 3); // design, conditional fork, tester
+  assert.equal(exTree.items[1].type, "fork");
+  assert.equal(exTree.items[1].kind, "conditional");
+  assert.equal(exTree.items[1].joinStepId, "tester");
+  assert.equal(exTree.items[1].branches[0].isDirectBypass, true);
+  assert.deepEqual(exTree.items[1].branches[1].stepIds, ["implement", "review"]);
+  assert.equal(exTree.items[2].stepId, "tester");
+
+  // 3. Linear chain produces zero fork blocks
+  const linearDoc = {
+    steps: [
+      { id: "a", transitions: { on_pass: { goto: "b" } } },
+      { id: "b", transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+  const linTree = buildBuilderRenderTree(linearDoc);
+  assert.equal(linTree.items.every((it) => it.type === "step"), true);
+  assert.deepEqual(linTree.items.map((it) => it.stepId), ["a", "b"]);
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

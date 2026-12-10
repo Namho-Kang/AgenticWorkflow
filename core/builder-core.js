@@ -761,3 +761,299 @@ export function validateBuilderDoc(doc) {
 
   return diags;
 }
+
+/**
+ * Compute a structured render tree for the Visual Builder so parallel & conditional
+ * branches are grouped cleanly into Fork -> Branches -> Join blocks while guaranteeing
+ * every step in doc.steps appears exactly once (zero drops, zero duplicates).
+ */
+export function buildBuilderRenderTree(doc) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+  const stepById = new Map();
+  const indexById = new Map();
+  steps.forEach((s, idx) => {
+    if (s && s.id && !stepById.has(s.id)) {
+      stepById.set(s.id, s);
+      indexById.set(s.id, idx);
+    }
+  });
+
+  const getStepLabel = (id) => {
+    const s = stepById.get(id);
+    return s?.name || humanizeIdentifier(id);
+  };
+
+  // Extract ordered forward non-terminal branch specs from a step's on_pass
+  const getForwardBranchSpecs = (step) => {
+    if (!step?.id) return { kind: "linear", specs: [] };
+    const srcIdx = indexById.get(step.id) ?? -1;
+    const specs = [];
+    const seen = new Set();
+    let hasParallel = false;
+    let hasConditional = false;
+
+    for (const pe of asArray(step.transitions?.on_pass)) {
+      if (!pe || typeof pe !== "object") continue;
+      if (Array.isArray(pe.parallel) && pe.parallel.length > 0) {
+        if (pe.parallel.length >= 2) hasParallel = true;
+        for (const t of pe.parallel) {
+          if (!t || BUILDER_TERMINAL_STATES.has(t) || !stepById.has(t)) continue;
+          if ((indexById.get(t) ?? -1) <= srcIdx) continue;
+          if (seen.has(t)) continue;
+          seen.add(t);
+          specs.push({ target: t, condition: String(pe.when || "").trim() });
+        }
+      } else if (pe.goto) {
+        const t = pe.goto;
+        if (pe.when) hasConditional = true;
+        if (BUILDER_TERMINAL_STATES.has(t) || !stepById.has(t)) continue;
+        if ((indexById.get(t) ?? -1) <= srcIdx) continue;
+        if (seen.has(t)) continue;
+        seen.add(t);
+        specs.push({
+          target: t,
+          condition: String(pe.when || (pe.default ? "default" : "")).trim(),
+        });
+      }
+    }
+
+    const kind = hasParallel ? "parallel" : hasConditional || specs.length >= 2 ? "conditional" : "linear";
+    return { kind, specs };
+  };
+
+  // Build forward DAG adjacency (on_pass forward edges + fallback trigger.from forward edges)
+  const forwardAdj = new Map();
+  for (const s of steps) {
+    if (!s?.id) continue;
+    const { specs } = getForwardBranchSpecs(s);
+    forwardAdj.set(
+      s.id,
+      specs.map((sp) => sp.target),
+    );
+  }
+  for (const s of steps) {
+    if (!s?.id) continue;
+    const sIdx = indexById.get(s.id) ?? -1;
+    if (s.trigger?.type === "after_step" && Array.isArray(s.trigger.from)) {
+      for (const prevId of s.trigger.from) {
+        if (!stepById.has(prevId)) continue;
+        const pIdx = indexById.get(prevId) ?? -1;
+        if (pIdx >= sIdx) continue;
+        const list = forwardAdj.get(prevId) || [];
+        if (!list.includes(s.id)) {
+          list.push(s.id);
+          forwardAdj.set(prevId, list);
+        }
+      }
+    }
+  }
+
+  const reachCache = new Map();
+  const computeReachable = (startId) => {
+    if (reachCache.has(startId)) return reachCache.get(startId);
+    const vis = new Set();
+    const queue = [startId];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || vis.has(cur) || !stepById.has(cur)) continue;
+      vis.add(cur);
+      for (const nxt of forwardAdj.get(cur) || []) {
+        if (!vis.has(nxt)) queue.push(nxt);
+      }
+    }
+    reachCache.set(startId, vis);
+    return vis;
+  };
+
+  const findMergeStepId = (roots) => {
+    const reachSets = roots.map((r) => computeReachable(r));
+    const counts = new Map();
+    for (const set of reachSets) {
+      for (const id of set) {
+        counts.set(id, (counts.get(id) || 0) + 1);
+      }
+    }
+    const candidates = [];
+    for (const [id, cnt] of counts.entries()) {
+      if (cnt >= 2) candidates.push(id);
+    }
+    if (candidates.length === 0) return null;
+
+    // Earliest merge node: not strictly reachable from any other candidate
+    const earliest = candidates.filter((cand) => {
+      for (const other of candidates) {
+        if (other === cand) continue;
+        if (computeReachable(other).has(cand)) return false;
+      }
+      return true;
+    });
+    const pool = earliest.length > 0 ? earliest : candidates;
+    pool.sort((a, b) => (indexById.get(a) ?? 0) - (indexById.get(b) ?? 0));
+    return pool[0] || null;
+  };
+
+  const collectBranchSteps = (rootId, stopAtId, blockedSet) => {
+    const collected = [];
+    const localVisited = new Set();
+    const queue = [rootId];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || cur === stopAtId || blockedSet.has(cur) || localVisited.has(cur)) continue;
+      if (!stepById.has(cur)) continue;
+      localVisited.add(cur);
+      collected.push(cur);
+      const nexts = forwardAdj.get(cur) || [];
+      for (const nxt of nexts) {
+        if (nxt !== stopAtId && !blockedSet.has(nxt) && !localVisited.has(nxt)) {
+          queue.push(nxt);
+        }
+      }
+    }
+    collected.sort((a, b) => (indexById.get(a) ?? 0) - (indexById.get(b) ?? 0));
+    return collected;
+  };
+
+  const getStepExitTarget = (stepId, fallbackTarget) => {
+    const s = stepById.get(stepId);
+    if (!s) return fallbackTarget || "END";
+    for (const pe of asArray(s.transitions?.on_pass)) {
+      if (pe?.goto) return pe.goto;
+      if (Array.isArray(pe?.parallel) && pe.parallel.length > 0) return pe.parallel[0];
+    }
+    return fallbackTarget || "END";
+  };
+
+  const items = [];
+  const emitted = new Set();
+  const pendingJoinBanners = new Map();
+
+  const emitStep = (stepId) => {
+    if (!stepId || emitted.has(stepId) || !stepById.has(stepId)) return;
+    emitted.add(stepId);
+    const step = stepById.get(stepId);
+    const stepIndex = indexById.get(stepId);
+    const joinBanner = pendingJoinBanners.get(stepId) || null;
+    if (joinBanner) pendingJoinBanners.delete(stepId);
+
+    items.push({
+      type: "step",
+      stepId,
+      stepIndex,
+      joinBanner,
+    });
+
+    const { kind, specs } = getForwardBranchSpecs(step);
+    const unemittedSpecs = specs.filter((sp) => !emitted.has(sp.target));
+    if (specs.length >= 2 && unemittedSpecs.length >= 1) {
+      const roots = specs.map((sp) => sp.target);
+      const joinStepId = findMergeStepId(roots);
+
+      // Reserve other branch roots & their exclusive subtrees so branches don't steal each other's steps
+      const branches = [];
+      const claimedByFork = new Set(emitted);
+      if (joinStepId) claimedByFork.add(joinStepId);
+
+      // Compute nodes reachable from each branch (excluding joinStepId and downstream of joinStepId)
+      const joinDownstream = joinStepId ? computeReachable(joinStepId) : new Set();
+
+      specs.forEach((sp, bIdx) => {
+        if (sp.target === joinStepId) {
+          branches.push({
+            id: `${stepId}_b${bIdx}`,
+            index: bIdx,
+            label: sp.condition ? `Skip (${sp.condition})` : `Direct → ${getStepLabel(joinStepId)}`,
+            condition: sp.condition,
+            rootTargetId: sp.target,
+            stepIds: [],
+            stepIndices: [],
+            exitTarget: joinStepId,
+            exitTargetName: getStepLabel(joinStepId),
+            isDirectBypass: true,
+          });
+          return;
+        }
+        const blocked = new Set(claimedByFork);
+        for (const d of joinDownstream) blocked.add(d);
+        // Prevent stealing another branch's root
+        for (let j = 0; j < specs.length; j++) {
+          if (j !== bIdx && specs[j].target !== joinStepId) {
+            blocked.add(specs[j].target);
+          }
+        }
+        const branchStepIds = collectBranchSteps(sp.target, joinStepId, blocked);
+        for (const bid of branchStepIds) {
+          claimedByFork.add(bid);
+          emitted.add(bid);
+        }
+        const lastId = branchStepIds.length > 0 ? branchStepIds[branchStepIds.length - 1] : sp.target;
+        const exitTarget = joinStepId || getStepExitTarget(lastId, "END");
+        const exitTargetName = BUILDER_TERMINAL_STATES.has(exitTarget)
+          ? exitTarget
+          : getStepLabel(exitTarget);
+
+        branches.push({
+          id: `${stepId}_b${bIdx}`,
+          index: bIdx,
+          label:
+            branchStepIds.length > 0
+              ? getStepLabel(branchStepIds[0])
+              : sp.condition || getStepLabel(sp.target),
+          condition: sp.condition,
+          rootTargetId: sp.target,
+          stepIds: branchStepIds,
+          stepIndices: branchStepIds.map((id) => indexById.get(id)),
+          exitTarget,
+          exitTargetName,
+          isDirectBypass: branchStepIds.length === 0,
+        });
+      });
+
+      const totalStepCount = branches.reduce((acc, b) => acc + b.stepIds.length, 0);
+      if (totalStepCount > 0) {
+        const joinStep = joinStepId ? stepById.get(joinStepId) : null;
+        const joinMode = joinStep?.trigger?.join || (kind === "parallel" ? "all" : "any");
+        const fromStepIds = branches.map((b) =>
+          b.stepIds.length > 0 ? b.stepIds[b.stepIds.length - 1] : stepId,
+        );
+        const fromStepNames = fromStepIds.map((id) => getStepLabel(id));
+
+        items.push({
+          type: "fork",
+          id: `fork_${stepId}`,
+          kind: kind === "parallel" ? "parallel" : "conditional",
+          sourceStepId: stepId,
+          sourceStepName: getStepLabel(stepId),
+          joinStepId: joinStepId || null,
+          joinStepName: joinStepId ? getStepLabel(joinStepId) : null,
+          joinMode,
+          totalStepCount,
+          branches,
+        });
+
+        if (joinStepId && !emitted.has(joinStepId)) {
+          pendingJoinBanners.set(joinStepId, {
+            fromStepIds,
+            fromStepNames,
+            joinMode,
+            forkKind: kind === "parallel" ? "parallel" : "conditional",
+          });
+          emitStep(joinStepId);
+        }
+      }
+    }
+  };
+
+  for (const s of steps) {
+    if (!s?.id || emitted.has(s.id)) continue;
+    emitStep(s.id);
+  }
+
+  // Fallback for any malformed steps without valid ids
+  steps.forEach((s, idx) => {
+    if (!s?.id) {
+      items.push({ type: "step", stepId: `__idx_${idx}`, stepIndex: idx, joinBanner: null });
+    }
+  });
+
+  return { items };
+}

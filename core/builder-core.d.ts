@@ -74,4 +74,49 @@ export declare function insertStepAndRewire(
   doc: WorkflowDoc,
   afterIdx: number,
 ): { doc: WorkflowDoc; newStep: WorkflowStep };
+export interface BuilderJoinBanner {
+  fromStepIds: string[];
+  fromStepNames: string[];
+  joinMode: string;
+  forkKind: "parallel" | "conditional";
+}
+
+export interface BuilderForkBranch {
+  id: string;
+  index: number;
+  label: string;
+  condition: string;
+  rootTargetId: string;
+  stepIds: string[];
+  stepIndices: number[];
+  exitTarget: string;
+  exitTargetName: string;
+  isDirectBypass: boolean;
+}
+
+export interface BuilderRenderStepItem {
+  type: "step";
+  stepId: string;
+  stepIndex: number;
+  joinBanner: BuilderJoinBanner | null;
+}
+
+export interface BuilderRenderForkItem {
+  type: "fork";
+  id: string;
+  kind: "parallel" | "conditional";
+  sourceStepId: string;
+  sourceStepName: string;
+  joinStepId: string | null;
+  joinStepName: string | null;
+  joinMode: string;
+  totalStepCount: number;
+  branches: BuilderForkBranch[];
+}
+
+export type BuilderRenderItem = BuilderRenderStepItem | BuilderRenderForkItem;
+
 export declare function validateBuilderDoc(doc: WorkflowDoc | null | undefined): WorkflowDiagnostic[];
+export declare function buildBuilderRenderTree(
+  doc: WorkflowDoc | null | undefined,
+): { items: BuilderRenderItem[] };
