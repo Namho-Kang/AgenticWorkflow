@@ -120,6 +120,20 @@ function createEmptyStep(index: number, prevStepId?: string): WorkflowStep {
 }
 
 function createStarterWorkflow(): WorkflowDoc {
+  const step1: WorkflowStep = {
+    id: "step_1",
+    name: "Step 1",
+    trigger: { type: "manual" },
+    inputs: [],
+    executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+    instructions: "",
+    verification: [],
+    outputs: [],
+    transitions: {
+      on_pass: { goto: "END" },
+    },
+  };
+  step1.instructions = buildAutoPromptPreview(step1, [step1]);
   return {
     specVersion: "0.4",
     kind: "AgenticWorkflow",
@@ -133,21 +147,7 @@ function createStarterWorkflow(): WorkflowDoc {
       dir: "",
       variables: [],
     },
-    steps: [
-      {
-        id: "step_1",
-        name: "Step 1",
-        trigger: { type: "manual" },
-        inputs: [],
-        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
-        instructions: "",
-        verification: [],
-        outputs: [],
-        transitions: {
-          on_pass: { goto: "END" },
-        },
-      },
-    ],
+    steps: [step1],
   };
 }
 
@@ -559,9 +559,14 @@ export function WorkflowBuilderCore({
   const updateDoc = useCallback((updater: (prev: WorkflowDoc) => WorkflowDoc) => {
     setDoc((prev) => {
       if (!prev) return prev;
-      const next = updater(prev);
+      const rawNext = updater(prev);
+      const syncedSteps = (rawNext.steps ?? []).map((s) =>
+        s.uses !== undefined
+          ? s
+          : { ...s, instructions: buildAutoPromptPreview(s, rawNext.steps ?? []) },
+      );
       setDirty(true);
-      return next;
+      return { ...rawNext, steps: syncedSteps };
     });
     setBuilderDraftRev((r) => r + 1);
   }, []);
@@ -1832,7 +1837,7 @@ export function WorkflowBuilderCore({
                     {/* Expanded Step Editor Body */}
                     {expanded && (
                       <View style={{ padding: compact ? 10 : 12, gap: 12 }}>
-                        {/* Identity: Name + ID + Sub-workflow uses */}
+                        {/* Identity: Name + ID */}
                         <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
                           <View style={{ flex: 1 }}>
                             <Text style={labelStyle}>Step Name</Text>
@@ -1868,6 +1873,189 @@ export function WorkflowBuilderCore({
                             />
                           </View>
                         </View>
+
+                        {/* Run as (AI Agent vs Sub-workflow) + Execution Mode */}
+                        {(() => {
+                          const isSubworkflow = step.uses !== undefined;
+                          return (
+                            <View style={{ gap: 8 }}>
+                              <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
+                                <View style={{ flex: 1 }}>
+                                  <Text style={labelStyle}>Run as</Text>
+                                  {renderDropdown(
+                                    "Run as",
+                                    isSubworkflow ? "subworkflow" : "agent",
+                                    [
+                                      { value: "agent", label: "Run an AI agent" },
+                                      { value: "subworkflow", label: "Call another workflow" },
+                                    ],
+                                    (kind) =>
+                                      updateStep(idx, (s) => {
+                                        if (kind === "subworkflow") {
+                                          return { ...s, uses: s.uses ?? "" };
+                                        }
+                                        const nextStep: WorkflowStep = {
+                                          ...s,
+                                          executor: s.executor ?? {
+                                            agent: "orchestrator",
+                                            model: "orchestrator",
+                                            effort: "medium",
+                                          },
+                                        };
+                                        delete nextStep.uses;
+                                        delete nextStep.with;
+                                        return nextStep;
+                                      }),
+                                  )}
+                                </View>
+                                <View style={{ flex: 1 }}>
+                                  <Text style={labelStyle}>Execution Mode</Text>
+                                  {renderDropdown(
+                                    "Execution Mode",
+                                    step.execution?.mode ?? "single",
+                                    [
+                                      { value: "single", label: "Single run" },
+                                      {
+                                        value: "for_each",
+                                        label: "Multiple parallel runs (for_each)",
+                                      },
+                                    ],
+                                    (mode) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        execution:
+                                          mode === "single"
+                                            ? undefined
+                                            : {
+                                                mode: "for_each",
+                                                items: s.execution?.items ?? "",
+                                                item_key: s.execution?.item_key ?? "items",
+                                                dependency_field: s.execution?.dependency_field,
+                                                max_concurrency:
+                                                  s.execution?.max_concurrency ?? 3,
+                                              },
+                                      })),
+                                  )}
+                                </View>
+                              </View>
+
+                              {isSubworkflow && (
+                                <View
+                                  style={{
+                                    padding: 8,
+                                    borderRadius: 8,
+                                    borderWidth: 1,
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface0,
+                                    gap: 8,
+                                  }}
+                                >
+                                  <View style={{ gap: 4 }}>
+                                    <Text style={labelStyle}>Workflow to call (uses)</Text>
+                                    <TextInput
+                                      value={step.uses ?? ""}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => ({ ...s, uses: text }))
+                                      }
+                                      autoCapitalize="none"
+                                      placeholder="./.agenticWorkflows/qa-pipeline.yaml"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={inputStyle}
+                                    />
+                                  </View>
+
+                                  <View style={{ gap: 6 }}>
+                                    <View
+                                      style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                      }}
+                                    >
+                                      <Text style={labelStyle}>Parameters (with)</Text>
+                                      <Pressable
+                                        accessibilityRole="button"
+                                        onPress={() =>
+                                          updateStep(idx, (s) => {
+                                            const cur =
+                                              s.with && typeof s.with === "object"
+                                                ? { ...s.with }
+                                                : {};
+                                            let n = Object.keys(cur).length + 1;
+                                            while (`param_${n}` in cur) n += 1;
+                                            cur[`param_${n}`] = "";
+                                            return { ...s, with: cur };
+                                          })
+                                        }
+                                        style={btnStyle()}
+                                      >
+                                        <Text style={btnTextStyle()}>+ Param</Text>
+                                      </Pressable>
+                                    </View>
+                                    {Object.entries(step.with ?? {}).map(([wk, wv], wIdx) => (
+                                      <View
+                                        key={`with-${wIdx}`}
+                                        style={{
+                                          flexDirection: "row",
+                                          alignItems: "center",
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <TextInput
+                                          value={wk}
+                                          onChangeText={(nextKey) => {
+                                            const trimmed = nextKey.trim();
+                                            if (!trimmed || trimmed === wk) return;
+                                            updateStep(idx, (s) => {
+                                              const next: Record<string, string> = {};
+                                              for (const [k, v] of Object.entries(s.with ?? {})) {
+                                                next[k === wk ? trimmed : k] = String(v ?? "");
+                                              }
+                                              return { ...s, with: next };
+                                            });
+                                          }}
+                                          autoCapitalize="none"
+                                          placeholder="param_key"
+                                          placeholderTextColor={theme.colors.foregroundMuted}
+                                          style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                                        />
+                                        <TextInput
+                                          value={String(wv ?? "")}
+                                          onChangeText={(text) =>
+                                            updateStep(idx, (s) => ({
+                                              ...s,
+                                              with: { ...(s.with ?? {}), [wk]: text },
+                                            }))
+                                          }
+                                          placeholder="value or {var}"
+                                          placeholderTextColor={theme.colors.foregroundMuted}
+                                          style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                                        />
+                                        <Pressable
+                                          accessibilityRole="button"
+                                          onPress={() =>
+                                            updateStep(idx, (s) => {
+                                              const next = { ...(s.with ?? {}) };
+                                              delete next[wk];
+                                              return {
+                                                ...s,
+                                                with:
+                                                  Object.keys(next).length > 0 ? next : undefined,
+                                              };
+                                            })
+                                          }
+                                          style={btnStyle()}
+                                        >
+                                          <Text style={btnTextStyle()}>✕</Text>
+                                        </Pressable>
+                                      </View>
+                                    ))}
+                                  </View>
+                                </View>
+                              )}
+                            </View>
+                          );
+                        })()}
 
                         {/* Trigger Section */}
                         {(() => {
@@ -2088,34 +2276,9 @@ export function WorkflowBuilderCore({
                           );
                         })()}
 
-                        {/* Execution Mode (single | for_each) */}
-                        <View style={{ gap: 6 }}>
-                          <Text style={labelStyle}>Execution Mode</Text>
-                          {renderDropdown(
-                            "Execution Mode",
-                            step.execution?.mode ?? "single",
-                            [
-                              { value: "single", label: "Single run" },
-                              { value: "for_each", label: "Multiple parallel runs (for_each)" },
-                            ],
-                            (mode) =>
-                              updateStep(idx, (s) => ({
-                                ...s,
-                                execution:
-                                  mode === "single"
-                                    ? undefined
-                                    : {
-                                        mode: "for_each",
-                                        items: s.execution?.items ?? "",
-                                        item_key: s.execution?.item_key ?? "items",
-                                        dependency_field: s.execution?.dependency_field,
-                                        max_concurrency: s.execution?.max_concurrency ?? 3,
-                                      },
-                              })),
-                          )}
-
-                          {step.execution?.mode === "for_each" && (
-                            <View style={{ gap: 8 }}>
+                        {/* for_each configuration (only when Execution Mode == for_each) */}
+                        {step.execution?.mode === "for_each" && (
+                          <View style={{ gap: 8 }}>
                               <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
                                 <View style={{ flex: 1 }}>
                                   <Text style={labelStyle}>Items Source</Text>
@@ -2190,10 +2353,10 @@ export function WorkflowBuilderCore({
                                 </View>
                               </View>
                             </View>
-                          )}
-                        </View>
+                        )}
 
-                        {/* Executor Section */}
+                        {/* Executor Section (only when Run as == AI agent) */}
+                        {step.uses === undefined && (
                         <View style={{ gap: 6 }}>
                           <Text style={labelStyle}>Executor</Text>
                           <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
@@ -2275,19 +2438,6 @@ export function WorkflowBuilderCore({
 
                           <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
                             <View style={{ flex: 1 }}>
-                              <Text style={labelStyle}>Reusable Sub-workflow (uses, optional)</Text>
-                              <TextInput
-                                value={step.uses ?? ""}
-                                onChangeText={(text) =>
-                                  updateStep(idx, (s) => ({ ...s, uses: text.trim() || undefined }))
-                                }
-                                autoCapitalize="none"
-                                placeholder="e.g. ./sub-workflow.yaml"
-                                placeholderTextColor={theme.colors.foregroundMuted}
-                                style={inputStyle}
-                              />
-                            </View>
-                            <View style={{ width: compact ? undefined : 120 }}>
                               <Text style={labelStyle}>Timeout (sec)</Text>
                               <TextInput
                                 value={
@@ -2314,8 +2464,8 @@ export function WorkflowBuilderCore({
                                 style={inputStyle}
                               />
                             </View>
-                            <View style={{ width: compact ? undefined : 120 }}>
-                              <Text style={labelStyle}>Max Runs</Text>
+                            <View style={{ flex: 1 }}>
+                              <Text style={labelStyle}>Max Runs (bounds.max)</Text>
                               <TextInput
                                 value={step.bounds?.max != null ? String(step.bounds.max) : ""}
                                 keyboardType="numeric"
@@ -2335,99 +2485,8 @@ export function WorkflowBuilderCore({
                               />
                             </View>
                           </View>
-
-                          {Boolean(step.uses?.trim()) && (
-                            <View
-                              style={{
-                                padding: 8,
-                                borderRadius: 8,
-                                borderWidth: 1,
-                                borderColor: theme.colors.border,
-                                backgroundColor: theme.colors.surface0,
-                                gap: 6,
-                              }}
-                            >
-                              <View
-                                style={{
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                }}
-                              >
-                                <Text style={labelStyle}>Sub-workflow Parameters (with)</Text>
-                                <Pressable
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => {
-                                      const cur =
-                                        s.with && typeof s.with === "object" ? { ...s.with } : {};
-                                      let n = Object.keys(cur).length + 1;
-                                      while (`param_${n}` in cur) n += 1;
-                                      cur[`param_${n}`] = "";
-                                      return { ...s, with: cur };
-                                    })
-                                  }
-                                  style={btnStyle()}
-                                >
-                                  <Text style={btnTextStyle()}>+ Param</Text>
-                                </Pressable>
-                              </View>
-                              {Object.entries(step.with ?? {}).map(([wk, wv], wIdx) => (
-                                <View
-                                  key={`with-${wIdx}`}
-                                  style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
-                                >
-                                  <TextInput
-                                    value={wk}
-                                    onChangeText={(nextKey) => {
-                                      const trimmed = nextKey.trim();
-                                      if (!trimmed || trimmed === wk) return;
-                                      updateStep(idx, (s) => {
-                                        const next: Record<string, string> = {};
-                                        for (const [k, v] of Object.entries(s.with ?? {})) {
-                                          next[k === wk ? trimmed : k] = String(v ?? "");
-                                        }
-                                        return { ...s, with: next };
-                                      });
-                                    }}
-                                    autoCapitalize="none"
-                                    placeholder="param_key"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
-                                  />
-                                  <TextInput
-                                    value={String(wv ?? "")}
-                                    onChangeText={(text) =>
-                                      updateStep(idx, (s) => ({
-                                        ...s,
-                                        with: { ...(s.with ?? {}), [wk]: text },
-                                      }))
-                                    }
-                                    placeholder="value or {var}"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
-                                  />
-                                  <Pressable
-                                    accessibilityRole="button"
-                                    onPress={() =>
-                                      updateStep(idx, (s) => {
-                                        const next = { ...(s.with ?? {}) };
-                                        delete next[wk];
-                                        return {
-                                          ...s,
-                                          with: Object.keys(next).length > 0 ? next : undefined,
-                                        };
-                                      })
-                                    }
-                                    style={btnStyle()}
-                                  >
-                                    <Text style={btnTextStyle()}>✕</Text>
-                                  </Pressable>
-                                </View>
-                              ))}
-                            </View>
-                          )}
                         </View>
+                        )}
 
                         {/* Inputs */}
                         <View style={{ gap: 6 }}>
