@@ -523,77 +523,7 @@ function resolveProviderRuntime(runtimeId, step, catalog) {
   };
 }
 
-const CLAUDE_BUILTIN_AGENTS = new Set([
-  'claude',
-  'claude-code-guide',
-  'explore',
-  'general-purpose',
-  'plan',
-  'statusline-setup',
-  'web-fetch',
-]);
-
-function scanAgentNamesInDir(dirPath, outSet) {
-  try {
-    if (!dirPath || !fs.existsSync(dirPath)) return;
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const ent of entries) {
-      if (!ent.isFile()) continue;
-      if (!/\.(md|markdown|yaml|yml|json)$/i.test(ent.name)) continue;
-      const stem = ent.name.replace(/\.(md|markdown|yaml|yml|json)$/i, '').trim().toLowerCase();
-      if (stem) outSet.add(stem);
-      if (/\.(md|markdown)$/i.test(ent.name)) {
-        try {
-          const head = fs.readFileSync(path.join(dirPath, ent.name), 'utf8').slice(0, 600);
-          const fmMatch = head.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
-          if (fmMatch) {
-            const nameMatch = fmMatch[1].match(/^\s*name\s*:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
-            if (nameMatch?.[1]) outSet.add(nameMatch[1].trim().toLowerCase());
-          }
-        } catch {
-          // ignore unreadable frontmatter
-        }
-      }
-    }
-  } catch {
-    // ignore missing or inaccessible agent dir
-  }
-}
-
-function isAgentInstalledForCli(kind, agentName, cwd) {
-  const norm = String(agentName || '').trim().toLowerCase();
-  if (!norm) return false;
-  const home = os.homedir();
-  const baseCwd = cwd ? path.resolve(cwd) : process.cwd();
-  const found = new Set();
-
-  if (kind === 'claude') {
-    if (CLAUDE_BUILTIN_AGENTS.has(norm)) return true;
-    scanAgentNamesInDir(path.join(baseCwd, '.claude', 'agents'), found);
-    scanAgentNamesInDir(path.join(home, '.claude', 'agents'), found);
-    return found.has(norm);
-  }
-  if (kind === 'agy') {
-    scanAgentNamesInDir(path.join(baseCwd, '.agents'), found);
-    scanAgentNamesInDir(path.join(baseCwd, '.agents', 'agents'), found);
-    scanAgentNamesInDir(path.join(home, '.gemini', 'config', 'agents'), found);
-    scanAgentNamesInDir(path.join(home, '.gemini', 'agents'), found);
-    return found.has(norm);
-  }
-  if (kind === 'opencode') {
-    scanAgentNamesInDir(path.join(baseCwd, '.opencode', 'agents'), found);
-    scanAgentNamesInDir(path.join(home, '.config', 'opencode', 'agents'), found);
-    return found.has(norm);
-  }
-  if (kind === 'kiro') {
-    scanAgentNamesInDir(path.join(baseCwd, '.kiro', 'agents'), found);
-    scanAgentNamesInDir(path.join(home, '.kiro', 'agents'), found);
-    return found.has(norm);
-  }
-  return true;
-}
-
-function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { headlessDirect = false, cwd = null } = {}) {
+function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { headlessDirect = false } = {}) {
   const binLower = String(binary || '').toLowerCase();
   const kind =
     runtimeId === 'claude-code' || binLower.endsWith('/claude') || binLower === 'claude'
@@ -639,10 +569,7 @@ function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { hea
   const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : '';
 
   const rawAgent = String(step?.executor?.agent || '').trim();
-  const requestedAgent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : '';
-  const agentInstalled = requestedAgent ? isAgentInstalledForCli(kind, requestedAgent, cwd) : false;
-  const agent = agentInstalled ? requestedAgent : '';
-  const skippedAgent = requestedAgent && !agentInstalled ? requestedAgent : '';
+  const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : '';
 
   const argv = [binary];
   let postLaunchPrompt = null;
@@ -699,7 +626,7 @@ function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { hea
     argv.push(prompt);
   }
 
-  return { argv, postLaunchPrompt, kind, model, effort, agent, skippedAgent };
+  return { argv, postLaunchPrompt, kind, model, effort, agent };
 }
 
 // ---------------------------------------------------------------------------
@@ -710,12 +637,63 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function spawnAsync(command, args, { cwd, shell = false, timeoutMs = 180000, env = process.env } = {}) {
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, '');
+}
+
+function spawnAsync(
+  command,
+  args,
+  { cwd, shell = false, timeoutMs = 180000, env = process.env, onStdoutLine = null, onStderrLine = null } = {}
+) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
+    let stdoutLineBuf = '';
+    let stderrLineBuf = '';
     let settled = false;
     let timedOut = false;
+
+    const emitLines = (chunkText, isStderr) => {
+      const cb = isStderr ? onStderrLine : onStdoutLine;
+      if (typeof cb !== 'function') return;
+      const combined = (isStderr ? stderrLineBuf : stdoutLineBuf) + chunkText;
+      const parts = combined.split(/\r?\n/);
+      const tail = parts.pop() || '';
+      if (isStderr) stderrLineBuf = tail;
+      else stdoutLineBuf = tail;
+      for (const raw of parts) {
+        const clean = stripAnsi(raw).trimEnd();
+        if (clean.trim()) {
+          try {
+            cb(clean);
+          } catch {
+            // ignore logger error
+          }
+        }
+      }
+    };
+
+    const flushLineBuffers = () => {
+      if (typeof onStdoutLine === 'function' && stdoutLineBuf) {
+        const clean = stripAnsi(stdoutLineBuf).trimEnd();
+        stdoutLineBuf = '';
+        if (clean.trim()) {
+          try {
+            onStdoutLine(clean);
+          } catch {}
+        }
+      }
+      if (typeof onStderrLine === 'function' && stderrLineBuf) {
+        const clean = stripAnsi(stderrLineBuf).trimEnd();
+        stderrLineBuf = '';
+        if (clean.trim()) {
+          try {
+            onStderrLine(clean);
+          } catch {}
+        }
+      }
+    };
 
     const child = spawn(command, args, {
       cwd,
@@ -746,16 +724,21 @@ function spawnAsync(command, args, { cwd, shell = false, timeoutMs = 180000, env
         : null;
 
     child.stdout?.on('data', (chunk) => {
-      if (stdout.length < 256 * 1024) stdout += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (stdout.length < 256 * 1024) stdout += text;
+      emitLines(text, false);
     });
     child.stderr?.on('data', (chunk) => {
-      if (stderr.length < 256 * 1024) stderr += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (stderr.length < 256 * 1024) stderr += text;
+      emitLines(text, true);
     });
 
     const finish = (code, error = null) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      flushLineBuffers();
       resolve({
         exitCode: code,
         stdout,
@@ -774,7 +757,7 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
   const safeStep = String(step.id || 'step').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20).toLowerCase();
   const safeWf = String(workflowId || 'workflow').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20);
   const termName = `${safeStep}_${String(Date.now()).slice(-4)}_${crypto.randomBytes(1).toString('hex')}`.slice(0, 31);
-  const { argv, postLaunchPrompt, kind, model, effort, skippedAgent } = buildProviderInvocation(
+  const { argv, postLaunchPrompt, kind, model, effort } = buildProviderInvocation(
     runtimeId,
     binary,
     step,
@@ -782,12 +765,8 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
     profile,
     {
       headlessDirect: false,
-      cwd,
     }
   );
-  if (skippedAgent) {
-    onLog(`[Herdr Core] Agent "${skippedAgent}" not found locally — omitting --agent and using step prompt role.`);
-  }
 
   onLog(`[Herdr Core] Launching persistent session "${termName}" (${kind}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''})`);
 
@@ -885,10 +864,17 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
 
   const readRes = runHcCmd(['read', termAddr], { timeout: 15000 });
   const transcript = typeof readRes.data === 'string' ? readRes.data : readRes.stdout || '';
-  const detailSnippet = transcript.trim().slice(-600);
+  const cleanLines = stripAnsi(transcript)
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim());
+  for (const line of cleanLines.slice(-80)) {
+    onLog(line, ok ? 'info' : 'error');
+  }
+  const detailSnippet = cleanLines.join('\n').slice(-600);
   const fullError = !ok && error && detailSnippet ? `${error} — ${detailSnippet}` : error;
 
-  onLog(`[Herdr Core] Session "${termAddr}" ${ok ? 'completed' : `failed: ${fullError}`}`);
+  onLog(`[Herdr Core] Session "${termAddr}" ${ok ? 'completed' : `failed: ${fullError}`}`, ok ? 'ok' : 'error');
 
   return {
     ok,
@@ -929,32 +915,34 @@ async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, ca
     }
   }
 
-  const { argv, kind, model, effort, skippedAgent } = buildProviderInvocation(
+  const { argv, kind, model, effort, agent } = buildProviderInvocation(
     resolved.runtimeId,
     resolved.binary,
     step,
     prompt,
     resolved.profile,
-    { headlessDirect: true, cwd }
+    { headlessDirect: true }
   );
 
-  if (skippedAgent) {
-    onLog(`[CLI] Agent "${skippedAgent}" not found locally — omitting --agent and using step prompt role.`);
-  }
-  onLog(`[CLI] Running ${kind} (${argv[0]}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''}) timeout=${timeoutSec}s`);
+  onLog(
+    `[CLI] Running ${kind} (${argv[0]}${agent ? ` · --agent ${agent}` : ''}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''}) cwd=${cwd} timeout=${timeoutSec}s`,
+    'cmd'
+  );
   const res = await spawnAsync(argv[0], argv.slice(1), {
     cwd,
     shell: false,
     timeoutMs: timeoutSec * 1000,
+    onStdoutLine: (line) => onLog(line, 'info'),
+    onStderrLine: (line) => onLog(line, 'error'),
   });
 
   const ok = res.exitCode === 0 && !res.timedOut && !res.error;
-  const detail = (res.stderr || res.stdout || '').trim().slice(-800);
+  const detail = stripAnsi(res.stderr || res.stdout || '').trim().slice(-800);
   const errorMsg = ok
     ? null
     : res.error || (detail ? `CLI exited with code ${res.exitCode}: ${detail}` : `CLI exited with code ${res.exitCode}`);
   if (ok) {
-    onLog(`[CLI] ${kind} completed (exit 0)`);
+    onLog(`[CLI] ${kind} completed (exit 0)`, 'ok');
   }
   return {
     ok,
@@ -1368,7 +1356,7 @@ export async function executeWorkflowHeadless(
               catalog,
               useHerdr,
               timeoutSec,
-              onLog: (m) => logStep(`[item:${item.id}] ${m}`),
+              onLog: (m, lvl) => logStep(`[item:${item.id}] ${m}`, lvl || 'info'),
             });
             return { ok: execRes.ok, item, error: execRes.error, stdout: execRes.stdout };
           },
@@ -1404,7 +1392,7 @@ export async function executeWorkflowHeadless(
           catalog,
           useHerdr,
           timeoutSec,
-          onLog: (m) => logStep(m),
+          onLog: (m, lvl) => logStep(m, lvl || 'info'),
         });
         if (!execRes.ok) {
           stepExecutionOk = false;
@@ -1446,7 +1434,13 @@ export async function executeWorkflowHeadless(
           } else {
             logStep(`Running deterministic gate "${gateId}": $ ${cmd}`, 'cmd');
             const cmdTimeout = Math.min(timeoutSec, 300) * 1000;
-            const res = await spawnAsync(cmd, [], { cwd: workingDir, shell: true, timeoutMs: cmdTimeout });
+            const res = await spawnAsync(cmd, [], {
+              cwd: workingDir,
+              shell: true,
+              timeoutMs: cmdTimeout,
+              onStdoutLine: (line) => logStep(line, 'info'),
+              onStderrLine: (line) => logStep(line, 'error'),
+            });
             const ok = !res.timedOut && res.exitCode === expected;
             verificationCtx[gateId] = {
               exitCode: res.exitCode,
@@ -1515,7 +1509,7 @@ export async function executeWorkflowHeadless(
                   catalog,
                   useHerdr,
                   timeoutSec: Math.min(timeoutSec, 180),
-                  onLog: (m) => logStep(`[judge:${gateId}] ${m}`),
+                  onLog: (m, lvl) => logStep(`[judge:${gateId}] ${m}`, lvl || 'info'),
                 });
                 if (!judgeRun.ok) {
                   ok = false;
