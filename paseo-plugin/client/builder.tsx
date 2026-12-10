@@ -4346,7 +4346,7 @@ export function WorkflowBuilderCore({
                     </View>
                   </View>
 
-                  {/* Per-Branch Cards (clean 1px card + subtle 2px left branch color) */}
+                  {/* Per-Branch Cards (uniform 1px colored border, zero left accent stripe) */}
                   <View style={{ gap: 10 }}>
                     {visibleBranches.map((br) => {
                       const accent = branchAccents[br.index % branchAccents.length];
@@ -4356,9 +4356,7 @@ export function WorkflowBuilderCore({
                           style={{
                             borderRadius: 10,
                             borderWidth: 1,
-                            borderColor: theme.colors.border,
-                            borderLeftWidth: 2,
-                            borderLeftColor: accent,
+                            borderColor: accent,
                             backgroundColor: theme.colors.surface1,
                             padding: 10,
                             gap: 8,

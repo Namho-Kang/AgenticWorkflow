@@ -11095,7 +11095,12 @@ steps:
 
       const parallelPeersMap = getParallelPeersMap(doc);
       const { labelByStep: vbStepLabels } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
-      const BRANCH_ACCENTS = ['#3b82f6', '#14b8a6', '#d97706', '#e11d48'];
+      const BRANCH_TONES = [
+        { dot: '#3b82f6', border: 'rgba(59, 130, 246, 0.28)', bg: 'rgba(59, 130, 246, 0.04)' },
+        { dot: '#14b8a6', border: 'rgba(20, 184, 166, 0.28)', bg: 'rgba(20, 184, 166, 0.04)' },
+        { dot: '#d97706', border: 'rgba(217, 119, 6, 0.28)', bg: 'rgba(217, 119, 6, 0.04)' },
+        { dot: '#e11d48', border: 'rgba(225, 29, 72, 0.28)', bg: 'rgba(225, 29, 72, 0.04)' },
+      ];
 
       const renderStepCardHtml = (step, idx, { compact = false } = {}) => {
         if (!step || typeof step !== 'object') return '';
@@ -12014,15 +12019,15 @@ steps:
           const tabsHtml = [
             `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="all" class="vb-fork-tab st-seg-btn ${activeFilter === 'all' ? 'is-active' : ''} px-2.5 py-0.5 text-[11.5px]">All (${item.totalStepCount})</button>`,
             ...item.branches.map((br) => {
-              const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
+              const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
               const isSel = activeFilter === br.index;
-              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab st-seg-btn ${isSel ? 'is-active' : ''} inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11.5px] max-w-[165px]"><span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${accent};"></span><span class="truncate">${escapeHtml(br.label)}</span><span class="opacity-70 shrink-0">(${br.stepIds.length})</span></button>`;
+              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab st-seg-btn ${isSel ? 'is-active' : ''} inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11.5px] max-w-[165px]"><span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${tone.dot};"></span><span class="truncate">${escapeHtml(br.label)}</span><span class="opacity-70 shrink-0">(${br.stepIds.length})</span></button>`;
             }),
           ].join('');
 
           const branchesHtml = visibleBranches
             .map((br) => {
-              const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
+              const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
               let innerHtml = '';
               if (br.isDirectBypass) {
                 innerHtml = `<div class="py-2 text-[12px]" style="color: var(--ink-secondary);">Direct to <span class="font-medium" style="color: var(--ink);">${escapeHtml(br.exitTargetName)}</span>${br.condition ? ` <span class="font-mono text-[11px]" style="color: var(--muted);">(${escapeHtml(br.condition)})</span>` : ''}</div>`;
@@ -12040,10 +12045,10 @@ steps:
               }
 
               return `
-                <div class="rounded-[10px] p-2.5 space-y-2 min-w-0" style="background-color: var(--panel-subtle); border: 1px solid var(--line); border-left: 2px solid ${accent};">
+                <div class="rounded-[10px] p-2.5 space-y-2 min-w-0" style="background-color: ${tone.bg}; border: 1px solid ${tone.border};">
                   <div class="flex items-baseline justify-between gap-2 px-0.5">
                     <div class="flex items-center gap-2 min-w-0">
-                      <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${accent};"></span>
+                      <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${tone.dot};"></span>
                       <span class="text-[11.5px] font-medium shrink-0" style="color: var(--muted);">Branch ${br.index + 1}</span>
                       <span class="text-[11.5px]" style="color: var(--muted);">·</span>
                       <span class="text-[12.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(br.label)}</span>
