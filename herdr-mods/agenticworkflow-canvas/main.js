@@ -1491,7 +1491,7 @@ export default class AgenticWorkflowCanvas extends View {
       stepId,
       passed
         ? isEsc
-          ? "✓ Human Override Approved"
+          ? "✓ Human Escalation Approved"
           : "✓ Human Approved"
         : `${isEsc ? "✕ Human Escalation Aborted" : "✕ Human Rejected"}${comment ? ` — "${comment}"` : ""}`,
       passed ? "ok" : "error"
@@ -1509,12 +1509,12 @@ export default class AgenticWorkflowCanvas extends View {
     });
     appendLog(
       logStepId,
-      `⏸ HUMAN_ESCALATION: ${reasonMsg || "Retries exhausted"} — click "✓ Override" to continue or "✕ Abort" to stop.`,
+      `⏸ HUMAN_ESCALATION: ${reasonMsg || "Retries exhausted"} — click "✓ Continue" to proceed or "✕ Abort" to stop.`,
       "warn"
     );
     notify({
       title: `AgenticWorkflow: Human Escalation`,
-      body: `${cardStepId}: ${reasonMsg || "Retries exhausted — override or abort required."}`,
+      body: `${cardStepId}: ${reasonMsg || "Retries exhausted — continue or abort required."}`,
       level: "warning",
     });
     cx.notify();
@@ -2028,7 +2028,7 @@ export default class AgenticWorkflowCanvas extends View {
           div().id(`approve-${step.id}`).flex_1().h(28).rounded(8).bg("#10b981").text_color("#052e1c")
             .text_size(11).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "approve", cx))
-            .child(isEscalated ? "✓ Override" : "✓ Approve")
+            .child(isEscalated ? "✓ Continue" : "✓ Approve")
         )
         .child(
           div().id(`reject-${step.id}`).flex_1().h(28).rounded(8).bg("#f8717126").border_1().border_color("#f8717166")

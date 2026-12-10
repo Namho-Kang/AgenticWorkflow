@@ -44,12 +44,6 @@ steps:
         decisions:
           approve:
             outcome: pass
-          override_approve:
-            outcome: pass
-            inputSchema:
-              code_impact: { type: enum, values: [none, required], required: true }
-            mutate:
-              "outputs.design_meta.code_impact": "${{ decision.input.code_impact }}"
           reject:
             outcome: fail
             inputSchema:

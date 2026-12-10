@@ -979,20 +979,6 @@ function findForkJoinNodes(parallelTargets, stepMap) {
   return joinNodes;
 }
 
-function applyMutation(targetKey, value, outputsMap) {
-  // e.g. "outputs.design_meta.code_impact" -> outputsMap.design_meta.code_impact = value
-  const parts = String(targetKey || '').split('.').filter(Boolean);
-  if (parts.length < 2) return;
-  const start = parts[0] === 'outputs' ? 1 : 0;
-  let obj = outputsMap;
-  for (let i = start; i < parts.length - 1; i += 1) {
-    const k = parts[i];
-    if (!obj[k] || typeof obj[k] !== 'object') obj[k] = {};
-    obj = obj[k];
-  }
-  obj[parts[parts.length - 1]] = value;
-}
-
 /**
  * Execute an AgenticWorkflow YAML file or parsed document headlessly.
  */
@@ -1473,13 +1459,6 @@ export async function executeWorkflowHeadless(
             const input = { ...(res?.input || {}), ...(res?.comment ? { comment: res.comment } : {}) };
             humanComment = String(res?.comment || input.comment || '');
             lastHumanDecision = { decision: decName, outcome, input };
-
-            if (decDef?.mutate && typeof decDef.mutate === 'object') {
-              for (const [mKey, mTpl] of Object.entries(decDef.mutate)) {
-                const resolvedVal = substituteVars(mTpl, varValues, { ...baseExtraCtx, decision: lastHumanDecision });
-                applyMutation(mKey, resolvedVal, mergedOutputs);
-              }
-            }
 
             verificationCtx[gateId] = { outcome, decision: decName, input };
             emit('gate.human_resolved', {

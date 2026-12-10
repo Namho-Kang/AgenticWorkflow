@@ -245,11 +245,7 @@
             "required": ["outcome"],
             "properties": {
               "outcome": { "type": "string", "enum": ["pass", "fail"] },
-              "inputSchema": { "type": "object" },
-              "mutate": {
-                "type": "object",
-                "additionalProperties": { "type": "string" }
-              }
+              "inputSchema": { "type": "object" }
             }
           }
         }
