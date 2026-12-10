@@ -5,6 +5,8 @@ export type WorkspaceSyncFocusSource = "canvas" | "builder" | "run" | null;
 export interface WorkspaceDraftSyncState {
   doc?: WorkflowDoc | null;
   filePath?: string;
+  dirty?: boolean;
+  selectedProvider?: string;
   selectedStepId?: string | null;
   focusSource?: WorkspaceSyncFocusSource;
   revision: number;
@@ -25,6 +27,8 @@ function createDefaultState(): WorkspaceDraftSyncState {
   return {
     doc: undefined,
     filePath: undefined,
+    dirty: false,
+    selectedProvider: undefined,
     selectedStepId: null,
     focusSource: null,
     revision: 0,

@@ -452,10 +452,12 @@ export function WorkflowCanvasCore({
     if (fixedDoc) return;
     const files = listQuery.data?.files;
     if (!files || files.length === 0) return;
+    const synced = getWorkspaceSync(workspaceKey);
+    if (synced.doc && synced.dirty && !synced.filePath) return;
     if (!selectedFilePath || !files.some((f) => f.filePath === selectedFilePath)) {
       setSelectedFilePath(files[0].filePath);
     }
-  }, [fixedDoc, listQuery.data?.files, selectedFilePath]);
+  }, [fixedDoc, listQuery.data?.files, selectedFilePath, workspaceKey]);
 
   const loadQuery = useQuery({
     queryKey: ["agenticworkflow", "load", selectedFilePath ?? ""],
@@ -498,23 +500,43 @@ export function WorkflowCanvasCore({
 
   const providers = providersQuery.data?.providers ?? [];
   useEffect(() => {
-    if (selectedProvider || providers.length === 0) return;
+    if (providers.length === 0) return;
+    const syncedProvider = getWorkspaceSync(workspaceKey).selectedProvider;
+    if (syncedProvider && providers.some((p) => p.id === syncedProvider)) {
+      if (selectedProvider !== syncedProvider) setSelectedProvider(syncedProvider);
+      return;
+    }
+    if (selectedProvider) return;
     const available = providers.find((p) => p.available) ?? providers[0];
-    if (available) setSelectedProvider(available.id);
-  }, [providers, selectedProvider]);
+    if (available) {
+      setSelectedProvider(available.id);
+      updateWorkspaceSync(workspaceKey, { selectedProvider: available.id });
+    }
+  }, [providers, selectedProvider, workspaceKey]);
 
-  // Subscribe to real-time Builder <-> Canvas workspace draft & selection sync
+  // Subscribe to real-time Builder <-> Canvas workspace draft, host/provider & selection sync
   useEffect(() => {
     const applySyncState = (syncState: ReturnType<typeof getWorkspaceSync>, isInitial: boolean) => {
+      if (syncState.selectedProvider) {
+        setSelectedProvider((prev) =>
+          prev === syncState.selectedProvider ? prev : syncState.selectedProvider,
+        );
+      }
       if (!fixedDoc && syncState.doc !== undefined) {
         if (syncState.doc === null) {
           setSyncedDraft(null);
-        } else if (syncState.focusSource === "builder" || isInitial) {
+        } else if (syncState.focusSource === "builder" || isInitial || syncState.dirty) {
           setSyncedDraft({ doc: syncState.doc, filePath: syncState.filePath });
-          if (syncState.filePath && !fixedFilePath) {
-            setSelectedFilePath((prev) =>
-              syncState.focusSource === "builder" ? syncState.filePath : prev ?? syncState.filePath,
-            );
+          if (!fixedFilePath) {
+            if (syncState.filePath) {
+              setSelectedFilePath((prev) =>
+                syncState.focusSource === "builder" || syncState.dirty
+                  ? syncState.filePath
+                  : prev ?? syncState.filePath,
+              );
+            } else if (syncState.dirty) {
+              setSelectedFilePath(undefined);
+            }
           }
         }
       }
@@ -2532,6 +2554,12 @@ export function WorkflowCanvasCore({
                     onPress={() => {
                       setSyncedDraft(null);
                       setSelectedFilePath(wf.filePath);
+                      updateWorkspaceSync(workspaceKey, {
+                        doc: undefined,
+                        filePath: wf.filePath,
+                        dirty: false,
+                        focusSource: "canvas",
+                      });
                       setFilePickerOpen(false);
                     }}
                     style={{
@@ -2604,6 +2632,7 @@ export function WorkflowCanvasCore({
                     accessibilityRole="button"
                     onPress={() => {
                       setSelectedProvider(p.id);
+                      updateWorkspaceSync(workspaceKey, { selectedProvider: p.id });
                       setProviderPickerOpen(false);
                     }}
                     style={{
@@ -2926,12 +2955,12 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
   const activeWsId = selectedWsId ?? workspaceRefs[0]?.id;
 
   const openBuilderInScreen = useCallback((fp?: string) => {
-    if (fp) setActiveFilePath(fp);
+    setActiveFilePath(fp);
     setScreenMode("builder");
   }, []);
 
   const openCanvasInScreen = useCallback((fp?: string) => {
-    if (fp) setActiveFilePath(fp);
+    setActiveFilePath(fp);
     setScreenMode("canvas");
   }, []);
 

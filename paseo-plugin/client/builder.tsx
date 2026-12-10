@@ -212,14 +212,46 @@ export function WorkflowBuilderCore({
   const workspaceKey = workspaceId || effectiveCwd || "default";
   const activeFilePath = fixedFilePath ?? selectedFilePath;
 
+  // Restore unsaved draft & selected host/provider when remounting Builder (e.g. Canvas -> Builder)
+  const hydratedFromSyncKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (externalYaml !== undefined) return;
+    if (hydratedFromSyncKeyRef.current === workspaceKey) return;
+    hydratedFromSyncKeyRef.current = workspaceKey;
+    const synced = getWorkspaceSync(workspaceKey);
+    if (synced.selectedProvider) {
+      setSelectedProvider(synced.selectedProvider);
+    }
+    if (synced.doc && synced.dirty) {
+      const matchesTarget =
+        !fixedFilePath || !synced.filePath || synced.filePath === fixedFilePath;
+      if (matchesTarget) {
+        setSelectedFilePath(synced.filePath);
+        lastLoadedPathRef.current = synced.filePath;
+        setDoc(synced.doc);
+        setDirty(true);
+        setYamlError(null);
+        if (synced.doc.steps.length > 0) {
+          const focusId =
+            synced.selectedStepId && synced.doc.steps.some((s) => s.id === synced.selectedStepId)
+              ? synced.selectedStepId
+              : synced.doc.steps[0].id;
+          setExpandedSteps({ [focusId]: true });
+        }
+      }
+    }
+  }, [workspaceKey, externalYaml, fixedFilePath]);
+
   useEffect(() => {
     if (externalYaml) return;
     const files = listQuery.data?.files;
     if (!files || files.length === 0) return;
+    const synced = getWorkspaceSync(workspaceKey);
+    if (dirty || doc || (synced.doc && synced.dirty)) return;
     if (!selectedFilePath) {
       setSelectedFilePath(files[0].filePath);
     }
-  }, [externalYaml, listQuery.data?.files, selectedFilePath]);
+  }, [externalYaml, listQuery.data?.files, selectedFilePath, dirty, doc, workspaceKey]);
 
   const loadQuery = useQuery({
     queryKey: ["agenticworkflow", "load", selectedFilePath ?? ""],
@@ -234,17 +266,31 @@ export function WorkflowBuilderCore({
 
   const providers: ProviderSummary[] = providersQuery.data?.providers ?? [];
   useEffect(() => {
-    if (selectedProvider || providers.length === 0) return;
+    if (providers.length === 0) return;
+    const syncedProvider = getWorkspaceSync(workspaceKey).selectedProvider;
+    if (syncedProvider && providers.some((p) => p.id === syncedProvider)) {
+      if (selectedProvider !== syncedProvider) setSelectedProvider(syncedProvider);
+      return;
+    }
+    if (selectedProvider) return;
     const available = providers.find((p) => p.available) ?? providers[0];
-    if (available) setSelectedProvider(available.id);
-  }, [providers, selectedProvider]);
+    if (available) {
+      setSelectedProvider(available.id);
+      updateWorkspaceSync(workspaceKey, { selectedProvider: available.id });
+    }
+  }, [providers, selectedProvider, workspaceKey]);
 
-  // Hydrate from loadQuery when switching files
+  // Hydrate from loadQuery when switching files (never clobber unsaved dirty draft!)
   const lastLoadedPathRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (externalYaml !== undefined) return;
     if (!loadQuery.data) return;
-    if (lastLoadedPathRef.current === loadQuery.data.filePath && dirty) return;
+    if (dirty) return;
+    const synced = getWorkspaceSync(workspaceKey);
+    if (synced.doc && synced.dirty && (!synced.filePath || synced.filePath === loadQuery.data.filePath)) {
+      return;
+    }
+    if (lastLoadedPathRef.current === loadQuery.data.filePath && doc) return;
     lastLoadedPathRef.current = loadQuery.data.filePath;
     setDoc(loadQuery.data.doc);
     setRawYaml(loadQuery.data.yaml);
@@ -254,7 +300,7 @@ export function WorkflowBuilderCore({
     if (loadQuery.data.doc.steps.length > 0) {
       setExpandedSteps({ [loadQuery.data.doc.steps[0].id]: true });
     }
-  }, [loadQuery.data, externalYaml, dirty]);
+  }, [loadQuery.data, externalYaml, dirty, doc, workspaceKey]);
 
   // Hydrate from externalYaml (used by File Panel)
   const lastExternalYamlRef = useRef<string | undefined>(undefined);
@@ -291,15 +337,16 @@ export function WorkflowBuilderCore({
     };
   }, []);
 
-  // Publish live draft mutations to open split Canvas before Save
+  // Publish live draft mutations to open split Canvas (and persist across Canvas <-> Builder switches)
   useEffect(() => {
     if (builderDraftRev === 0 || !doc) return;
     updateWorkspaceSync(workspaceKey, {
       doc,
       filePath: activeFilePath,
+      dirty,
       focusSource: "builder",
     });
-  }, [builderDraftRev, doc, workspaceKey, activeFilePath]);
+  }, [builderDraftRev, doc, workspaceKey, activeFilePath, dirty]);
 
   const scrollToStepInBuilder = useCallback((stepId: string) => {
     const y = stepYOffsetsRef.current.get(stepId);
@@ -312,9 +359,14 @@ export function WorkflowBuilderCore({
     return false;
   }, []);
 
-  // Subscribe to Canvas step clicks / running step focus -> auto-expand + scroll right to step
+  // Subscribe to Canvas step clicks / running step focus + shared host/provider selection
   useEffect(() => {
     const handleSync = (syncState: ReturnType<typeof getWorkspaceSync>) => {
+      if (syncState.selectedProvider) {
+        setSelectedProvider((prev) =>
+          prev === syncState.selectedProvider ? prev : syncState.selectedProvider,
+        );
+      }
       if (syncState.revision === lastCanvasSyncRevRef.current) return;
       if (syncState.focusSource !== "canvas" || !syncState.selectedStepId) return;
       lastCanvasSyncRevRef.current = syncState.revision;
@@ -456,6 +508,12 @@ export function WorkflowBuilderCore({
       setServerDiagnostics(res.diagnostics ?? []);
       setYamlError(null);
       setDirty(false);
+      updateWorkspaceSync(workspaceKey, {
+        doc: res.doc,
+        filePath: res.filePath || activeFilePath,
+        dirty: false,
+        focusSource: "builder",
+      });
       setBuilderDraftRev((r) => r + 1);
       toast.show("Workflow saved", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["agenticworkflow"] });
@@ -471,11 +529,18 @@ export function WorkflowBuilderCore({
     lastLoadedPathRef.current = undefined;
     setDoc(starter);
     setDirty(true);
+    updateWorkspaceSync(workspaceKey, {
+      doc: starter,
+      filePath: undefined,
+      dirty: true,
+      selectedStepId: starter.steps[0]?.id ?? null,
+      focusSource: "builder",
+    });
     setBuilderDraftRev((r) => r + 1);
     setModeTab("builder");
     setExpandedSteps({ [starter.steps[0].id]: true });
     toast.show("Created new workflow draft", { variant: "info" });
-  }, [toast]);
+  }, [toast, workspaceKey]);
 
   const localDiagnostics = useMemo(() => computeLocalDiagnostics(doc), [doc]);
   const allDiagnostics = useMemo(() => {
@@ -4049,6 +4114,12 @@ export function WorkflowBuilderCore({
                     lastLoadedPathRef.current = undefined;
                     setDirty(false);
                     setSelectedFilePath(wf.filePath);
+                    updateWorkspaceSync(workspaceKey, {
+                      doc: undefined,
+                      filePath: wf.filePath,
+                      dirty: false,
+                      focusSource: "builder",
+                    });
                     setFilePickerOpen(false);
                   }}
                   style={{
@@ -4089,6 +4160,7 @@ export function WorkflowBuilderCore({
                   accessibilityRole="button"
                   onPress={() => {
                     setSelectedProvider(p.id);
+                    updateWorkspaceSync(workspaceKey, { selectedProvider: p.id });
                     setProviderPickerOpen(false);
                   }}
                   style={{
