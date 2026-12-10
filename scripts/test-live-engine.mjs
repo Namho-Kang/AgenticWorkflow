@@ -21,6 +21,11 @@ import {
   compileWorkflowToA2UI,
   compileWorkflowToOpenUI,
   buildRuntimeInstallSummary,
+  normalizeAssignees,
+  getWorkflowAssignees,
+  getStepAssigneeOptions,
+  formatStepAssigneeBadge,
+  validateBuilderDoc,
 } from "../core/builder-core.js";
 import {
   substituteVars,
@@ -1928,6 +1933,48 @@ test("buildRerunSeedState & stepCardRunActionMeta handle mid-graph and post-fork
   const entrySeed = buildRerunSeedState(diamondDoc, "fs_analysis", prev);
   assert.equal(entrySeed.isPartialRerun, false);
   assert.deepEqual(entrySeed.completedSteps, []);
+});
+
+test("workspace.assignees roster and step.assignee helpers & diagnostics work consistently", async () => {
+  assert.deepEqual(normalizeAssignees("Alice, Bob, Alice,  , @qa "), ["Alice", "Bob", "@qa"]);
+  assert.deepEqual(normalizeAssignees(["Namho", "  Namho ", "QA"]), ["Namho", "QA"]);
+
+  const doc = {
+    specVersion: "0.4",
+    kind: "AgenticWorkflow",
+    metadata: { id: "team-flow", name: "Team Flow" },
+    workspace: { dir: ".", assignees: ["Alice", "Bob"] },
+    steps: [
+      { id: "plan", name: "Plan", assignee: "Alice", executor: { agent: "planner", effort: "medium" }, instructions: "Plan", transitions: { on_pass: { goto: "impl" } } },
+      { id: "impl", name: "Impl", assignee: "Charlie", executor: { agent: "coder", effort: "medium" }, instructions: "Impl", transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+
+  assert.deepEqual(getWorkflowAssignees(doc), ["Alice", "Bob"]);
+  assert.equal(formatStepAssigneeBadge(doc.steps[0]), "Alice");
+  assert.deepEqual(
+    getStepAssigneeOptions(doc, doc.steps[0]).map((o) => o.value),
+    ["", "Alice", "Bob"],
+  );
+  // Unlisted assignee preserved in dropdown options so YAML data is never dropped
+  assert.deepEqual(
+    getStepAssigneeOptions(doc, doc.steps[1]),
+    [
+      { value: "", label: "Unassigned" },
+      { value: "Alice", label: "Alice" },
+      { value: "Bob", label: "Bob" },
+      { value: "Charlie", label: "Charlie (unlisted)" },
+    ],
+  );
+  const diags = validateBuilderDoc(doc);
+  assert.equal(
+    diags.some((d) => d.severity === "warning" && d.path === "steps.impl.assignee"),
+    true,
+  );
+  assert.equal(
+    diags.some((d) => d.path === "steps.plan.assignee"),
+    false,
+  );
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

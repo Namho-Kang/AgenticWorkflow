@@ -30,6 +30,7 @@ const ALLOWED_TOP_KEYS = new Set([
 const ALLOWED_STEP_KEYS = new Set([
   "id",
   "name",
+  "assignee",
   "uses",
   "with",
   "bounds",
@@ -70,10 +71,11 @@ const TOP_KEY_ORDER = [
   "steps",
 ];
 const METADATA_KEY_ORDER = ["id", "name", "version", "description"];
-const WORKSPACE_KEY_ORDER = ["dir", "variables", "artifactRoot"];
+const WORKSPACE_KEY_ORDER = ["dir", "variables", "assignees", "artifactRoot"];
 const STEP_KEY_ORDER = [
   "id",
   "name",
+  "assignee",
   "uses",
   "with",
   "bounds",
@@ -584,6 +586,26 @@ export function validateWorkflowDoc(doc: unknown, cwd?: string): WorkflowDiagnos
   const stepMap = new Map<string, WorkflowStep>();
   const stepIndexMap = new Map<string, number>();
 
+  const wsObj =
+    d.workspace && typeof d.workspace === "object" && !Array.isArray(d.workspace)
+      ? (d.workspace as Record<string, unknown>)
+      : null;
+  const declaredAssignees = new Set<string>();
+  if (wsObj && wsObj.assignees !== undefined) {
+    if (!Array.isArray(wsObj.assignees)) {
+      add("error", "workspace.assignees", "workspace.assignees must be an array of non-empty strings.");
+    } else {
+      wsObj.assignees.forEach((a, idx) => {
+        const s = typeof a === "string" ? a.trim() : "";
+        if (!s) {
+          add("error", `workspace.assignees[${idx}]`, "Assignee entries must be non-empty strings.");
+        } else {
+          declaredAssignees.add(s);
+        }
+      });
+    }
+  }
+
   rawSteps.forEach((rawStep, idx) => {
     const prefix = `steps[${idx}]`;
     if (!rawStep || typeof rawStep !== "object" || Array.isArray(rawStep)) {
@@ -617,6 +639,15 @@ export function validateWorkflowDoc(doc: unknown, cwd?: string): WorkflowDiagnos
     } else {
       stepMap.set(step.id, step);
       stepIndexMap.set(step.id, idx);
+    }
+
+    if (step.assignee !== undefined && step.assignee !== null) {
+      const asg = typeof step.assignee === "string" ? step.assignee.trim() : "";
+      if (!asg) {
+        add("error", `${step.id}.assignee`, "Step assignee must be a non-empty string when specified.");
+      } else if (declaredAssignees.size > 0 && !declaredAssignees.has(asg)) {
+        add("warning", `${step.id}.assignee`, `Assignee "${asg}" is not listed in workspace.assignees.`);
+      }
     }
 
     if (step.bounds) {

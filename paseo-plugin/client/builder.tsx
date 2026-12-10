@@ -54,6 +54,10 @@ import {
   compileWorkflowToA2UI,
   compileWorkflowToOpenUI,
   buildRuntimeInstallSummary,
+  normalizeAssignees,
+  getWorkflowAssignees,
+  getStepAssigneeOptions,
+  formatStepAssigneeBadge,
 } from "../shared/builder-core";
 import type { WorkflowPanelParams } from "./canvas";
 import {
@@ -154,6 +158,7 @@ export function WorkflowBuilderCore({
   const [forkFilter, setForkFilter] = useState<Record<string, "all" | number>>({});
   const [confirmDeleteStepId, setConfirmDeleteStepId] = useState<string | null>(null);
   const [newVarName, setNewVarName] = useState("");
+  const [newAssigneeName, setNewAssigneeName] = useState("");
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
@@ -1488,6 +1493,83 @@ export function WorkflowBuilderCore({
                 </View>
               </View>
             </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={labelStyle}>Assignees (Team Roster)</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                {getWorkflowAssignees(doc).map((member) => (
+                  <View
+                    key={member}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: 99,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                    }}
+                  >
+                    <Icon name="User" size={11} color={theme.colors.foregroundMuted} />
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                      {member}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remove assignee ${member}`}
+                      onPress={() =>
+                        updateDoc((prev) => {
+                          const next = getWorkflowAssignees(prev).filter((x) => x !== member);
+                          const ws = { ...(prev.workspace ?? {}) };
+                          if (next.length > 0) ws.assignees = next;
+                          else delete ws.assignees;
+                          return {
+                            ...prev,
+                            workspace: Object.keys(ws).length > 0 ? ws : undefined,
+                          };
+                        })
+                      }
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
+                        ✕
+                      </Text>
+                    </Pressable>
+                  </View>
+                ))}
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <TextInput
+                    value={newAssigneeName}
+                    onChangeText={setNewAssigneeName}
+                    placeholder="Alice, QA"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={{ ...inputStyle, minWidth: 110 }}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const incoming = normalizeAssignees(newAssigneeName);
+                      if (incoming.length === 0) return;
+                      updateDoc((prev) => {
+                        const next = normalizeAssignees([
+                          ...getWorkflowAssignees(prev),
+                          ...incoming,
+                        ]);
+                        return {
+                          ...prev,
+                          workspace: { ...(prev.workspace ?? {}), assignees: next },
+                        };
+                      });
+                      setNewAssigneeName("");
+                    }}
+                    style={btnStyle()}
+                  >
+                    <Text style={btnTextStyle()}>+ Add</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
           </View>
 
           {/* Step List with Fork/Join grouping (1 + 2-column when collapsed) & Left Skip / Right Retry Gutters */}
@@ -1735,7 +1817,9 @@ export function WorkflowBuilderCore({
                             step.uses
                               ? `uses ${step.uses}`
                               : `${step.executor?.agent || "orchestrator"} / ${step.executor?.model || "orchestrator"}`
-                          }${step.execution?.mode === "for_each" ? " · for_each" : ""}`}
+                          }${step.execution?.mode === "for_each" ? " · for_each" : ""}${
+                            formatStepAssigneeBadge(step) ? ` · ${formatStepAssigneeBadge(step)}` : ""
+                          }`}
                         </Text>
                         {(skipNotes.length > 0 || retryNotes.length > 0) && (
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
@@ -1854,6 +1938,26 @@ export function WorkflowBuilderCore({
                             placeholderTextColor={theme.colors.foregroundMuted}
                             style={inputStyle}
                           />
+                        </View>
+
+                        {/* Assignee dropdown (selected from workspace.assignees roster) */}
+                        <View style={{ gap: 4 }}>
+                          <Text style={labelStyle}>Assignee</Text>
+                          {renderDropdown(
+                            "Step Assignee",
+                            formatStepAssigneeBadge(step),
+                            getStepAssigneeOptions(doc, step),
+                            (val) => {
+                              const clean = String(val || "").trim();
+                              updateStep(idx, (s) => {
+                                if (clean) return { ...s, assignee: clean };
+                                const next = { ...s };
+                                delete next.assignee;
+                                return next;
+                              });
+                            },
+                            "Unassigned",
+                          )}
                         </View>
 
                         {/* Run as (AI Agent vs Sub-workflow) + Execution Mode + for_each + uses/with */}

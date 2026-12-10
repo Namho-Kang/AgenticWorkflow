@@ -24,6 +24,44 @@ export function slugifyId(raw) {
   );
 }
 
+export function normalizeAssignees(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = String(item ?? "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function getWorkflowAssignees(doc) {
+  return normalizeAssignees(doc?.workspace?.assignees);
+}
+
+export function getStepAssigneeOptions(doc, step) {
+  const roster = getWorkflowAssignees(doc);
+  const current = String(step?.assignee || "").trim();
+  const options = [{ value: "", label: "Unassigned" }];
+  for (const member of roster) {
+    options.push({ value: member, label: member });
+  }
+  if (current && !roster.includes(current)) {
+    options.push({ value: current, label: `${current} (unlisted)` });
+  }
+  return options;
+}
+
+export function formatStepAssigneeBadge(step) {
+  return String(step?.assignee || "").trim();
+}
+
 export function asArray(val) {
   if (!val) return [];
   return Array.isArray(val) ? val : [val];
@@ -715,6 +753,15 @@ export function validateBuilderDoc(doc) {
           });
         }
       }
+    }
+    const rosterAssignees = getWorkflowAssignees(doc);
+    const stepAssignee = String(s.assignee || "").trim();
+    if (stepAssignee && rosterAssignees.length > 0 && !rosterAssignees.includes(stepAssignee)) {
+      diags.push({
+        severity: "warning",
+        path: `steps.${s.id}.assignee`,
+        message: `Step "${s.name || s.id}" assignee "${stepAssignee}" is not in workspace.assignees.`,
+      });
     }
     for (const fe of asArray(s.transitions?.on_fail)) {
       if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto) && !(fe.bounds?.max >= 1)) {

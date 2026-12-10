@@ -22,9 +22,12 @@ workspace:
   dir: "" # Optional default directory for step inputs/outputs
   variables:
     - ticket_id # Dynamic {ticket_id} placeholders used in filenames
+  assignees:
+    - Alice # Optional team roster selectable as step.assignee
 steps:
   - id: step_one
     name: Step One
+    assignee: Alice # Optional owner selected from workspace.assignees
     trigger:
       type: manual
     inputs:
@@ -59,9 +62,10 @@ steps:
 
 ## 2. Core authoring rules
 
-1. **Step IDs & Names**:
+1. **Step IDs, Names & Assignees**:
    - `id`: lowercase snake_case (`^[a-z0-9][a-z0-9_-]*$`), derived from `name` (e.g. `Design Proposal` -> `design_proposal`). Must be unique.
    - Do not include step numbers in `name` (use `Implement`, not `1. Implement`).
+   - To assign human/team owners per step, define the team roster in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
 2. **Orchestration mode (`orchestration`)**:
    - `orchestrator` (default): Allows `agent: orchestrator`, `model: orchestrator`, `effort: orchestrator`, and `type: judge` (AI Review) gates.
    - `dashboard`: Every step MUST specify a concrete `agent`, `model`, and `effort` (no `orchestrator` values), and `type: judge` gates are disallowed.

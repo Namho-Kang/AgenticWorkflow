@@ -5,6 +5,13 @@ export declare const BUILDER_TERMINAL_STATES: Set<string>;
 export declare const DEFAULT_RETRY_INSTRUCTION: string;
 
 export declare function slugifyId(raw: string): string;
+export declare function normalizeAssignees(raw: string[] | string | null | undefined): string[];
+export declare function getWorkflowAssignees(doc: WorkflowDoc | null | undefined): string[];
+export declare function getStepAssigneeOptions(
+  doc: WorkflowDoc | null | undefined,
+  step: WorkflowStep | null | undefined,
+): Array<{ value: string; label: string }>;
+export declare function formatStepAssigneeBadge(step: WorkflowStep | null | undefined): string;
 export declare function asArray<T>(val: T | T[] | undefined | null): T[];
 export declare function splitFilenameParts(rawName: string): {
   stem: string;

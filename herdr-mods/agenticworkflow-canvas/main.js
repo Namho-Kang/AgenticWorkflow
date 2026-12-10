@@ -2608,6 +2608,7 @@ export default class AgenticWorkflowCanvas extends View {
     const failList = getEdges(step.transitions?.on_fail);
     const retryMax = failList.reduce((acc, fe) => Math.max(acc, Number(fe?.bounds?.max) || 0), 0);
     const kickerLine = retryMax ? `${kicker}  ·  ↺ max ${retryMax}` : kicker;
+    const assignee = String(step.assignee || "").trim();
 
     let footer;
     if (status === "waiting_human") {
@@ -2725,6 +2726,13 @@ export default class AgenticWorkflowCanvas extends View {
                       .child(`#${idx + 1}`)
                   )
                   .child(div().text_size(10).text_color(t.dim).truncate().child(kickerLine))
+                  .when(Boolean(assignee), (r) =>
+                    r.child(
+                      div().px(6).py(1).rounded_full().bg("#1d2027").border_1().border_color("#2d323e")
+                        .text_size(9.5).text_color("#cbd5e1").max_w(104).truncate().flex_none()
+                        .child(`👤 ${assignee}`)
+                    )
+                  )
               )
               .when(Boolean(statusBadge), (r) =>
                 r.child(
@@ -2822,7 +2830,7 @@ export default class AgenticWorkflowCanvas extends View {
         .child(cardBody);
     }
 
-    return { kickerLine, framedCard };
+    return { kickerLine, framedCard, assignee };
   }
 
   renderKanban(steps, stepMap, st, t, cx, primaryWaitingStepId) {
@@ -3534,9 +3542,17 @@ export default class AgenticWorkflowCanvas extends View {
                       fl.nodes.flatMap((n, idx) => {
                         const step = stepMap.get(n.id);
                         if (!step) return [];
-                        const { kickerLine, framedCard } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
+                        const { kickerLine, framedCard, assignee } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
                         return [
-                          div().id(`kicker-${n.id}`).absolute().left(sc(n.x) + 2).top(sc(n.y) - Math.max(12, sc(18))).w(sc(n.w)).text_size(Math.max(8, Math.round(10 * z))).text_color(t.dim).truncate().child(kickerLine),
+                          h_flex().id(`kicker-${n.id}`).absolute().left(sc(n.x) + 2).top(sc(n.y) - Math.max(14, sc(20))).w(sc(n.w) - 4).items_center().justify_between().gap(4)
+                            .child(div().text_size(Math.max(8, Math.round(10 * z))).text_color(t.dim).truncate().child(kickerLine))
+                            .when(Boolean(assignee), (r) =>
+                              r.child(
+                                div().px(6).py(1).rounded_full().bg("#16181d").border_1().border_color("#2d323e")
+                                  .text_size(Math.max(8, Math.round(9.5 * z))).text_color("#cbd5e1").max_w(Math.max(64, sc(104))).truncate().flex_none()
+                                  .child(`👤 ${assignee}`)
+                              )
+                            ),
                           div().id(`node-${n.id}`).absolute().left(sc(n.x)).top(sc(n.y)).w(sc(n.w)).h(sc(n.h)).overflow_hidden().child(framedCard),
                         ];
                       })

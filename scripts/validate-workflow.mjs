@@ -11,7 +11,7 @@ const DEFAULT_PROFILES_PATH = path.resolve(__dirname, '..', 'spec', 'runtime-pro
 
 const TERMINAL_STATES = new Set(['END', 'ABORT', 'HUMAN_ESCALATION']);
 const ALLOWED_TOP_KEYS = new Set(['specVersion', 'kind', 'orchestration', 'metadata', 'workspace', 'steps']);
-const ALLOWED_STEP_KEYS = new Set(['id', 'name', 'uses', 'with', 'bounds', 'trigger', 'execution', 'instructions', 'custom_instructions', 'retry_instruction', 'inputs', 'executor', 'verification', 'outputs', 'transitions']);
+const ALLOWED_STEP_KEYS = new Set(['id', 'name', 'assignee', 'uses', 'with', 'bounds', 'trigger', 'execution', 'instructions', 'custom_instructions', 'retry_instruction', 'inputs', 'executor', 'verification', 'outputs', 'transitions']);
 const ALLOWED_TRIGGER_TYPES = new Set(['manual', 'after_step', 'webhook', 'schedule']);
 const ALLOWED_VER_TYPES = new Set(['deterministic', 'judge', 'human']);
 const ALLOWED_MODEL_POLICIES = new Set(['fast', 'balanced', 'reasoning']);
@@ -76,6 +76,23 @@ export function validateWorkflowDoc(doc, { registry = null, runtimeId = null } =
     add('error', 'E_ORCHESTRATION_INVALID', 'orchestration', `Invalid orchestration "${doc.orchestration}". Allowed: orchestrator, dashboard.`);
   }
 
+  // Validate workspace.assignees roster (optional)
+  const declaredAssignees = new Set();
+  if (doc.workspace?.assignees !== undefined) {
+    if (!Array.isArray(doc.workspace.assignees)) {
+      add('error', 'E_WORKSPACE_ASSIGNEES', 'workspace.assignees', 'workspace.assignees must be an array of non-empty strings.');
+    } else {
+      doc.workspace.assignees.forEach((a, idx) => {
+        const s = typeof a === 'string' ? a.trim() : '';
+        if (!s) {
+          add('error', 'E_WORKSPACE_ASSIGNEE_EMPTY', `workspace.assignees[${idx}]`, 'Assignee entries must be non-empty strings.');
+        } else {
+          declaredAssignees.add(s);
+        }
+      });
+    }
+  }
+
   // 2. First pass: step structure, duplicates, executor, verification, outputs
   doc.steps.forEach((step, idx) => {
     const prefix = `steps[${idx}]`;
@@ -105,6 +122,16 @@ export function validateWorkflowDoc(doc, { registry = null, runtimeId = null } =
     } else {
       stepMap.set(step.id, step);
       stepIndexMap.set(step.id, idx);
+    }
+
+    // Step-level assignee
+    if (step.assignee !== undefined && step.assignee !== null) {
+      const asg = typeof step.assignee === 'string' ? step.assignee.trim() : '';
+      if (!asg) {
+        add('error', 'E_STEP_ASSIGNEE_EMPTY', `${step.id}.assignee`, 'Step assignee must be a non-empty string when specified.');
+      } else if (declaredAssignees.size > 0 && !declaredAssignees.has(asg)) {
+        add('warning', 'W_STEP_ASSIGNEE_UNLISTED', `${step.id}.assignee`, `Assignee "${asg}" is not listed in workspace.assignees.`);
+      }
     }
 
     // Step-level bounds

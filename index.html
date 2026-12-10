@@ -1203,6 +1203,14 @@
               <button id="btn-add-wf-var" type="button" class="st-btn px-2 py-0.5 text-[11px] font-medium shrink-0">+ Add</button>
             </div>
           </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] font-medium shrink-0" style="color: var(--muted);" title="Team members selectable as step assignees (workspace.assignees)">Assignees</span>
+            <div id="vb-wf-assignees-list" class="flex flex-wrap items-center gap-1"></div>
+            <div class="flex items-center gap-1">
+              <input id="vb-wf-assignee-input" type="text" aria-label="Add team assignee" class="st-input w-28 px-2 py-0.5 text-[11px]" placeholder="Alice, QA" />
+              <button id="btn-add-wf-assignee" type="button" class="st-btn px-2 py-0.5 text-[11px] font-medium shrink-0">+ Add</button>
+            </div>
+          </div>
         </div>
 
         <div class="flex items-center justify-between mx-auto w-full px-1 pt-0.5" style="max-width: 500px;">
@@ -1373,6 +1381,44 @@
             .replace(/[^a-z0-9]+/g, "_")
             .replace(/^_+|_+$/g, "") || "step"
         );
+      }
+
+      function normalizeAssignees(raw) {
+        const list = Array.isArray(raw)
+          ? raw
+          : typeof raw === "string"
+            ? raw.split(",")
+            : [];
+        const seen = new Set();
+        const out = [];
+        for (const item of list) {
+          const clean = String(item ?? "").trim();
+          if (!clean || seen.has(clean)) continue;
+          seen.add(clean);
+          out.push(clean);
+        }
+        return out;
+      }
+
+      function getWorkflowAssignees(doc) {
+        return normalizeAssignees(doc?.workspace?.assignees);
+      }
+
+      function getStepAssigneeOptions(doc, step) {
+        const roster = getWorkflowAssignees(doc);
+        const current = String(step?.assignee || "").trim();
+        const options = [{ value: "", label: "Unassigned" }];
+        for (const member of roster) {
+          options.push({ value: member, label: member });
+        }
+        if (current && !roster.includes(current)) {
+          options.push({ value: current, label: `${current} (unlisted)` });
+        }
+        return options;
+      }
+
+      function formatStepAssigneeBadge(step) {
+        return String(step?.assignee || "").trim();
       }
 
       function asArray(val) {
@@ -2067,6 +2113,15 @@
               }
             }
           }
+          const rosterAssignees = getWorkflowAssignees(doc);
+          const stepAssignee = String(s.assignee || "").trim();
+          if (stepAssignee && rosterAssignees.length > 0 && !rosterAssignees.includes(stepAssignee)) {
+            diags.push({
+              severity: "warning",
+              path: `steps.${s.id}.assignee`,
+              message: `Step "${s.name || s.id}" assignee "${stepAssignee}" is not in workspace.assignees.`,
+            });
+          }
           for (const fe of asArray(s.transitions?.on_fail)) {
             if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto) && !(fe.bounds?.max >= 1)) {
               diags.push({
@@ -2566,7 +2621,7 @@
         ].join("\n");
       }
 
-      return { slugifyId, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
+      return { slugifyId, normalizeAssignees, getWorkflowAssignees, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -6497,6 +6552,9 @@ steps:
       vbWfVarsList: document.getElementById('vb-wf-vars-list'),
       vbWfVarInput: document.getElementById('vb-wf-var-input'),
       btnAddWfVar: document.getElementById('btn-add-wf-var'),
+      vbWfAssigneesList: document.getElementById('vb-wf-assignees-list'),
+      vbWfAssigneeInput: document.getElementById('vb-wf-assignee-input'),
+      btnAddWfAssignee: document.getElementById('btn-add-wf-assignee'),
       fsPickerModal: document.getElementById('fs-picker-modal'),
       fsPickerTitle: document.getElementById('fs-picker-title'),
       fsPickerSubtitle: document.getElementById('fs-picker-subtitle'),
@@ -8756,12 +8814,17 @@ steps:
           : (step.executor?.agent || 'orchestrator') === 'orchestrator'
           ? '#60a5fa'
           : '#f59e0b';
+        const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
+        const assigneePillHtml = stepAssignee
+          ? `<span class="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold max-w-[108px] truncate shrink-0 border" style="background-color: var(--panel); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(stepAssignee)}"><svg class="w-2.5 h-2.5 shrink-0 opacity-75" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="5.2" r="2.7"/><path d="M3 13.5c.8-2.4 2.7-3.7 5-3.7s4.2 1.3 5 3.7"/></svg><span class="truncate">${escapeHtml(stepAssignee)}</span></span>`
+          : '';
 
         cardsHtml += `
           <div class="ob-node-wrap" style="left:${n.x}px; top:${n.y}px; width:${n.w}px; height:${n.h}px;">
             <div class="ob-node-kicker">
               <span>${kicker.icon}</span>
-              <span>${escapeHtml(kicker.label)}</span>
+              <span class="truncate">${escapeHtml(kicker.label)}</span>
+              ${assigneePillHtml}
             </div>
             <div class="ob-node-card ${isSelected ? 'is-selected' : ''} ${statusClass}" data-ob-step-id="${escapeHtml(step.id)}">
               <div class="flex items-center justify-between gap-2">
@@ -9015,6 +9078,11 @@ steps:
             </div>`;
         }
 
+        const kbAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
+        const kbAssigneeHtml = kbAssignee
+          ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold max-w-[116px] truncate border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(kbAssignee)}"><svg class="w-2.5 h-2.5 shrink-0 opacity-75" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="5.2" r="2.7"/><path d="M3 13.5c.8-2.4 2.7-3.7 5-3.7s4.2 1.3 5 3.7"/></svg><span class="truncate">${escapeHtml(kbAssignee)}</span></span>`
+          : '';
+
         return `
           <div class="ob-node-card kb-card ${isSelected ? 'is-selected' : ''} ${statusClass}" data-ob-step-id="${escapeHtml(step.id)}">
             <div class="kb-card-top">
@@ -9022,6 +9090,7 @@ steps:
                 <span class="kb-order-pill">#${idx + 1}</span>
                 <span class="kb-kicker-text"><span>${kicker.icon}</span><span>${escapeHtml(kicker.label)}</span></span>
                 ${retryMax !== null && !Number.isNaN(retryMax) ? `<span class="kb-retry-pill">↺ max ${retryMax}</span>` : ''}
+                ${kbAssigneeHtml}
               </div>
               ${badgeHtml}
             </div>
@@ -11348,6 +11417,30 @@ steps:
         });
       }
 
+      const wfAssignees = AWF_BUILDER_CORE.getWorkflowAssignees(doc);
+      if (el.vbWfAssigneesList) {
+        el.vbWfAssigneesList.innerHTML = wfAssignees
+          .map(
+            (m) => `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11px] font-medium border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);">
+              <span>${escapeHtml(m)}</span>
+              <button type="button" data-del-assignee="${escapeHtml(m)}" class="vb-del-wf-assignee opacity-70 hover:opacity-100 cursor-pointer" title="Remove assignee">✕</button>
+            </span>`
+          )
+          .join('');
+        el.vbWfAssigneesList.querySelectorAll('.vb-del-wf-assignee').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetMember = btn.dataset.delAssignee;
+            if (!state.currentWorkflow?.workspace?.assignees) return;
+            state.currentWorkflow.workspace.assignees = state.currentWorkflow.workspace.assignees.filter((m) => m !== targetMember);
+            if (state.currentWorkflow.workspace.assignees.length === 0) {
+              delete state.currentWorkflow.workspace.assignees;
+              if (Object.keys(state.currentWorkflow.workspace).length === 0) delete state.currentWorkflow.workspace;
+            }
+            syncBuilderToYAML(true);
+          });
+        });
+      }
+
       const splitArtifactFilename = (fullName) => {
         const raw = String(fullName || '').trim();
         if (!raw) return { stem: '', varName: '', ext: '' };
@@ -11868,6 +11961,9 @@ steps:
         const hasRetryIncoming = retryInjectInputs.length > 0 || (incomingTransitionsMap.get(step.id) || []).some((d) => d.kind === 'fail');
         const stepStaleReasons = isSubworkflow ? [] : getPromptStaleReasons(step, doc);
 
+        const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
+        const stepAssigneeOptions = AWF_BUILDER_CORE.getStepAssigneeOptions(doc, step);
+
         cardHtml += `
           <div data-vb-step-id="${escapeHtml(step.id)}" class="vb-step-item ${state.selectedStepId === step.id ? 'active-step' : ''} overflow-hidden">
             <div class="vb-step-header ${compact ? 'px-2.5 py-2' : 'px-3.5 py-3'} flex items-center justify-between gap-2" style="background-color: var(--panel);">
@@ -11875,6 +11971,7 @@ steps:
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1">
                     <span class="${compact ? 'text-[12.5px]' : 'text-[13.5px]'} font-bold tracking-[-0.015em] truncate" style="color: var(--ink);">${escapeHtml(step.name || humanizeIdentifier(step.id))}</span>
+                    ${stepAssignee ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] text-[10px] font-semibold max-w-[120px] truncate border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(stepAssignee)}">👤 ${escapeHtml(stepAssignee)}</span>` : ''}
                     ${
                       isSubworkflow
                         ? `<span class="px-1.5 py-0.5 rounded-[6px] font-mono text-[10px] font-semibold max-w-full truncate" style="background-color: var(--action-soft); color: var(--action);">Sub-workflow</span>`
@@ -11911,12 +12008,25 @@ steps:
             </div>
 
             <div class="${isExpanded ? 'block' : 'hidden'} px-4 pb-4 pt-3.5 space-y-4 border-t text-xs" style="border-color: var(--line);">
-              <div>
-                <div class="flex items-center justify-between gap-2 mb-1">
-                  <label class="block text-[11px] font-medium" style="color: var(--muted);">Step name</label>
-                  <span class="font-mono text-[10.5px] px-1.5 py-0.5 rounded-[4px]" style="background-color: var(--panel-subtle); color: var(--muted);">ID: ${escapeHtml(step.id || '')}</span>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <div class="flex items-center justify-between gap-2 mb-1">
+                    <label class="block text-[11px] font-medium" style="color: var(--muted);">Step name</label>
+                    <span class="font-mono text-[10.5px] px-1.5 py-0.5 rounded-[4px]" style="background-color: var(--panel-subtle); color: var(--muted);">ID: ${escapeHtml(step.id || '')}</span>
+                  </div>
+                  <input type="text" data-step-idx="${idx}" data-field="name" value="${escapeHtml(step.name || '')}" class="vb-step-meta st-input w-full px-2.5 py-1.5 font-medium" placeholder="e.g. Architecture & Design" />
                 </div>
-                <input type="text" data-step-idx="${idx}" data-field="name" value="${escapeHtml(step.name || '')}" class="vb-step-meta st-input w-full px-2.5 py-1.5 font-medium" placeholder="e.g. Architecture & Design" />
+                <div>
+                  <label class="block text-[11px] font-medium mb-1" style="color: var(--muted);">Assignee</label>
+                  <select data-step-idx="${idx}" data-field="assignee" aria-label="Step assignee" class="vb-step-meta st-input w-full px-2.5 py-1.5 text-[11.5px] font-medium">
+                    ${stepAssigneeOptions
+                      .map(
+                        (opt) =>
+                          `<option value="${escapeHtml(opt.value)}" ${opt.value === stepAssignee ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -12512,6 +12622,13 @@ steps:
               if (autoId && autoId !== step.id) {
                 renameStepIdInWorkflow(state.currentWorkflow, sIdx, autoId);
               }
+            }
+            syncBuilderToYAML(true);
+          } else if (field === 'assignee') {
+            if (val) {
+              step.assignee = val;
+            } else {
+              delete step.assignee;
             }
             syncBuilderToYAML(true);
           }
@@ -14072,6 +14189,30 @@ steps:
       if (e.key === 'Enter') {
         e.preventDefault();
         addWorkflowVariable();
+      }
+    });
+
+    const addWorkflowAssignee = () => {
+      if (!state.currentWorkflow || !el.vbWfAssigneeInput) return;
+      const incoming = AWF_BUILDER_CORE.normalizeAssignees(el.vbWfAssigneeInput.value);
+      if (incoming.length === 0) return;
+      if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+      const existing = AWF_BUILDER_CORE.getWorkflowAssignees(state.currentWorkflow);
+      const next = AWF_BUILDER_CORE.normalizeAssignees([...existing, ...incoming]);
+      if (next.length === existing.length) {
+        showToast('Assignee already in roster', true);
+        return;
+      }
+      state.currentWorkflow.workspace.assignees = next;
+      el.vbWfAssigneeInput.value = '';
+      syncBuilderToYAML(true);
+      showToast(`Added assignee: ${incoming.join(', ')}`);
+    };
+    el.btnAddWfAssignee?.addEventListener('click', addWorkflowAssignee);
+    el.vbWfAssigneeInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addWorkflowAssignee();
       }
     });
 

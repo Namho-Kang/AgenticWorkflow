@@ -162,6 +162,7 @@ export const WorkflowStepSchema = z
   .object({
     id: z.string(),
     name: z.string().optional(),
+    assignee: z.string().optional(),
     uses: z.string().optional(),
     with: z.record(z.string(), ScalarStringValueSchema).optional(),
     bounds: BoundsSchema.optional(),
@@ -193,6 +194,7 @@ export const WorkflowWorkspaceSchema = z
   .object({
     dir: z.string().optional(),
     variables: z.array(z.string()).optional(),
+    assignees: z.array(z.string()).optional(),
     artifactRoot: z.string().optional(),
   })
   .passthrough();

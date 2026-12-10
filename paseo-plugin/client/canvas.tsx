@@ -53,6 +53,7 @@ import {
   RUNNING_BORDER_ANIM,
   stepCardRunActionMeta,
 } from "../shared/live-engine";
+import { formatStepAssigneeBadge } from "../shared/builder-core";
 import {
   buildFlowLayout,
   type FlowArrow,
@@ -1644,6 +1645,34 @@ export function WorkflowCanvasCore({
                         {stepKicker(step, index)}
                       </Text>
                     </View>
+                    {Boolean(formatStepAssigneeBadge(step)) && (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 3,
+                          paddingHorizontal: 6,
+                          paddingVertical: 2,
+                          borderRadius: 99,
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          maxWidth: 96,
+                        }}
+                      >
+                        <Icon name="User" size={9} color={theme.colors.foregroundMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 9,
+                            fontWeight: "600",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {formatStepAssigneeBadge(step)}
+                        </Text>
+                      </View>
+                    )}
                     <View
                       style={{
                         paddingHorizontal: 6,
@@ -2615,6 +2644,34 @@ export function WorkflowCanvasCore({
                           >
                             {stepKicker(step, index)}
                           </Text>
+                          {Boolean(formatStepAssigneeBadge(step)) && (
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 3,
+                                paddingHorizontal: 5,
+                                paddingVertical: 1.5,
+                                borderRadius: 99,
+                                backgroundColor: theme.colors.surface2,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                maxWidth: 88,
+                              }}
+                            >
+                              <Icon name="User" size={9} color={theme.colors.foregroundMuted} />
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {formatStepAssigneeBadge(step)}
+                              </Text>
+                            </View>
+                          )}
                           <View
                             style={{
                               paddingHorizontal: 6,

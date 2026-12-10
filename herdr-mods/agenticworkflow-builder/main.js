@@ -33,6 +33,10 @@ import {
   compileWorkflowToA2UI,
   compileWorkflowToOpenUI,
   buildRuntimeInstallSummary,
+  normalizeAssignees,
+  getWorkflowAssignees,
+  getStepAssigneeOptions,
+  formatStepAssigneeBadge,
 } from "./builder-core.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -55,18 +59,29 @@ function serializeYaml(doc) {
   out.push(`  name: ${esc(doc.metadata?.name || "Workflow")}`);
   out.push(`  version: ${doc.metadata?.version || "0.1.0"}`);
   if (doc.orchestration && doc.orchestration !== "orchestrator") out.push(`orchestration: ${doc.orchestration}`);
-  if (doc.workspace?.dir || (doc.workspace?.variables && doc.workspace.variables.length > 0)) {
+  if (
+    doc.workspace?.dir ||
+    (doc.workspace?.variables && doc.workspace.variables.length > 0) ||
+    (doc.workspace?.assignees && doc.workspace.assignees.length > 0)
+  ) {
     out.push(`workspace:`);
     if (doc.workspace.dir) out.push(`  dir: ${esc(doc.workspace.dir)}`);
     if (doc.workspace.variables?.length) {
       out.push(`  variables:`);
       doc.workspace.variables.forEach((v) => out.push(`    - ${v}`));
     }
+    if (doc.workspace.assignees?.length) {
+      out.push(`  assignees:`);
+      doc.workspace.assignees.forEach((a) => out.push(`    - ${esc(a)}`));
+    }
   }
   out.push(`steps:`);
   for (const s of doc.steps || []) {
     out.push(`  - id: ${s.id}`);
     out.push(`    name: ${esc(s.name || s.id)}`);
+    if (s.assignee && String(s.assignee).trim()) {
+      out.push(`    assignee: ${esc(String(s.assignee).trim())}`);
+    }
     out.push(`    trigger:`);
     out.push(`      type: ${s.trigger?.type || "after_step"}`);
     if (Array.isArray(s.trigger?.from) && s.trigger.from.length > 0) {
@@ -300,6 +315,9 @@ export default class AgenticWorkflowBuilder extends View {
 
     this.varInput = InputState.new({ value: "", placeholder: "ticket_id" });
     this.varInput.on("submit", (_e, cx) => this.addVariable(cx));
+
+    this.assigneeInput = InputState.new({ value: "", placeholder: "Alice, QA" });
+    this.assigneeInput.on("submit", (_e, cx) => this.addAssignee(cx));
 
     this.stepNameInput = InputState.new({ value: firstStep?.name || "", placeholder: "e.g. Architecture & Design" });
     this.stepNameInput.on("change", (_e, cx) => {
@@ -657,6 +675,27 @@ export default class AgenticWorkflowBuilder extends View {
   removeVariable(v, cx) {
     this.mutateDoc((doc) => {
       if (doc.workspace?.variables) doc.workspace.variables = doc.workspace.variables.filter((x) => x !== v);
+    }, cx);
+  }
+
+  addAssignee(cx) {
+    const incoming = normalizeAssignees(this.assigneeInput.value());
+    if (incoming.length === 0) return;
+    this.mutateDoc((doc) => {
+      doc.workspace = doc.workspace || { dir: "" };
+      const existing = getWorkflowAssignees(doc);
+      doc.workspace.assignees = normalizeAssignees([...existing, ...incoming]);
+    }, cx);
+    this.assigneeInput.set_value("");
+    cx.notify();
+  }
+
+  removeAssignee(member, cx) {
+    this.mutateDoc((doc) => {
+      if (doc.workspace?.assignees) {
+        doc.workspace.assignees = doc.workspace.assignees.filter((x) => x !== member);
+        if (doc.workspace.assignees.length === 0) delete doc.workspace.assignees;
+      }
     }, cx);
   }
 
@@ -1433,6 +1472,19 @@ export default class AgenticWorkflowBuilder extends View {
                     .child(div().w(92).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.varInput)))
                     .child(this.pill("btn-add-var", "+ Add", false, (_, cx) => this.addVariable(cx)))
                 )
+                .child(
+                  h_flex().items_center().gap(6).flex_wrap()
+                    .child(this.subLabel("Assignees"))
+                    .children(
+                      getWorkflowAssignees(doc).map((m, mIdx) =>
+                        div().id(`asg-roster-${mIdx}`).px(6).py(2).rounded(5).bg("#1d2027").border_1().border_color("#2d323e").text_color("#cbd5e1").text_size(10.5).cursor_pointer()
+                          .on_click((_, cx) => this.removeAssignee(m, cx))
+                          .child(`👤 ${m} ×`)
+                      )
+                    )
+                    .child(div().w(104).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.assigneeInput)))
+                    .child(this.pill("btn-add-asg", "+ Add", false, (_, cx) => this.addAssignee(cx)))
+                )
             )
             // [1] Add First Step divider
             .child(
@@ -1873,6 +1925,7 @@ export default class AgenticWorkflowBuilder extends View {
                               .when(isForEach, (r) => r.child(div().px(5).py(1).rounded_full().bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child("⚡ for_each")))
                               .when(!compact && parallelPeers.size > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("∥ Parallel")))
                               .when(failList.length > 0, (r) => r.child(div().px(5).py(1).rounded_full().bg("#dc262626").text_size(9.5).text_color("#fca5a5").child(`↺ ${failList.length} loop`)))
+                              .when(Boolean(formatStepAssigneeBadge(step)), (r) => r.child(div().px(6).py(1).rounded(5).bg("#1d2027").border_1().border_color("#2d323e").text_size(9.5).text_color("#cbd5e1").child(`👤 ${formatStepAssigneeBadge(step)}`)))
                           )
                           .child(div().text_size(compact ? 10 : 10.5).text_color("#848c99").truncate().child(`In: ${(step.inputs || []).filter((i) => i && i.required !== false && i.name).map((i) => i.name).join(", ") || "None"}`))
                       )
@@ -1911,16 +1964,38 @@ export default class AgenticWorkflowBuilder extends View {
                   .when(isOpen, (el) =>
                     el.child(
                       v_flex().gap(12).pt(10).border_t_1().border_color(t.border).text_size(11)
-                        // A. Step name (separate full-width row + ID badge)
+                        // A. Step name + Assignee dropdown (2-column, matching Web Studio)
                         .child(
-                          v_flex().gap(4)
+                          h_flex().gap(8).items_start().w_full()
                             .child(
-                              h_flex().justify_between().items_center()
-                                .child(this.subLabel("Step name"))
-                                .child(div().px(6).py(2).rounded(4).bg("#1d2027").text_size(10).text_color("#848c99").child(`ID: ${step.id}`))
+                              v_flex().flex_1().min_w(0).gap(4)
+                                .child(
+                                  h_flex().justify_between().items_center()
+                                    .child(this.subLabel("Step name"))
+                                    .child(div().px(6).py(2).rounded(4).bg("#1d2027").text_size(10).text_color("#848c99").child(`ID: ${step.id}`))
+                                )
+                                .when(isSel, (r) => r.child(div().w_full().bg("#1d2027").rounded(6).px(7).py(4).child(Input.new(this.stepNameInput))))
+                                .when(!isSel, (r) => r.child(div().w_full().px(8).py(5).rounded(6).bg("#1d2027").text_color("#f3f4f6").cursor_pointer().on_click((_, cx) => this.selectStep(step, cx)).child(step.name || step.id)))
                             )
-                            .when(isSel, (r) => r.child(div().w_full().bg("#1d2027").rounded(6).px(7).py(4).child(Input.new(this.stepNameInput))))
-                            .when(!isSel, (r) => r.child(div().w_full().px(8).py(5).rounded(6).bg("#1d2027").text_color("#f3f4f6").cursor_pointer().on_click((_, cx) => this.selectStep(step, cx)).child(step.name || step.id)))
+                            .child(
+                              v_flex().w(148).flex_none().gap(4)
+                                .child(this.subLabel("Assignee"))
+                                .child(
+                                  this.dropdown(
+                                    `asg-${step.id}`,
+                                    formatStepAssigneeBadge(step),
+                                    getStepAssigneeOptions(doc, step),
+                                    (val, cx) => {
+                                      this.mutateDoc((d) => {
+                                        const clean = String(val || "").trim();
+                                        if (clean) d.steps[idx].assignee = clean;
+                                        else delete d.steps[idx].assignee;
+                                      }, cx);
+                                    },
+                                    { placeholder: "Unassigned", fullWidth: true, anchor: "top_right" }
+                                  )
+                                )
+                            )
                         )
                         // B. Run as + Execution mode (2-column dropdowns, exact Web Studio match!)
                         .child(

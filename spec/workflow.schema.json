@@ -63,6 +63,14 @@
           },
           "description": "Dynamic placeholder variable names usable inside filenames (e.g., ticket_id -> Feature_Ticket_{ticket_id}.md)."
         },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Roster of team members / owners selectable as step assignees."
+        },
         "artifactRoot": {
           "type": "string",
           "description": "Base directory template for step artifacts (e.g., .wf/artifacts/${{ run.id }})."
@@ -370,6 +378,11 @@
       "properties": {
         "id": { "$ref": "#/$defs/stepId" },
         "name": { "type": "string" },
+        "assignee": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional person or team responsible for this step (typically chosen from workspace.assignees)."
+        },
         "uses": {
           "type": "string",
           "minLength": 1,
