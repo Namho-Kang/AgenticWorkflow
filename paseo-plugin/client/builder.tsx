@@ -4260,17 +4260,12 @@ export function WorkflowBuilderCore({
                 );
               }
 
-              // Fork Container Block (1 + 2-column when collapsed on non-compact viewports)
+              // Fork Container Block (1-column branch-grouped with colored rails & filter tabs)
               const rawFilter = forkFilter[item.id];
               const activeFilter: "all" | number =
                 typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
                   ? rawFilter
                   : "all";
-              const anyExpanded = item.branches.some((br) =>
-                br.stepIds.some((sid) => Boolean(expandedSteps[sid])),
-              );
-              const isTwoCol =
-                !compact && activeFilter === "all" && !anyExpanded && item.branches.length >= 2;
               const visibleBranches =
                 activeFilter === "all"
                   ? item.branches
@@ -4290,51 +4285,32 @@ export function WorkflowBuilderCore({
                   }}
                 >
                   {/* Fork Header */}
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-                      <View
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        borderRadius: 999,
+                        backgroundColor: theme.colors.surface2,
+                        borderWidth: 1,
+                        borderColor: theme.colors.accent,
+                      }}
+                    >
+                      <Text
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 2,
-                          borderRadius: 999,
-                          backgroundColor: theme.colors.surface2,
-                          borderWidth: 1,
-                          borderColor: theme.colors.accent,
+                          fontSize: 10.5,
+                          fontWeight: "700",
+                          color: theme.colors.accent,
                         }}
                       >
-                        <Text
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: "700",
-                            color: theme.colors.accent,
-                          }}
-                        >
-                          {item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"}
-                        </Text>
-                      </View>
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: 11, color: theme.colors.foregroundMuted, flexShrink: 1 }}
-                      >
-                        {`from ${item.sourceStepName} · ${item.branches.length} branches`}
+                        {item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"}
                       </Text>
                     </View>
                     <Text
-                      style={{
-                        fontSize: 10,
-                        color: theme.colors.foregroundMuted,
-                        fontFamily: "monospace",
-                      }}
+                      numberOfLines={1}
+                      style={{ fontSize: 11, color: theme.colors.foregroundMuted, flexShrink: 1 }}
                     >
-                      {isTwoCol ? "2-col overview · tap step to edit" : "1-col editing"}
+                      {`from ${item.sourceStepName} · ${item.branches.length} branches`}
                     </Text>
                   </View>
 
@@ -4416,21 +4392,14 @@ export function WorkflowBuilderCore({
                     })}
                   </View>
 
-                  {/* Branch Columns (2-col when collapsed on desktop/tablet, 1-col when editing or mobile) */}
-                  <View
-                    style={
-                      isTwoCol
-                        ? { flexDirection: "row", alignItems: "flex-start", gap: 8 }
-                        : { gap: 10 }
-                    }
-                  >
+                  {/* Branch Sections (always 1-column full width) */}
+                  <View style={{ gap: 10 }}>
                     {visibleBranches.map((br) => {
                       const railColor = branchRailColors[br.index % branchRailColors.length];
                       return (
                         <View
                           key={`fcol-${item.id}-${br.index}`}
                           style={{
-                            ...(isTwoCol ? { flex: 1, minWidth: 0 } : {}),
                             borderRadius: 10,
                             borderWidth: 1,
                             borderColor: theme.colors.border,
@@ -4532,89 +4501,68 @@ export function WorkflowBuilderCore({
                                   <View key={`fstep-${item.id}-${br.index}-${st.id}`}>
                                     {renderStepCard(st, sIdx, {
                                       inFork: true,
-                                      isTwoColCard: isTwoCol,
+                                      isTwoColCard: false,
                                       hideBottomConnector: true,
                                     })}
                                     {pos < br.stepIndices.length - 1 ? (
-                                      isTwoCol ? (
-                                        <View style={{ alignItems: "center", paddingVertical: 1 }}>
-                                          <View
-                                            style={{
-                                              width: 2,
-                                              height: 7,
-                                              backgroundColor: railColor,
-                                            }}
-                                          />
+                                      <View style={{ alignItems: "center", paddingVertical: 2 }}>
+                                        <View
+                                          style={{
+                                            width: 2,
+                                            height: 8,
+                                            backgroundColor: theme.colors.border,
+                                          }}
+                                        />
+                                        <Pressable
+                                          accessibilityRole="button"
+                                          accessibilityLabel="Insert step in branch"
+                                          onPress={() => {
+                                            const inserted = insertStepAndRewire(doc, sIdx);
+                                            updateDoc(() => inserted.doc);
+                                            setExpandedSteps((prev) => ({
+                                              ...prev,
+                                              [inserted.newStep.id]: true,
+                                            }));
+                                          }}
+                                          style={{
+                                            width: 20,
+                                            height: 20,
+                                            borderRadius: 10,
+                                            borderWidth: 1,
+                                            borderColor: theme.colors.border,
+                                            backgroundColor: theme.colors.surface0,
+                                            alignItems: "center",
+                                            justifyContent: "center",
+                                          }}
+                                        >
                                           <Text
                                             style={{
-                                              fontSize: 8,
-                                              lineHeight: 8,
-                                              color: railColor,
-                                            }}
-                                          >
-                                            ▼
-                                          </Text>
-                                        </View>
-                                      ) : (
-                                        <View style={{ alignItems: "center", paddingVertical: 2 }}>
-                                          <View
-                                            style={{
-                                              width: 2,
-                                              height: 8,
-                                              backgroundColor: theme.colors.border,
-                                            }}
-                                          />
-                                          <Pressable
-                                            accessibilityRole="button"
-                                            accessibilityLabel="Insert step in branch"
-                                            onPress={() => {
-                                              const inserted = insertStepAndRewire(doc, sIdx);
-                                              updateDoc(() => inserted.doc);
-                                              setExpandedSteps((prev) => ({
-                                                ...prev,
-                                                [inserted.newStep.id]: true,
-                                              }));
-                                            }}
-                                            style={{
-                                              width: 20,
-                                              height: 20,
-                                              borderRadius: 10,
-                                              borderWidth: 1,
-                                              borderColor: theme.colors.border,
-                                              backgroundColor: theme.colors.surface0,
-                                              alignItems: "center",
-                                              justifyContent: "center",
-                                            }}
-                                          >
-                                            <Text
-                                              style={{
-                                                fontSize: 12,
-                                                fontWeight: "700",
-                                                lineHeight: 14,
-                                                color: theme.colors.foregroundMuted,
-                                              }}
-                                            >
-                                              +
-                                            </Text>
-                                          </Pressable>
-                                          <View
-                                            style={{
-                                              width: 2,
-                                              height: 6,
-                                              backgroundColor: theme.colors.border,
-                                            }}
-                                          />
-                                          <Text
-                                            style={{
-                                              fontSize: 8,
-                                              lineHeight: 8,
+                                              fontSize: 12,
+                                              fontWeight: "700",
+                                              lineHeight: 14,
                                               color: theme.colors.foregroundMuted,
                                             }}
                                           >
-                                            ▼
+                                            +
                                           </Text>
-                                        </View>
-                                      )
+                                        </Pressable>
+                                        <View
+                                          style={{
+                                            width: 2,
+                                            height: 6,
+                                            backgroundColor: theme.colors.border,
+                                          }}
+                                        />
+                                        <Text
+                                          style={{
+                                            fontSize: 8,
+                                            lineHeight: 8,
+                                            color: theme.colors.foregroundMuted,
+                                          }}
+                                        >
+                                          ▼
+                                        </Text>
+                                      </View>
                                     ) : null}
                                   </View>
                                 );

@@ -10715,15 +10715,10 @@ steps:
       });
 
       const { getBypassSkippedIds: vbGetBypassSkippedIds } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
-      const twoColStepIds = new Set();
-      el.vbStepsList.querySelectorAll('[data-vb-two-col="true"] [data-vb-step-id]').forEach((node) => {
-        if (node.dataset?.vbStepId) twoColStepIds.add(node.dataset.vbStepId);
-      });
       const forkSourceIds = new Set();
       el.vbStepsList.querySelectorAll('[data-vb-fork-source]').forEach((node) => {
         if (node.dataset?.vbForkSource) forkSourceIds.add(node.dataset.vbForkSource);
       });
-      const hasTwoColFork = twoColStepIds.size > 0;
 
       const upwardLoops = [];
       const forwardSkips = [];
@@ -10736,7 +10731,6 @@ steps:
             if (!edge || !edge.goto || TERMINAL_STATES.has(edge.goto)) return;
             const dstIdx = stepIndexMap.get(edge.goto);
             if (typeof dstIdx === 'number' && dstIdx <= srcIdx) {
-              if (twoColStepIds.has(step.id) && twoColStepIds.has(edge.goto)) return;
               upwardLoops.push({
                 srcId: step.id,
                 dstId: edge.goto,
@@ -10748,7 +10742,7 @@ steps:
                 label: edge.when ? humanizeCondition(edge.when) : '',
               });
             } else if (kind === 'pass' && typeof dstIdx === 'number' && vbGetBypassSkippedIds(step.id, edge.goto).length > 0) {
-              if (forkSourceIds.has(step.id) || twoColStepIds.has(step.id)) return;
+              if (forkSourceIds.has(step.id)) return;
               forwardSkips.push({
                 srcId: step.id,
                 dstId: edge.goto,
@@ -10764,7 +10758,7 @@ steps:
         collectLoops(step.transitions.on_pass, 'pass');
       });
 
-      const CARD_MAX_W = hasTwoColFork ? 680 : 500;
+      const CARD_MAX_W = 500;
       if (upwardLoops.length === 0 && forwardSkips.length === 0) {
         svg.innerHTML = '';
         el.vbStepsList.style.paddingRight = '0px';
@@ -11981,10 +11975,6 @@ steps:
             typeof rawFilter === 'number' && rawFilter >= 0 && rawFilter < item.branches.length
               ? rawFilter
               : 'all';
-          const anyExpanded = item.branches.some((br) =>
-            br.stepIds.some((sid) => state.expandedBuilderSteps.has(sid))
-          );
-          const isTwoCol = activeFilter === 'all' && !anyExpanded && item.branches.length >= 2;
           const visibleBranches =
             activeFilter === 'all' ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
@@ -12015,12 +12005,10 @@ steps:
                 br.stepIndices.forEach((sIdx, pos) => {
                   const st = steps[sIdx];
                   if (!st) return;
-                  innerHtml += renderStepCardHtml(st, sIdx, { compact: isTwoCol });
+                  innerHtml += renderStepCardHtml(st, sIdx, { compact: false });
                   if (pos < br.stepIndices.length - 1) {
-                    innerHtml += isTwoCol
-                      ? `<div class="flex flex-col items-center py-0.5"><div class="w-px h-2" style="background-color: ${pal.rail}; opacity: 0.45;"></div><span class="text-[9px] leading-none" style="color: ${pal.rail};">▼</span></div>`
-                      : renderInsertDividerButton(sIdx + 1, 'Insert Step');
-                  } else if (!isTwoCol) {
+                    innerHtml += renderInsertDividerButton(sIdx + 1, 'Insert Step');
+                  } else {
                     innerHtml += renderInsertDividerButton(sIdx + 1, 'Add Step to Branch');
                   }
                 });
@@ -12046,16 +12034,15 @@ steps:
             .join('');
 
           html += `
-            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" data-vb-two-col="${isTwoCol ? 'true' : 'false'}" class="rounded-[14px] p-3 space-y-2.5" style="background-color: var(--surface); border: 1.5px dashed var(--line);">
+            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" class="rounded-[14px] p-3 space-y-2.5" style="background-color: var(--surface); border: 1.5px dashed var(--line);">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 min-w-0">
                   <span class="px-2 py-0.5 rounded-full text-[11px] font-bold" style="background-color: var(--action-soft); color: var(--action);">${item.kind === 'parallel' ? '⑂ Parallel Fork' : '⑂ Conditional Fork'}</span>
                   <span class="text-[11px] truncate" style="color: var(--muted);">from <strong style="color: var(--ink);">${escapeHtml(item.sourceStepName)}</strong> · ${item.branches.length} branches</span>
                 </div>
-                <span class="text-[10.5px] font-mono px-1.5 py-0.5 rounded" style="background-color: var(--panel); color: var(--muted);">${isTwoCol ? '2-col overview · click step to edit' : '1-col editing'}</span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">${tabsHtml}</div>
-              <div class="${isTwoCol ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-start' : 'space-y-2.5'}">
+              <div class="space-y-2.5">
                 ${branchesHtml}
               </div>
             </div>`;

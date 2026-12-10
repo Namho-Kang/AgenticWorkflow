@@ -2645,18 +2645,16 @@ export default class AgenticWorkflowBuilder extends View {
                     return outRows;
                   }
 
-                  // Fork Container Block (1 + 2-column when collapsed)
+                  // Fork Container Block (1-column branch-grouped with colored rails & filter tabs)
                   const rawFilter = this.forkFilter[item.id];
                   const activeFilter =
                     typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
                       ? rawFilter
                       : "all";
-                  const anyExpanded = item.branches.some((br) => br.stepIds.some((sid) => this.expanded.has(sid)));
-                  const isTwoCol = activeFilter === "all" && !anyExpanded && item.branches.length >= 2;
                   const visibleBranches =
                     activeFilter === "all" ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
-                  const renderBranchColumn = (br) => {
+                  const renderBranchSection = (br) => {
                     const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
                     const branchCards = [];
                     if (br.isDirectBypass) {
@@ -2669,23 +2667,15 @@ export default class AgenticWorkflowBuilder extends View {
                       br.stepIndices.forEach((sIdx, pos) => {
                         const s = steps[sIdx];
                         if (!s) return;
-                        branchCards.push(buildStepCard(s, sIdx, { compact: isTwoCol }));
+                        branchCards.push(buildStepCard(s, sIdx, { compact: false }));
                         if (pos < br.stepIndices.length - 1) {
-                          if (isTwoCol) {
-                            branchCards.push(
-                              v_flex().id(`b-barr-${item.id}-${br.index}-${pos}`).w_full().items_center().py(1)
-                                .child(div().w(1).h(7).bg(pal.rail))
-                                .child(div().text_size(9).text_color(pal.rail).child("▼"))
-                            );
-                          } else {
-                            branchCards.push(
-                              h_flex().id(`b-bins-${item.id}-${br.index}-${pos}`).w_full().items_center().gap(6).py(4)
-                                .child(div().flex_1().h(1).bg("#242832"))
-                                .child(this.pill(`ins-br-${sIdx}`, "+ Insert Step", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
-                                .child(div().flex_1().h(1).bg("#242832"))
-                            );
-                          }
-                        } else if (!isTwoCol) {
+                          branchCards.push(
+                            h_flex().id(`b-bins-${item.id}-${br.index}-${pos}`).w_full().items_center().gap(6).py(4)
+                              .child(div().flex_1().h(1).bg("#242832"))
+                              .child(this.pill(`ins-br-${sIdx}`, "+ Insert Step", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
+                              .child(div().flex_1().h(1).bg("#242832"))
+                          );
+                        } else {
                           branchCards.push(
                             h_flex().id(`b-badd-${item.id}-${br.index}`).w_full().items_center().gap(6).py(4)
                               .child(div().flex_1().h(1).bg("#242832"))
@@ -2696,7 +2686,7 @@ export default class AgenticWorkflowBuilder extends View {
                       });
                     }
 
-                    return h_flex().id(`b-br-${item.id}-${br.index}`).when(isTwoCol, (el) => el.flex_1()).min_w(0).w_full().rounded(10).bg("#111318").border_1().border_color(t.border).items_stretch().overflow_hidden()
+                    return h_flex().id(`b-br-${item.id}-${br.index}`).min_w(0).w_full().rounded(10).bg("#111318").border_1().border_color(t.border).items_stretch().overflow_hidden()
                       .child(div().w(4).flex_none().bg(pal.rail))
                       .child(
                         v_flex().flex_1().min_w(0).p(8).gap(6)
@@ -2720,15 +2710,11 @@ export default class AgenticWorkflowBuilder extends View {
                       );
                   };
 
-                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(isTwoCol ? 720 : 540).rounded(12).bg("#0e1015").border_1().border_dashed().border_color("#334155").p(10).gap(8).my(2)
+                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(540).rounded(12).bg("#0e1015").border_1().border_dashed().border_color("#334155").p(10).gap(8).my(2)
                     .child(
-                      h_flex().items_center().justify_between().gap(8).flex_wrap()
-                        .child(
-                          h_flex().items_center().gap(6)
-                            .child(div().px(8).py(2).rounded_full().bg("#3b82f624").text_size(10.5).text_color("#93c5fd").child(item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"))
-                            .child(div().text_size(10.5).text_color("#94a3b8").child(`from ${item.sourceStepName} · ${item.branches.length} branches`))
-                        )
-                        .child(div().px(7).py(2).rounded(5).bg("#16181d").text_size(9.5).text_color("#848c99").child(isTwoCol ? "2-col overview · click step to edit" : "1-col editing"))
+                      h_flex().items_center().gap(6).flex_wrap()
+                        .child(div().px(8).py(2).rounded_full().bg("#3b82f624").text_size(10.5).text_color("#93c5fd").child(item.kind === "parallel" ? "⑂ Parallel Fork" : "⑂ Conditional Fork"))
+                        .child(div().text_size(10.5).text_color("#94a3b8").child(`from ${item.sourceStepName} · ${item.branches.length} branches`))
                     )
                     .child(
                       h_flex().items_center().gap(6).flex_wrap()
@@ -2755,9 +2741,7 @@ export default class AgenticWorkflowBuilder extends View {
                         )
                     )
                     .child(
-                      isTwoCol
-                        ? h_flex().id(`b-fcols-${item.id}`).w_full().gap(8).items_start().children(visibleBranches.map(renderBranchColumn))
-                        : v_flex().id(`b-frows-${item.id}`).w_full().gap(8).children(visibleBranches.map(renderBranchColumn))
+                      v_flex().id(`b-frows-${item.id}`).w_full().gap(8).children(visibleBranches.map(renderBranchSection))
                     );
 
                   return [forkBox];
