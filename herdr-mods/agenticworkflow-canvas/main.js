@@ -36,6 +36,7 @@ import {
   parseJudgeVerdict,
   checkStepArtifacts,
   matchesCron,
+  collectDownstreamSteps,
 } from "./live-engine.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -177,9 +178,15 @@ export default class AgenticWorkflowCanvas extends View {
     this.handle = cx.focus_handle();
     this.pendingHumans = new Map();
     this.liveResolvers = new Map();
+    this.liveResolverSeq = 0;
     this.abortRequested = false;
     this.varInputs = new Map();
-    this.rejectInputs = new Map();
+    this.varSyncPending = false;
+    this.syncingInputs = false;
+    this.rejectInput = InputState.new({ value: "", placeholder: "Reject comment (optional)…" });
+    this.resumableCheckpoint = null;
+    this.checkpointChain = Promise.resolve();
+    this.activeRunCheckpoint = null;
     this.autoScheduleEnabled = false;
     this.scheduleLoopSeq = 0;
     this.lastCronFireKey = "";
@@ -202,7 +209,8 @@ export default class AgenticWorkflowCanvas extends View {
     this.lastLayoutKey = "";
     this.layoutInFlight = false;
     this.svgSeq = 0;
-    getOrInitSharedState();
+    const initSt = getOrInitSharedState();
+    this.syncVarInputs(initSt.doc, initSt.varValues || {}, cx, { syncValues: true });
 
     if (checking()) return;
 
@@ -268,7 +276,11 @@ export default class AgenticWorkflowCanvas extends View {
     // Auto-discover workflow YAML using lossless yaml-json.mjs parser
     cx.spawn(async (cx) => {
       const st = getOrInitSharedState();
-      if (st.filePath) return;
+      if (st.filePath) {
+        this.syncVarInputs(st.doc, st.varValues || {}, cx, { syncValues: true });
+        await this.checkResumableCheckpoint(st.doc, st.filePath, this.resolveWorkingDir(st), cx);
+        return;
+      }
       const space = spaces().find((s) => s.active);
       const cwd = panes().find((p) => p.focused)?.cwd || space?.folder || "";
       // Auto-discover workflows: <cwd>/.agenticWorkflows -> local-workflows -> workflow.yaml -> examples
@@ -299,13 +311,15 @@ export default class AgenticWorkflowCanvas extends View {
             if (parsed?.steps?.length) {
               const parentDir = fp.slice(0, fp.lastIndexOf("/"));
               const scanned = parentDir ? await this.scanFolder(parentDir) : { folder: "", files: [] };
-              updateSharedState({
+              const nextSt = updateSharedState({
                 filePath: fp,
                 loadedFolder: scanned.folder,
                 folderFiles: scanned.files,
                 doc: parsed,
                 selectedStepId: parsed.steps[0]?.id || null,
               });
+              this.syncVarInputs(parsed, nextSt.varValues || {}, cx, { syncValues: true, prune: true });
+              await this.checkResumableCheckpoint(parsed, fp, this.resolveWorkingDir(nextSt), cx);
               cx.notify();
               break;
             }
@@ -335,12 +349,17 @@ export default class AgenticWorkflowCanvas extends View {
     }
     try {
       const parsed = JSON.parse(res.stdout);
+      const prevSt = getOrInitSharedState();
+      const sameFile = prevSt.filePath === fp;
+      const nextVarValues = sameFile ? { ...(prevSt.varValues || {}) } : {};
       const parentDir = fp.slice(0, fp.lastIndexOf("/"));
       const scanned = folderOverride || (parentDir ? await this.scanFolder(parentDir) : { folder: "", files: [] });
       this.fileMenuOpen = false;
       this.panX = 0;
       this.panY = 0;
-      updateSharedState({
+      this.clearRejectInput();
+      this.resumableCheckpoint = null;
+      const nextSt = updateSharedState({
         filePath: fp,
         loadedFolder: scanned.folder,
         folderFiles: scanned.files,
@@ -349,9 +368,12 @@ export default class AgenticWorkflowCanvas extends View {
         stepStatus: {},
         stepTerminals: {},
         stepEscalation: {},
+        varValues: nextVarValues,
         runStatus: "idle",
         logs: [],
       });
+      this.syncVarInputs(parsed, nextVarValues, cx, { syncValues: true, prune: true });
+      await this.checkResumableCheckpoint(parsed, fp, this.resolveWorkingDir(nextSt), cx);
       cx.notify();
     } catch (err) {
       notify({ title: "AgenticWorkflow", body: String(err) });
@@ -378,28 +400,202 @@ export default class AgenticWorkflowCanvas extends View {
     await this.openWorkflowByPath(scanned.files[0].path, cx, scanned);
   }
 
-  getVarInput(varName) {
-    let inp = this.varInputs.get(varName);
-    if (!inp) {
-      const st = getOrInitSharedState();
-      inp = InputState.new({ value: st.varValues?.[varName] || "", placeholder: "value…" });
-      inp.on("change", (_e, cx) => {
-        const cur = getOrInitSharedState();
-        updateSharedState({ varValues: { ...(cur.varValues || {}), [varName]: inp.value().trim() } });
-        cx.notify();
-      });
-      this.varInputs.set(varName, inp);
-    }
-    return inp;
+  clearRejectInput() {
+    if (!this.rejectInput) return;
+    try {
+      if (this.rejectInput.value()) this.rejectInput.set_value("");
+    } catch (_) {}
   }
 
-  getRejectInput(stepId) {
-    let inp = this.rejectInputs.get(stepId);
-    if (!inp) {
-      inp = InputState.new({ value: "", placeholder: "Reject comment (optional)…" });
-      this.rejectInputs.set(stepId, inp);
+  syncVarInputs(doc, varValues = {}, cx = null, { syncValues = false, prune = false, notifyOnChange = false } = {}) {
+    const vars = Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [];
+    const varSet = new Set(vars);
+    let changed = false;
+
+    if (prune) {
+      for (const existingKey of Array.from(this.varInputs.keys())) {
+        if (!varSet.has(existingKey)) {
+          this.varInputs.delete(existingKey);
+          changed = true;
+        }
+      }
     }
-    return inp;
+
+    for (const varName of vars) {
+      if (!varName) continue;
+      const desired = String(varValues?.[varName] ?? "");
+      let inp = this.varInputs.get(varName);
+      if (!inp) {
+        inp = InputState.new({ value: desired, placeholder: "value…" });
+        inp.on("change", (_e, changeCx) => {
+          if (this.syncingInputs) return;
+          const cur = getOrInitSharedState();
+          updateSharedState({ varValues: { ...(cur.varValues || {}), [varName]: inp.value().trim() } });
+          changeCx.notify();
+        });
+        this.varInputs.set(varName, inp);
+        changed = true;
+      } else if (syncValues) {
+        try {
+          if (String(inp.value() ?? "") !== desired) {
+            this.syncingInputs = true;
+            try {
+              inp.set_value(desired);
+            } finally {
+              this.syncingInputs = false;
+            }
+            changed = true;
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (notifyOnChange && changed && cx) {
+      cx.notify();
+    }
+    return changed;
+  }
+
+  makeListMatches(cwd) {
+    return async (dir, pattern) => {
+      const pat = String(pattern || "");
+      if (!pat || !pat.includes("*")) return [];
+      const targetDir = dir ? joinPath(cwd || ".", dir) : cwd || ".";
+      const script =
+        "const fs=require('fs'),path=require('path');" +
+        "const d=process.argv[1],p=process.argv[2];" +
+        "const rx=new RegExp('^'+p.replace(/[.+^${}()|[\\]\\\\]/g,'\\\\$&').replace(/\\*/g,'.*')+'$');" +
+        "try{const out=fs.readdirSync(d).filter(f=>rx.test(f)).sort().map(f=>path.join(d,f));process.stdout.write(JSON.stringify(out));}catch(_){process.stdout.write('[]');}";
+      try {
+        const res = await exec(NODE_BIN, ["-e", script, targetDir, pat]);
+        if (res.code === 0 && res.stdout) {
+          const arr = JSON.parse(res.stdout);
+          return Array.isArray(arr) ? arr : [];
+        }
+      } catch (_) {}
+      return [];
+    };
+  }
+
+  async getGitHead(cwd) {
+    if (!cwd || checking()) return "";
+    try {
+      const res = await exec("git", ["rev-parse", "HEAD"], { cwd });
+      if (res.code === 0 && res.stdout) return res.stdout.trim();
+    } catch (_) {}
+    return "";
+  }
+
+  parseGitLogCommits(stdout) {
+    if (!stdout || typeof stdout !== "string") return [];
+    const commits = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const tabIdx = line.indexOf("\t");
+      if (tabIdx > 0) {
+        const sha = line.slice(0, tabIdx).trim();
+        const subject = line.slice(tabIdx + 1).trim();
+        if (sha) commits.push({ sha, subject });
+      } else {
+        const spaceIdx = line.indexOf(" ");
+        const sha = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : line;
+        const subject = spaceIdx > 0 ? line.slice(spaceIdx + 1).trim() : "";
+        if (sha) commits.push({ sha, subject });
+      }
+    }
+    return commits;
+  }
+
+  async getGitCommitsSince(cwd, beforeSha) {
+    if (!cwd || !beforeSha || checking()) return [];
+    try {
+      const res = await exec("git", ["log", "--format=%H\t%s", `${beforeSha}..HEAD`], { cwd });
+      if (res.code === 0 && res.stdout) return this.parseGitLogCommits(res.stdout);
+    } catch (_) {}
+    return [];
+  }
+
+  async getGitCommitsFallback(cwd) {
+    if (!cwd || checking()) return [];
+    try {
+      const up = await exec("git", ["log", "--format=%H\t%s", "@{u}..HEAD"], { cwd });
+      if (up.code === 0 && up.stdout && up.stdout.trim()) {
+        return this.parseGitLogCommits(up.stdout);
+      }
+    } catch (_) {}
+    try {
+      const head = await exec("git", ["log", "-n", "1", "--format=%H\t%s", "HEAD"], { cwd });
+      if (head.code === 0 && head.stdout && head.stdout.trim()) {
+        return this.parseGitLogCommits(head.stdout);
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  saveCheckpoint(cwd, payload) {
+    if (!cwd || checking()) return Promise.resolve();
+    const targetPath = joinPath(cwd, ".agenticWorkflows/.runs/latest.json");
+    const jsonStr = JSON.stringify({ ...payload, updatedAt: new Date().toISOString() }, null, 2);
+    const script =
+      "const fs=require('fs'),path=require('path');" +
+      "const dest=process.argv[1],data=process.argv[2];" +
+      "const dir=path.dirname(dest);" +
+      "fs.mkdirSync(dir,{recursive:true});" +
+      "const tmp=dest+'.'+process.pid+'.'+Date.now()+'.tmp';" +
+      "fs.writeFileSync(tmp,data,'utf8');" +
+      "fs.renameSync(tmp,dest);";
+    this.checkpointChain = (this.checkpointChain || Promise.resolve())
+      .then(() => exec(NODE_BIN, ["-e", script, targetPath, jsonStr]))
+      .catch(() => {});
+    return this.checkpointChain;
+  }
+
+  async checkResumableCheckpoint(doc, filePath, cwd, cx = null) {
+    if (!doc || !Array.isArray(doc.steps) || doc.steps.length === 0 || !cwd || checking()) {
+      this.resumableCheckpoint = null;
+      return null;
+    }
+    const cpPath = joinPath(cwd, ".agenticWorkflows/.runs/latest.json");
+    const raw = await safeReadFile(cpPath);
+    if (!raw) {
+      this.resumableCheckpoint = null;
+      if (cx) cx.notify();
+      return null;
+    }
+    try {
+      const cp = JSON.parse(raw);
+      const wfId = doc?.metadata?.id || "";
+      const matchesFile = Boolean(filePath && cp.filePath && cp.filePath === filePath);
+      const matchesId = Boolean(wfId && cp.workflowId && cp.workflowId === wfId);
+      const matchesWorkflow = matchesFile || (matchesId && (!filePath || !cp.filePath));
+      const isResumableStatus = cp.status === "running" || cp.status === "paused";
+      const doneSet = new Set(Array.isArray(cp.completedSteps) ? cp.completedSteps : []);
+      const hasIncomplete = doc.steps.some((s) => !doneSet.has(s.id));
+      this.resumableCheckpoint = matchesWorkflow && isResumableStatus && hasIncomplete ? cp : null;
+    } catch (_) {
+      this.resumableCheckpoint = null;
+    }
+    if (cx) cx.notify();
+    return this.resumableCheckpoint;
+  }
+
+  async findFreePort(preferredPort = 9090) {
+    const script =
+      "const net=require('net');" +
+      "const start=Number(process.argv[1])||9090;" +
+      "function tryPort(p,left){" +
+      "const s=net.createServer();" +
+      "s.once('error',()=>{if(left>0)tryPort(p+1,left-1);else{const s2=net.createServer();s2.listen(0,'127.0.0.1',()=>{const port=s2.address().port;s2.close(()=>{process.stdout.write(String(port));});});}});" +
+      "s.listen(p,'127.0.0.1',()=>{const port=s.address().port;s.close(()=>{process.stdout.write(String(port));});});" +
+      "}" +
+      "tryPort(start,20);";
+    try {
+      const res = await exec(NODE_BIN, ["-e", script, String(preferredPort)]);
+      const port = parseInt(String(res.stdout || "").trim(), 10);
+      if (Number.isFinite(port) && port > 0) return port;
+    } catch (_) {}
+    return null;
   }
 
   centerOnStep(stepId) {
@@ -581,34 +777,57 @@ export default class AgenticWorkflowCanvas extends View {
     run("agent.focus", { terminal: target.address });
   }
 
-  addLiveResolver(stepId, fn) {
-    let set = this.liveResolvers.get(stepId);
-    if (!set) {
-      set = new Set();
-      this.liveResolvers.set(stepId, set);
+  addLiveResolver(stepId, entry) {
+    const id = ++this.liveResolverSeq;
+    const rec =
+      typeof entry === "function"
+        ? { id, tabTitle: "", termAddr: "", resolve: entry }
+        : {
+            id,
+            tabTitle: entry?.tabTitle || "",
+            termAddr: entry?.termAddr || "",
+            resolve: entry?.resolve,
+          };
+    let list = this.liveResolvers.get(stepId);
+    if (!list) {
+      list = [];
+      this.liveResolvers.set(stepId, list);
     }
-    set.add(fn);
+    list.push(rec);
     return () => {
-      const s = this.liveResolvers.get(stepId);
-      if (s) {
-        s.delete(fn);
-        if (s.size === 0) this.liveResolvers.delete(stepId);
-      }
+      const arr = this.liveResolvers.get(stepId);
+      if (!arr) return;
+      const idx = arr.findIndex((r) => r.id === id);
+      if (idx >= 0) arr.splice(idx, 1);
+      if (arr.length === 0) this.liveResolvers.delete(stepId);
     };
   }
 
   resolveLiveStep(stepId, outcome, cx) {
-    const set = this.liveResolvers.get(stepId);
-    if (set) {
-      this.liveResolvers.delete(stepId);
-      for (const fn of set) fn(outcome);
+    const list = this.liveResolvers.get(stepId);
+    if (list && list.length > 0) {
+      let targetIdx = 0; // FIFO: oldest active item by default
+      if (list.length > 1) {
+        const focusedPane = panes().find((p) => p.focused);
+        if (focusedPane?.terminal) {
+          const matchIdx = list.findIndex((r) => r.termAddr && r.termAddr === focusedPane.terminal);
+          if (matchIdx >= 0) targetIdx = matchIdx;
+        }
+      }
+      const [entry] = list.splice(targetIdx, 1);
+      if (list.length === 0) this.liveResolvers.delete(stepId);
+      if (entry && typeof entry.resolve === "function") {
+        entry.resolve(outcome);
+      }
     }
     cx.notify();
   }
 
   clearAllLiveResolvers(outcome = "abort") {
-    for (const set of this.liveResolvers.values()) {
-      for (const fn of set) fn(outcome);
+    for (const list of this.liveResolvers.values()) {
+      for (const entry of list) {
+        if (entry && typeof entry.resolve === "function") entry.resolve(outcome);
+      }
     }
     this.liveResolvers.clear();
   }
@@ -721,9 +940,14 @@ export default class AgenticWorkflowCanvas extends View {
     let manualResult = null;
     let removeResolver = () => {};
     if (allowManualDone && cardStepId) {
-      removeResolver = this.addLiveResolver(cardStepId, (res) => {
-        manualResult = res;
+      removeResolver = this.addLiveResolver(cardStepId, {
+        tabTitle,
+        termAddr,
+        resolve: (res) => {
+          manualResult = res;
+        },
       });
+      cx.notify();
     }
 
     let sawWorking = false;
@@ -840,6 +1064,7 @@ export default class AgenticWorkflowCanvas extends View {
       }
     } finally {
       removeResolver();
+      cx.notify();
     }
 
     if (this.abortRequested || manualResult === "abort") {
@@ -944,12 +1169,22 @@ export default class AgenticWorkflowCanvas extends View {
 
     const activeRunId = runId || makeRunId();
     const cwd = cwdOverride || this.resolveWorkingDir(st, doc, filePath);
+    const listMatches = this.makeListMatches(cwd);
+    const listCommits = async (producerId) => {
+      if (producerId && stepOutputs && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
+        const recorded = stepOutputs[producerId]?.commits;
+        if (Array.isArray(recorded)) return recorded;
+      }
+      return this.getGitCommitsFallback(cwd);
+    };
     const extraCtx = {
       run: { id: activeRunId },
       workspace: doc?.workspace || {},
       doc,
       steps: stepOutputs || {},
       trigger: { payload: triggerPayload || {} },
+      listMatches,
+      listCommits,
     };
 
     if (!isSub) {
@@ -1103,6 +1338,7 @@ export default class AgenticWorkflowCanvas extends View {
       const effectiveStep = retryContext?.executorOverride ? { ...step, executor: retryContext.executorOverride } : step;
       const timeoutSec = Number(effectiveStep.executor?.budget?.timeoutSec) || 0;
       const verificationResults = {};
+      const beforeSha = await this.getGitHead(cwd);
 
       try {
         let turnOk = false;
@@ -1258,6 +1494,17 @@ export default class AgenticWorkflowCanvas extends View {
         } catch (_) {}
 
         const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, extraCtx);
+        const stepCommits = beforeSha ? await this.getGitCommitsSince(cwd, beforeSha) : [];
+        if (stepOutputs) {
+          stepOutputs[step.id] = { outputs: outCtx, commits: stepCommits };
+        }
+        if (stepCommits.length > 0) {
+          appendLog(
+            logStepId,
+            `[Git] Captured ${stepCommits.length} commit(s) (${beforeSha.slice(0, 7)}..HEAD).`,
+            "info"
+          );
+        }
 
         // Run deterministic verification commands (honoring expectExitCode)
         if (turnOk) {
@@ -1294,7 +1541,7 @@ export default class AgenticWorkflowCanvas extends View {
           if (judgeChecks.length > 0) {
             const judgeEvalCtx = {
               outputs: outCtx,
-              steps: { ...(stepOutputs || {}), [step.id]: { outputs: outCtx } },
+              steps: { ...(stepOutputs || {}), [step.id]: { outputs: outCtx, commits: stepCommits } },
               verification: verificationResults,
               vars: varValues,
               decision: {},
@@ -1413,7 +1660,7 @@ export default class AgenticWorkflowCanvas extends View {
           appendLog(logStepId, `⏸ Waiting for Human Approval…`, "warn");
         }
         cx.notify();
-        return { outcome: nextStatus, reason: failReason, outCtx, verificationResults };
+        return { outcome: nextStatus, reason: failReason, outCtx, verificationResults, commits: stepCommits };
       } catch (err) {
         appendLog(logStepId, `[Live] Error: ${String(err)}`, "error");
         if (!isSub) {
@@ -1424,7 +1671,7 @@ export default class AgenticWorkflowCanvas extends View {
           });
         }
         cx.notify();
-        return { outcome: "failed", reason: String(err), outCtx: null, verificationResults };
+        return { outcome: "failed", reason: String(err), outCtx: null, verificationResults, commits: [] };
       }
     }
 
@@ -1470,12 +1717,13 @@ export default class AgenticWorkflowCanvas extends View {
   resolveHuman(stepId, decision, cx) {
     const passed = decision === "approve";
     const cur = getOrInitSharedState();
-    const inp = this.rejectInputs.get(stepId);
-    const comment = inp ? String(inp.value() || "").trim() : "";
-    if (inp && comment) {
-      try {
-        inp.set_value("");
-      } catch (_) {}
+    const steps = cur.doc?.steps || [];
+    const waitingIds = steps.filter((s) => cur.stepStatus?.[s.id] === "waiting_human").map((s) => s.id);
+    const primaryWaitingId = waitingIds.includes(cur.selectedStepId) ? cur.selectedStepId : waitingIds[0] || stepId;
+    const comment =
+      this.rejectInput && stepId === primaryWaitingId ? String(this.rejectInput.value() || "").trim() : "";
+    if (stepId === primaryWaitingId) {
+      this.clearRejectInput();
     }
     const isEsc = Boolean(cur.stepEscalation?.[stepId]);
     const nextEsc = { ...(cur.stepEscalation || {}) };
@@ -1537,6 +1785,7 @@ export default class AgenticWorkflowCanvas extends View {
       parentStepId = null,
       runId = null,
       triggerPayload = null,
+      resumeCheckpoint = null,
     } = {}
   ) {
     const steps = doc?.steps || [];
@@ -1545,7 +1794,8 @@ export default class AgenticWorkflowCanvas extends View {
     const isSub = depth > 0;
     const logStep = (sid) => (isSub && parentStepId ? `${parentStepId}/${sid}` : sid);
     const cardStep = (sid) => (isSub && parentStepId ? parentStepId : sid);
-    const activeRunId = runId || makeRunId();
+    const activeRunId = runId || resumeCheckpoint?.runId || makeRunId();
+    const workflowId = doc?.metadata?.id || "";
 
     const stepMap = new Map(steps.map((s) => [s.id, s]));
     const incomingPassParents = new Map();
@@ -1561,13 +1811,74 @@ export default class AgenticWorkflowCanvas extends View {
       });
     });
 
-    const completedSteps = new Set();
+    const completedSteps = new Set(
+      Array.isArray(resumeCheckpoint?.completedSteps) ? resumeCheckpoint.completedSteps.filter((id) => stepMap.has(id)) : []
+    );
     const startedSteps = new Set();
-    const retryCounts = new Map();
-    const stepRunCounts = new Map();
+    const retryCounts = new Map(
+      resumeCheckpoint?.retryCounts && typeof resumeCheckpoint.retryCounts === "object"
+        ? Object.entries(resumeCheckpoint.retryCounts).map(([k, v]) => [k, Number(v) || 0])
+        : []
+    );
+    const stepRunCounts = new Map(
+      resumeCheckpoint?.stepRunCounts && typeof resumeCheckpoint.stepRunCounts === "object"
+        ? Object.entries(resumeCheckpoint.stepRunCounts).map(([k, v]) => [k, Number(v) || 0])
+        : []
+    );
     const stepOutputs = {};
+    const listMatches = this.makeListMatches(cwd);
+    const listCommits = async (producerId) => {
+      if (producerId && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
+        const recorded = stepOutputs[producerId]?.commits;
+        if (Array.isArray(recorded)) return recorded;
+      }
+      return this.getGitCommitsFallback(cwd);
+    };
     let overallOk = true;
     let lastError = "";
+
+    const buildCheckpointPayload = (status) => ({
+      workflowId,
+      filePath: filePath || "",
+      runId: activeRunId,
+      mode,
+      status,
+      completedSteps: Array.from(completedSteps),
+      stepStatus: { ...(getOrInitSharedState().stepStatus || {}) },
+      retryCounts: Object.fromEntries(retryCounts.entries()),
+      stepRunCounts: Object.fromEntries(stepRunCounts.entries()),
+      varValues: { ...(varValues || {}) },
+    });
+
+    const persistCheckpoint = (status) => {
+      if (isSub) return;
+      this.saveCheckpoint(cwd, buildCheckpointPayload(status));
+    };
+
+    if (!isSub) {
+      this.activeRunCheckpoint = { cwd, build: buildCheckpointPayload };
+      persistCheckpoint("running");
+    }
+
+    const resetDownstream = (targetId) => {
+      const downstream = collectDownstreamSteps(steps, targetId);
+      for (const id of downstream) {
+        completedSteps.delete(id);
+        startedSteps.delete(id);
+      }
+      completedSteps.delete(targetId);
+      startedSteps.delete(targetId);
+      if (!isSub) {
+        const curSt = getOrInitSharedState();
+        const nextStatus = { ...(curSt.stepStatus || {}) };
+        for (const id of downstream) {
+          if (nextStatus[id] === "passed" || nextStatus[id] === "failed") {
+            delete nextStatus[id];
+          }
+        }
+        updateSharedState({ stepStatus: nextStatus });
+      }
+    };
 
     const runBranch = async (startId, initialRetryContext = null) => {
       let curId = startId;
@@ -1578,6 +1889,36 @@ export default class AgenticWorkflowCanvas extends View {
         guard++;
         const step = stepMap.get(curId);
         if (!step) break;
+
+        // Resume fast-forward: skip already-completed steps from checkpoint, hydrating outputs from disk
+        if (completedSteps.has(curId) && !retryContext) {
+          const resumeExtraCtx = {
+            run: { id: activeRunId },
+            workspace: doc?.workspace || {},
+            doc,
+            steps: stepOutputs,
+            trigger: { payload: triggerPayload || {} },
+            listMatches,
+            listCommits,
+          };
+          const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, resumeExtraCtx);
+          stepOutputs[curId] = { outputs: outCtx, commits: stepOutputs[curId]?.commits || [] };
+          const resumeEvalCtx = {
+            outputs: outCtx,
+            steps: stepOutputs,
+            verification: {},
+            vars: varValues,
+            decision: {},
+          };
+          const { edge: passEdge } = await selectPassEdge(step, resumeEvalCtx);
+          if (!passEdge) break;
+          if (Array.isArray(passEdge.parallel) && passEdge.parallel.length >= 2) {
+            await Promise.all(passEdge.parallel.map((tid) => runBranch(tid)));
+            return;
+          }
+          curId = passEdge.goto || null;
+          continue;
+        }
 
         // Enforce join: all / join: any barrier BEFORE starting a multi-parent join step
         const parents = incomingPassParents.get(curId) || [];
@@ -1602,16 +1943,19 @@ export default class AgenticWorkflowCanvas extends View {
         if (maxStepRuns > 0 && usedRuns >= maxStepRuns) {
           const msg = `Step "${step.name || curId}" reached bounds.max (${maxStepRuns}).`;
           appendLog(logStep(curId), `[Bounds] ✕ ${msg}`, "error");
+          persistCheckpoint("paused");
           cx.notify();
           const escRes = await this.waitForHumanEscalation(cardStep(curId), logStep(curId), msg, cx);
           if (this.abortRequested || escRes.outcome === "abort") return;
           if (escRes.outcome !== "passed") {
             overallOk = false;
             lastError = msg;
+            persistCheckpoint("failed");
             return;
           }
         }
         stepRunCounts.set(curId, usedRuns + 1);
+        persistCheckpoint("running");
 
         const res = await this.runStep(curId, cx, {
           fromWorkflow: true,
@@ -1632,14 +1976,16 @@ export default class AgenticWorkflowCanvas extends View {
         let outcome = typeof res === "string" ? res : res?.outcome || "failed";
         let failReason = typeof res === "object" ? res?.reason || "" : "";
         const outCtx = (typeof res === "object" && res?.outCtx) || { byName: {}, byStem: {}, missingRequired: [] };
+        const stepCommits = typeof res === "object" && Array.isArray(res?.commits) ? res.commits : [];
         const verificationResults = { ...((typeof res === "object" && res?.verificationResults) || {}) };
-        stepOutputs[curId] = { outputs: outCtx };
+        stepOutputs[curId] = { outputs: outCtx, commits: stepCommits };
 
         if (this.abortRequested || outcome === "abort") return;
 
         let humanComment = "";
         let humanDecision = {};
         if (outcome === "waiting_human") {
+          persistCheckpoint("paused");
           const waitKey = cardStep(curId);
           const rawHuman = await new Promise((resolve) => {
             this.pendingHumans.set(waitKey, resolve);
@@ -1680,10 +2026,13 @@ export default class AgenticWorkflowCanvas extends View {
           doc,
           steps: stepOutputs,
           trigger: { payload: triggerPayload || {} },
+          listMatches,
+          listCommits,
         };
 
         const advanceOnPass = async () => {
           completedSteps.add(curId);
+          persistCheckpoint("running");
           const { edge: passEdge, matchedBy } = await selectPassEdge(step, evalCtx);
           if (!passEdge) {
             curId = null;
@@ -1758,9 +2107,10 @@ export default class AgenticWorkflowCanvas extends View {
             if (injectRes.lines.length > 0) {
               appendLog(logStep(curId), `📎 ${injectRes.lines.join(" | ").slice(0, 220)}`, "info");
             }
+            resetDownstream(failEdge.goto);
+            persistCheckpoint("running");
             cx.notify();
 
-            startedSteps.delete(failEdge.goto);
             retryContext = {
               attempt: nextAttempt,
               max: maxRetries,
@@ -1784,6 +2134,7 @@ export default class AgenticWorkflowCanvas extends View {
                 : failReason || `Step failed → ${exhaustedTarget}`;
 
             if (exhaustedTarget === "HUMAN_ESCALATION") {
+              persistCheckpoint("paused");
               const escRes = await this.waitForHumanEscalation(cardStep(curId), logStep(curId), exhaustedMsg, cx);
               if (this.abortRequested || escRes.outcome === "abort") return;
               if (escRes.outcome === "passed") {
@@ -1792,6 +2143,7 @@ export default class AgenticWorkflowCanvas extends View {
               } else {
                 overallOk = false;
                 lastError = escRes.comment ? `Human escalation aborted: ${escRes.comment}` : exhaustedMsg;
+                persistCheckpoint("failed");
                 return;
               }
             } else if (
@@ -1801,13 +2153,15 @@ export default class AgenticWorkflowCanvas extends View {
               stepMap.has(exhaustedTarget)
             ) {
               appendLog(logStep(curId), `↪ ${exhaustedMsg} (transitioning to ${exhaustedTarget})`, "warn");
+              resetDownstream(exhaustedTarget);
+              persistCheckpoint("running");
               cx.notify();
-              startedSteps.delete(exhaustedTarget);
               curId = exhaustedTarget;
             } else {
               appendLog(logStep(curId), `✕ ${exhaustedMsg}.`, "error");
               overallOk = false;
               lastError = exhaustedMsg;
+              persistCheckpoint("failed");
               return;
             }
           }
@@ -1816,7 +2170,20 @@ export default class AgenticWorkflowCanvas extends View {
     };
 
     await runBranch(steps[0].id);
-    return { ok: overallOk && !this.abortRequested, aborted: Boolean(this.abortRequested), reason: lastError };
+    const ok = overallOk && !this.abortRequested;
+    if (!isSub) {
+      if (this.abortRequested) {
+        const pausedSnap = buildCheckpointPayload("paused");
+        this.saveCheckpoint(cwd, pausedSnap);
+        const doneSet = new Set(pausedSnap.completedSteps);
+        this.resumableCheckpoint = steps.some((s) => !doneSet.has(s.id)) ? pausedSnap : null;
+      } else {
+        this.saveCheckpoint(cwd, buildCheckpointPayload(ok ? "done" : "failed"));
+        this.resumableCheckpoint = null;
+      }
+      this.activeRunCheckpoint = null;
+    }
+    return { ok, aborted: Boolean(this.abortRequested), reason: lastError };
   }
 
   async runFullWorkflow(cx, { triggerPayload = null } = {}) {
@@ -1826,6 +2193,14 @@ export default class AgenticWorkflowCanvas extends View {
       for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
       this.pendingHumans.clear();
       this.clearAllLiveResolvers("abort");
+      this.clearRejectInput();
+      if (this.activeRunCheckpoint) {
+        const snap = this.activeRunCheckpoint.build("paused");
+        this.saveCheckpoint(this.activeRunCheckpoint.cwd, snap);
+        const doneSet = new Set(snap.completedSteps || []);
+        const hasIncomplete = (st.doc?.steps || []).some((s) => !doneSet.has(s.id));
+        this.resumableCheckpoint = hasIncomplete ? snap : null;
+      }
       updateSharedState({ runStatus: "idle", stepEscalation: {} });
       appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
       cx.notify();
@@ -1837,6 +2212,8 @@ export default class AgenticWorkflowCanvas extends View {
     this.abortRequested = false;
     this.pendingHumans.clear();
     this.clearAllLiveResolvers("abort");
+    this.clearRejectInput();
+    this.resumableCheckpoint = null;
     const runId = makeRunId();
     updateSharedState({ runStatus: "running", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
     appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}" (${st.mode}, ${runId}) ===`, "info");
@@ -1852,6 +2229,71 @@ export default class AgenticWorkflowCanvas extends View {
       parentStepId: null,
       runId,
       triggerPayload,
+    });
+
+    if (!this.abortRequested) {
+      updateSharedState({ runStatus: "done" });
+      appendLog("", res.ok ? "=== Workflow completed ===" : "=== Workflow ended with failure ===", res.ok ? "ok" : "error");
+      cx.notify();
+    }
+  }
+
+  async resumeWorkflow(cx) {
+    const st = getOrInitSharedState();
+    if (st.runStatus === "running" || st.runStatus === "paused") return;
+    const steps = st.doc?.steps || [];
+    if (steps.length === 0) return;
+    const cwd = this.resolveWorkingDir(st);
+    const cp = this.resumableCheckpoint || (await this.checkResumableCheckpoint(st.doc, st.filePath || "", cwd, cx));
+    if (!cp) {
+      notify({ title: "AgenticWorkflow", body: "No resumable checkpoint found for this workflow." });
+      return;
+    }
+
+    this.abortRequested = false;
+    this.pendingHumans.clear();
+    this.clearAllLiveResolvers("abort");
+    this.clearRejectInput();
+    this.resumableCheckpoint = null;
+
+    const restoredVars = { ...(st.varValues || {}), ...(cp.varValues || {}) };
+    const doneSet = new Set(Array.isArray(cp.completedSteps) ? cp.completedSteps : []);
+    const restoredStepStatus = {};
+    for (const [sid, status] of Object.entries(cp.stepStatus || {})) {
+      if (doneSet.has(sid) || status === "passed") {
+        restoredStepStatus[sid] = "passed";
+      } else if (status === "failed") {
+        restoredStepStatus[sid] = "failed";
+      }
+    }
+    const runId = cp.runId || makeRunId();
+    const resumeMode = st.mode || cp.mode || "dry-run";
+    updateSharedState({
+      runStatus: "running",
+      stepStatus: restoredStepStatus,
+      stepTerminals: {},
+      stepEscalation: {},
+      varValues: restoredVars,
+      logs: [],
+    });
+    this.syncVarInputs(st.doc, restoredVars, cx, { syncValues: true });
+    appendLog(
+      "",
+      `=== Resuming "${st.doc?.metadata?.name || "Workflow"}" (${resumeMode}, ${runId}, ${doneSet.size}/${steps.length} done) ===`,
+      "info"
+    );
+    cx.notify();
+
+    const res = await this.executeWorkflowDoc(st.doc, {
+      cx,
+      varValues: restoredVars,
+      filePath: st.filePath || "",
+      cwd,
+      mode: resumeMode,
+      depth: 0,
+      parentStepId: null,
+      runId,
+      resumeCheckpoint: cp,
     });
 
     if (!this.abortRequested) {
@@ -1910,11 +2352,17 @@ export default class AgenticWorkflowCanvas extends View {
     const isWebhook = kind === "webhook";
     const tabName = isWebhook ? "AWF Webhook Server" : "AWF Trigger Daemon";
     const termName = `${isWebhook ? "awf_serve" : "awf_daemon"}_${String(Date.now()).slice(-4)}`;
+    let chosenPort = null;
+    if (isWebhook) {
+      chosenPort = await this.findFreePort(9090);
+    }
     const argv = isWebhook
-      ? [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`, "--port", "9090"]
+      ? chosenPort
+        ? [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`, "--port", String(chosenPort)]
+        : [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`]
       : [NODE_BIN, `${REPO_ROOT}/scripts/workflow-runner.mjs`, "--daemon", "--mode", st.mode || "live"];
 
-    appendLog("", `[Trigger] Launching ${tabName} in new tab…`, "info");
+    appendLog("", `[Trigger] Launching ${tabName}${chosenPort ? ` on port ${chosenPort}` : ""} in new tab…`, "info");
     cx.notify();
     try {
       const res = await hc([
@@ -1960,7 +2408,7 @@ export default class AgenticWorkflowCanvas extends View {
     }
   }
 
-  renderCard(step, idx, st, t, cx) {
+  renderCard(step, idx, st, t, cx, primaryWaitingStepId = null) {
     const status = st.stepStatus?.[step.id] || "idle";
     const isSelected = st.selectedStepId === step.id;
     const isPrimaryBtn = isSelected || (idx === 0 && !st.selectedStepId);
@@ -2045,6 +2493,8 @@ export default class AgenticWorkflowCanvas extends View {
           )
         );
     } else if ((status === "running" || status === "blocked") && stepTerm) {
+      const activeLiveCount = (this.liveResolvers.get(step.id) || []).length;
+      const doneBtnLabel = activeLiveCount > 1 ? `✓ Done (1/${activeLiveCount})` : "✓ Done";
       footer = h_flex().gap(6).w_full()
         .child(
           h_flex().id(`tab-${step.id}`).flex_1().h(30).rounded(8)
@@ -2059,7 +2509,7 @@ export default class AgenticWorkflowCanvas extends View {
           div().id(`done-${step.id}`).px(10).h(30).rounded(8).bg("#05966933").border_1().border_color("#10b98166")
             .text_color("#34d399").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
             .on_click((_, cx) => this.resolveLiveStep(step.id, "passed", cx))
-            .child("✓ Done")
+            .child(doneBtnLabel)
         );
     } else {
       const btnBg =
@@ -2120,6 +2570,9 @@ export default class AgenticWorkflowCanvas extends View {
       .when(status !== "running" && status !== "blocked", (el) => el.border_1().border_color(borderCol).shadow_md())
       .p(10).gap(5).justify_between().cursor_pointer()
       .on_click((_, cx) => {
+        if (st.selectedStepId !== step.id) {
+          this.clearRejectInput();
+        }
         this.lastCenteredStepId = step.id;
         updateSharedState({ selectedStepId: step.id, focusSource: "canvas" });
         cx.notify();
@@ -2140,8 +2593,11 @@ export default class AgenticWorkflowCanvas extends View {
             div().text_size(10).text_color(isEscalated ? "#fca5a5" : "#fbbf24").truncate().child(humanGateMsg)
           )
           .child(
-            div().id(`reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(2).text_size(10.5)
-              .child(Input.new(this.getRejectInput(step.id)))
+            step.id === primaryWaitingStepId && this.rejectInput
+              ? div().id(`reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(2).text_size(10.5)
+                  .child(Input.new(this.rejectInput))
+              : div().id(`reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(3).text_size(10).text_color("#64748b").truncate()
+                  .child("Click card to add reject comment…")
           )
       )
       .when(status !== "waiting_human", (el) =>
@@ -2209,6 +2665,18 @@ export default class AgenticWorkflowCanvas extends View {
     const isRunning = st.runStatus === "running" || st.runStatus === "paused";
     const logs = st.logs || [];
     const fl = this.getFlowLayout(st);
+    const waitingIds = steps.filter((s) => st.stepStatus?.[s.id] === "waiting_human").map((s) => s.id);
+    const primaryWaitingStepId = waitingIds.includes(st.selectedStepId) ? st.selectedStepId : waitingIds[0] || null;
+    const docVars = Array.isArray(doc.workspace?.variables) ? doc.workspace.variables : [];
+    const missingVars = docVars.filter((v) => v && !this.varInputs.has(v));
+    if (missingVars.length > 0 && !this.varSyncPending && !checking()) {
+      this.varSyncPending = true;
+      cx.spawn(async (spawnCx) => {
+        this.varSyncPending = false;
+        const cur = getOrInitSharedState();
+        this.syncVarInputs(cur.doc, cur.varValues || {}, spawnCx, { notifyOnChange: true });
+      });
+    }
     if (st.selectedStepId && st.focusSource === "builder" && st.selectedStepId !== this.lastCenteredStepId) {
       this.lastCenteredStepId = st.selectedStepId;
       this.centerOnStep(st.selectedStepId);
@@ -2407,6 +2875,15 @@ export default class AgenticWorkflowCanvas extends View {
                       .child("Live")
                   )
               )
+              .when(!isRunning && Boolean(this.resumableCheckpoint), (el) =>
+                el.child(
+                  div().id("awf-resume-run").px(8).py(4).rounded(7).cursor_pointer().text_size(11)
+                    .bg("#f59e0b2e").border_1().border_color("#f59e0b88").text_color("#fbbf24")
+                    .hover((s) => s.bg("#f59e0b44"))
+                    .on_click((_, cx) => cx.spawn((cx) => this.resumeWorkflow(cx)))
+                    .child("↻ Resume")
+                )
+              )
               .child(
                 div().id("awf-run-all").px(9).py(4).rounded(7).cursor_pointer().text_size(11)
                   .bg(isRunning ? "#f8717126" : "#f3f4f6")
@@ -2428,6 +2905,9 @@ export default class AgenticWorkflowCanvas extends View {
                     for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
                     this.pendingHumans.clear();
                     this.clearAllLiveResolvers("abort");
+                    this.clearRejectInput();
+                    this.resumableCheckpoint = null;
+                    this.activeRunCheckpoint = null;
                     this.panX = 0;
                     this.panY = 0;
                     updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
@@ -2498,20 +2978,24 @@ export default class AgenticWorkflowCanvas extends View {
             );
         })()
       )
-      // Editable Run Variables Bar (live inputs synced into shared varValues)
-      .when((doc.workspace?.variables || []).length > 0, (el) =>
+      // Editable Run Variables Bar (live inputs synced into shared varValues; NEVER calls InputState.new in render!)
+      .when(docVars.length > 0, (el) =>
         el.child(
           h_flex().px(12).py(6).gap(8).items_center().flex_wrap().bg("#121418").border_b_1().border_color(t.border).flex_none()
             .child(div().text_size(10.5).text_color("#848c99").child("Variables:"))
             .children(
-              (doc.workspace?.variables || []).map((v) =>
-                h_flex().id(`rv-${v}`).items_center().gap(5).px(6).py(2).rounded(6).bg("#181b22").border_1().border_color("#2d323e")
+              docVars.map((v) => {
+                const inp = this.varInputs.get(v);
+                return h_flex().id(`rv-${v}`).items_center().gap(5).px(6).py(2).rounded(6).bg("#181b22").border_1().border_color("#2d323e")
                   .child(div().text_size(10.5).text_color("#93c5fd").flex_none().child(`{${v}}`))
                   .child(
-                    div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5)
-                      .child(Input.new(this.getVarInput(v)))
-                  )
-              )
+                    inp
+                      ? div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5)
+                          .child(Input.new(inp))
+                      : div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5).text_color("#64748b").truncate()
+                          .child(st.varValues?.[v] || "…")
+                  );
+              })
             )
         )
       )
@@ -2596,7 +3080,7 @@ export default class AgenticWorkflowCanvas extends View {
                         fl.nodes.flatMap((n, idx) => {
                           const step = stepMap.get(n.id);
                           if (!step) return [];
-                          const { kickerLine, framedCard } = this.renderCard(step, idx, st, t, cx);
+                          const { kickerLine, framedCard } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
                           return [
                             div().id(`kicker-${n.id}`).absolute().left(n.x + 2).top(n.y - 18).w(n.w).text_size(10).text_color(t.dim).truncate().child(kickerLine),
                             div().id(`node-${n.id}`).absolute().left(n.x).top(n.y).w(n.w).h(n.h).child(framedCard),

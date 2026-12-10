@@ -36,6 +36,7 @@ import {
   buildJudgePrompt,
   parseJudgeVerdict,
   checkStepArtifacts,
+  collectDownstreamSteps,
 } from '../herdr-mods/agenticworkflow-canvas/live-engine.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -878,25 +879,84 @@ function normalizeArray(val) {
   return Array.isArray(val) ? val : [val];
 }
 
-function createListMatchesAsync() {
-  return async (dir, pattern) => {
-    try {
-      if (!dir || !fs.existsSync(dir)) return [];
-      const regexStr =
-        '^' +
-        String(pattern || '')
-          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-          .replace(/\*/g, '.*') +
-        '$';
-      const re = new RegExp(regexStr);
-      return fs
-        .readdirSync(dir)
-        .filter((f) => re.test(f))
-        .map((f) => path.join(dir, f));
-    } catch {
-      return [];
+function globToRegExp(pattern) {
+  const escaped = String(pattern || '')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`);
+}
+
+/**
+ * Zero-dependency wildcard glob matcher for a directory using `fs.readdirSync`.
+ * Returns sorted full paths matching `pattern` inside `dir`.
+ */
+export async function listMatches(dir, pattern) {
+  try {
+    if (!dir || !fs.existsSync(dir)) return [];
+    const re = globToRegExp(pattern);
+    return fs
+      .readdirSync(dir)
+      .filter((f) => re.test(f))
+      .sort()
+      .map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+async function getGitHeadSha(cwd) {
+  try {
+    const res = await spawnAsync('git', ['rev-parse', 'HEAD'], {
+      cwd,
+      shell: false,
+      timeoutMs: 10000,
+    });
+    if (res.exitCode === 0 && !res.error && !res.timedOut) {
+      const sha = res.stdout.trim();
+      return sha || null;
     }
-  };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getGitCommitsSince(cwd, beforeSha) {
+  if (!beforeSha) return [];
+  try {
+    const res = await spawnAsync('git', ['log', '--format=%H%x09%s', `${beforeSha}..HEAD`], {
+      cwd,
+      shell: false,
+      timeoutMs: 10000,
+    });
+    if (res.exitCode !== 0 || res.error || res.timedOut) return [];
+    const commits = [];
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const tabIdx = line.indexOf('\t');
+      if (tabIdx > 0) {
+        commits.push({
+          sha: line.slice(0, tabIdx).trim(),
+          subject: line.slice(tabIdx + 1).trim(),
+        });
+      } else {
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx > 0) {
+          commits.push({
+            sha: line.slice(0, spaceIdx).trim(),
+            subject: line.slice(spaceIdx + 1).trim(),
+          });
+        } else {
+          commits.push({ sha: line, subject: '' });
+        }
+      }
+    }
+    return commits;
+  } catch {
+    return [];
+  }
 }
 
 function createReadFileAsync() {
@@ -944,28 +1004,8 @@ function resolveSubWorkflowPath(usesValue, { baseDir, cwd }) {
   return null;
 }
 
-function computeReachableFromStep(startId, stepMap) {
-  const visited = new Set();
-  const stack = [startId];
-  while (stack.length > 0) {
-    const id = stack.pop();
-    if (!id || visited.has(id) || TERMINAL_STATES.has(id)) continue;
-    visited.add(id);
-    const s = stepMap.get(id);
-    if (!s) continue;
-    for (const edge of normalizeArray(s.transitions?.on_pass)) {
-      if (Array.isArray(edge?.parallel)) {
-        for (const t of edge.parallel) stack.push(t);
-      } else if (edge?.goto) {
-        stack.push(edge.goto);
-      }
-    }
-  }
-  return visited;
-}
-
-function findForkJoinNodes(parallelTargets, stepMap) {
-  const reachSets = parallelTargets.map((t) => computeReachableFromStep(t, stepMap));
+function findForkJoinNodes(parallelTargets, steps) {
+  const reachSets = parallelTargets.map((t) => collectDownstreamSteps(steps, t));
   const counts = new Map();
   for (const set of reachSets) {
     for (const id of set) {
@@ -1103,7 +1143,13 @@ export async function executeWorkflowHeadless(
     workspace: { dir: workingDir, artifactRoot: rawArtifactRoot },
     trigger: { payload: payload && typeof payload === 'object' ? payload : {} },
     steps: {},
-    listMatches: createListMatchesAsync(),
+    listMatches,
+    listCommits: async (producerId) => {
+      if (producerId && Array.isArray(baseExtraCtx.steps[producerId]?.commits)) {
+        return baseExtraCtx.steps[producerId].commits;
+      }
+      return [];
+    },
   };
   baseExtraCtx.workspace.artifactRoot = substituteVars(rawArtifactRoot, varValues, baseExtraCtx);
 
@@ -1131,8 +1177,19 @@ export async function executeWorkflowHeadless(
   const stepRunCounts = new Map();
   const edgeRetryCounts = new Map();
   const pendingRetries = new Map(); // stepId -> { retryContext, escalatedExecutor, injectedFiles }
+  const completedSteps = new Set();
+  const startedSteps = new Set();
   const stepHistory = [];
   let totalStepsExecuted = 0;
+
+  const clearDownstreamStepState = (targetId) => {
+    if (!targetId || TERMINAL_STATES.has(targetId)) return;
+    const downstream = collectDownstreamSteps(doc.steps, targetId);
+    for (const dsId of downstream) {
+      completedSteps.delete(dsId);
+      startedSteps.delete(dsId);
+    }
+  };
 
   async function executeSingleStep(step) {
     totalStepsExecuted += 1;
@@ -1170,6 +1227,7 @@ export async function executeWorkflowHeadless(
 
     const stepStart = Date.now();
     const timeoutSec = Math.max(1, Number(effectiveStep.executor?.budget?.timeoutSec) || 300);
+    startedSteps.add(step.id);
 
     emit('step.started', {
       stepId: step.id,
@@ -1186,6 +1244,7 @@ export async function executeWorkflowHeadless(
       emit('step.log', { stepId: step.id, payload: { level, message } });
     };
 
+    const beforeSha = await getGitHeadSha(workingDir);
     let stepExecutionOk = true;
     let stepFailureReason = '';
 
@@ -1313,10 +1372,11 @@ export async function executeWorkflowHeadless(
       }
     }
 
-    // 4. Load step outputs into context
+    // 4. Capture git commits (if in a git repo) & load step outputs into context
+    const stepCommits = beforeSha ? await getGitCommitsSince(workingDir, beforeSha) : [];
     const outCtx = await loadStepOutputsContext(effectiveStep, workingDir, varValues, readFileAsync, baseExtraCtx);
     const mergedOutputs = { ...(outCtx?.byName || {}), ...(outCtx?.byStem || {}) };
-    baseExtraCtx.steps[step.id] = { outputs: mergedOutputs };
+    baseExtraCtx.steps[step.id] = { outputs: mergedOutputs, commits: stepCommits };
 
     // 5. Verification gates
     const verificationCtx = {};
@@ -1504,6 +1564,7 @@ export async function executeWorkflowHeadless(
     };
 
     if (stepExecutionOk) {
+      completedSteps.add(step.id);
       emit('step.passed', { stepId: step.id, payload: { mode: effectiveMode, durationMs } });
       stepHistory.push({ stepId: step.id, status: 'passed', durationMs });
 
@@ -1566,6 +1627,7 @@ export async function executeWorkflowHeadless(
           error: `Retry loop "${failEdge.id || failEdge.goto}" exhausted (${maxRetries})`,
         };
       }
+      clearDownstreamStepState(exhTarget);
       return { outcome: 'goto', target: exhTarget };
     }
 
@@ -1616,6 +1678,7 @@ export async function executeWorkflowHeadless(
     if (TERMINAL_STATES.has(failEdge.goto)) {
       return { outcome: 'terminal', terminal: failEdge.goto, error: stepFailureReason };
     }
+    clearDownstreamStepState(failEdge.goto);
     return { outcome: 'goto', target: failEdge.goto };
   }
 
@@ -1666,7 +1729,7 @@ export async function executeWorkflowHeadless(
           payload: { from: step.id, targets },
         });
 
-        const joinNodes = findForkJoinNodes(targets, stepMap);
+        const joinNodes = findForkJoinNodes(targets, doc.steps);
         const localAnyFired = new Set();
 
         const branchResults = await Promise.all(

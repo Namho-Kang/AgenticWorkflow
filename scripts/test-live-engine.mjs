@@ -8,10 +8,12 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseYaml } from "./install-workflow.mjs";
+import { listMatches as runnerListMatches } from "./workflow-runner.mjs";
 import {
   substituteVars,
   joinPath,
@@ -29,6 +31,7 @@ import {
   parseJudgeVerdict,
   checkStepArtifacts,
   matchesCron,
+  collectDownstreamSteps,
 } from "../herdr-mods/agenticworkflow-canvas/live-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -780,6 +783,265 @@ test("matchesCron evaluates 5-field expressions, ranges, steps, dow 0/7, and IAN
   // Asia/Seoul is UTC+9 -> 18:15 on Sunday
   assert.equal(matchesCron("15 18 * * 0", sunUtc, "Asia/Seoul"), true);
   assert.equal(matchesCron("invalid cron", sunUtc, "UTC"), false);
+});
+
+// ---------------------------------------------------------------------------
+// 15. collectDownstreamSteps (parallel fork + join retry reset)
+// ---------------------------------------------------------------------------
+
+test("collectDownstreamSteps clears all downstream parallel + join steps on retry without following on_fail", () => {
+  // Graph modeled after pcpb-feature-flow:
+  // plan -> [design_proposal -> implement -> code_review, test_analysis -> test_implement -> test_review] -> test -> END
+  const steps = [
+    {
+      id: "plan",
+      transitions: {
+        on_pass: [{ parallel: ["design_proposal", "test_analysis"] }],
+      },
+    },
+    {
+      id: "design_proposal",
+      transitions: { on_pass: [{ goto: "implement" }] },
+    },
+    {
+      id: "implement",
+      transitions: { on_pass: [{ goto: "code_review" }] },
+    },
+    {
+      id: "code_review",
+      transitions: {
+        on_pass: [{ goto: "test" }],
+        on_fail: [{ goto: "implement" }],
+      },
+    },
+    {
+      id: "test_analysis",
+      transitions: { on_pass: [{ goto: "test_implement" }] },
+    },
+    {
+      id: "test_implement",
+      transitions: { on_pass: [{ goto: "test_review" }] },
+    },
+    {
+      id: "test_review",
+      transitions: {
+        on_pass: [{ goto: "test" }],
+        on_fail: [{ goto: "test_implement" }],
+      },
+    },
+    {
+      id: "test",
+      trigger: { type: "after_step", steps: ["code_review", "test_review"], join: "all" },
+      transitions: {
+        on_pass: [{ goto: "END" }],
+        on_fail: [{ goto: "plan" }],
+      },
+    },
+  ];
+
+  // Retry back to `plan` must include plan + both parallel tracks + join node `test`, never `END`
+  const fromPlan = collectDownstreamSteps(steps, "plan");
+  assert.deepEqual(
+    Array.from(fromPlan).sort(),
+    [
+      "code_review",
+      "design_proposal",
+      "implement",
+      "plan",
+      "test",
+      "test_analysis",
+      "test_implement",
+      "test_review",
+    ]
+  );
+  assert.equal(fromPlan.has("END"), false);
+
+  // Simulate clearing completedSteps & startedSteps from attempt #1
+  const completedSteps = new Set([
+    "plan",
+    "design_proposal",
+    "implement",
+    "code_review",
+    "test_analysis",
+    "test_implement",
+    "test_review",
+  ]);
+  const startedSteps = new Set([...completedSteps, "test"]);
+  for (const id of fromPlan) {
+    completedSteps.delete(id);
+    startedSteps.delete(id);
+  }
+  assert.equal(completedSteps.size, 0);
+  assert.equal(startedSteps.size, 0);
+
+  // Retry back to `implement` clears ONLY implement -> code_review -> test (must NOT follow test.on_fail -> plan)
+  const fromImpl = collectDownstreamSteps(steps, "implement");
+  assert.deepEqual(Array.from(fromImpl).sort(), ["code_review", "implement", "test"]);
+
+  // Terminal startStepId yields empty Set
+  assert.equal(collectDownstreamSteps(steps, "END").size, 0);
+
+  // Cycle in on_pass terminates cleanly
+  const cyclic = [
+    { id: "a", transitions: { on_pass: [{ goto: "b" }] } },
+    { id: "b", transitions: { on_pass: [{ goto: "a" }] } },
+  ];
+  assert.deepEqual(Array.from(collectDownstreamSteps(cyclic, "a")).sort(), ["a", "b"]);
+});
+
+// ---------------------------------------------------------------------------
+// 16. parseForEachItems with steps.<id>.commits (extraCtx.steps & listCommits)
+// ---------------------------------------------------------------------------
+
+test("parseForEachItems supports steps.<id>.commits via extraCtx.steps and extraCtx.listCommits", async () => {
+  const step = {
+    id: "code_review",
+    execution: {
+      mode: "for_each",
+      items: "steps.implement.commits",
+      max_concurrency: 3,
+    },
+  };
+  const doc = { steps: [{ id: "implement" }, step] };
+  const readFile = makeMemoryFs({});
+
+  // 1. Via extraCtx.steps.implement.commits (strings, tab-separated full SHA, and objects)
+  const fromSteps = await parseForEachItems(step, doc, "/repo", {}, readFile, {
+    steps: {
+      implement: {
+        commits: [
+          "abc1234 feat: add oauth login",
+          "deadbeef1234567890abcdef1234567890abcdef\tfix: handle null token",
+          { sha: "0123456789abcdef", subject: "refactor: extract session store" },
+          { sha: "fedcba9", message: "test: add auth specs\n\nDetailed body line" },
+        ],
+      },
+    },
+  });
+
+  assert.equal(fromSteps.length, 4);
+  assert.deepEqual(fromSteps[0], {
+    id: "abc1234",
+    label: "abc1234 feat: add oauth login",
+    raw: { sha: "abc1234", subject: "feat: add oauth login" },
+    dependsOn: [],
+  });
+  assert.deepEqual(fromSteps[1], {
+    id: "deadbee",
+    label: "deadbee fix: handle null token",
+    raw: {
+      sha: "deadbeef1234567890abcdef1234567890abcdef",
+      subject: "fix: handle null token",
+    },
+    dependsOn: [],
+  });
+  assert.deepEqual(fromSteps[2], {
+    id: "0123456",
+    label: "0123456 refactor: extract session store",
+    raw: { sha: "0123456789abcdef", subject: "refactor: extract session store" },
+    dependsOn: [],
+  });
+  assert.deepEqual(fromSteps[3], {
+    id: "fedcba9",
+    label: "fedcba9 test: add auth specs",
+    raw: { sha: "fedcba9", subject: "test: add auth specs" },
+    dependsOn: [],
+  });
+
+  // 2. Via extraCtx.listCommits(producerId) callback when steps.<id>.commits is absent
+  let seenProducer = null;
+  const fromCallback = await parseForEachItems(step, doc, "/repo", {}, readFile, {
+    listCommits: async (producerId) => {
+      seenProducer = producerId;
+      return [{ sha: "99aabbccdd", subject: "chore: wire callback commits" }];
+    },
+  });
+  assert.equal(seenProducer, "implement");
+  assert.equal(fromCallback.length, 1);
+  assert.deepEqual(fromCallback[0], {
+    id: "99aabbc",
+    label: "99aabbc chore: wire callback commits",
+    raw: { sha: "99aabbccdd", subject: "chore: wire callback commits" },
+    dependsOn: [],
+  });
+
+  // 3. Direct "commits" and "git.commits" shorthand
+  const directItems = await parseForEachItems(
+    { id: "review", execution: { mode: "for_each", items: "git.commits" } },
+    doc,
+    "/repo",
+    {},
+    readFile,
+    { git: { commits: ["cafe123 docs: update README"] } }
+  );
+  assert.equal(directItems.length, 1);
+  assert.equal(directItems[0].id, "cafe123");
+  assert.equal(directItems[0].label, "cafe123 docs: update README");
+});
+
+// ---------------------------------------------------------------------------
+// 17. Wildcard Feature_Ticket_*.md matching in checkStepArtifacts, loadStepOutputsContext & workflow-runner
+// ---------------------------------------------------------------------------
+
+test("checkStepArtifacts & loadStepOutputsContext resolve Feature_Ticket_*.md via listMatches", async () => {
+  const step = {
+    id: "plan",
+    inputs: [{ name: "Feature_Ticket_*.md", dir: "tickets", required: true }],
+    outputs: [{ name: "Feature_Ticket_*.md", dir: "tickets" }],
+  };
+
+  const readFile = makeMemoryFs({
+    "/repo/tickets/Feature_Ticket_PROJ-108.md": "# Feature Ticket\nStatus: PASS\nScope: Auth\n",
+  });
+  const listMatches = async (dir, pattern) =>
+    dir === "/repo/tickets" && pattern === "Feature_Ticket_*.md"
+      ? ["Feature_Ticket_PROJ-108.md"]
+      : [];
+
+  const artRes = await checkStepArtifacts(step, "/repo", {}, readFile, { listMatches });
+  assert.deepEqual(
+    artRes.presentInputs.map((x) => x.name),
+    ["Feature_Ticket_*.md"]
+  );
+  assert.equal(artRes.missingInputs.length, 0);
+  assert.deepEqual(
+    artRes.presentOutputs.map((x) => x.name),
+    ["Feature_Ticket_*.md"]
+  );
+  assert.equal(artRes.missingOutputs.length, 0);
+
+  // loadStepOutputsContext also resolves wildcard outputs via extraCtx.listMatches
+  const loaded = await loadStepOutputsContext(step, "/repo", {}, readFile, { listMatches });
+  assert.equal(loaded.missingRequired.length, 0);
+  assert.equal(loaded.byName["Feature_Ticket_*.md"].status, "PASS");
+  assert.equal(loaded.byName["Feature_Ticket_PROJ-108.md"].scope, "Auth");
+
+  // Also test scripts/workflow-runner.mjs real fs.readdirSync listMatches helper
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "awf-glob-test-"));
+  try {
+    fs.writeFileSync(path.join(tmpDir, "Feature_Ticket_PROJ-42.md"), "# Ticket 42\nStatus: PASS\n");
+    fs.writeFileSync(path.join(tmpDir, "Feature_Ticket_PROJ-99.md"), "# Ticket 99\n");
+    fs.writeFileSync(path.join(tmpDir, "Other_Note.md"), "# Note\n");
+
+    const matched = await runnerListMatches(tmpDir, "Feature_Ticket_*.md");
+    assert.deepEqual(matched, [
+      path.join(tmpDir, "Feature_Ticket_PROJ-42.md"),
+      path.join(tmpDir, "Feature_Ticket_PROJ-99.md"),
+    ]);
+
+    const realRead = async (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null);
+    const fsArtifacts = await checkStepArtifacts(
+      { id: "s", inputs: [{ name: "Feature_Ticket_*.md", required: true }], outputs: [] },
+      tmpDir,
+      {},
+      realRead,
+      { listMatches: runnerListMatches }
+    );
+    assert.equal(fsArtifacts.presentInputs.length, 1);
+    assert.equal(fsArtifacts.missingInputs.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 
 const DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_SNIPPET_CHARS = 2000;
+const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -984,6 +985,7 @@ export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, re
   const byName = {};
   const byStem = {};
   const missingRequired = [];
+  const listMatches = typeof extraCtx?.listMatches === "function" ? extraCtx.listMatches : null;
 
   const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
   if (outputs.length === 0 || typeof readFile !== "function") {
@@ -1000,9 +1002,22 @@ export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, re
     const pathBase = getBaseName(resolvedPath);
     const pathStem = stripExtension(pathBase);
 
+    let actualPath = resolvedPath;
+    if (resolvedPath.includes("*") && listMatches) {
+      try {
+        const matches = await listMatches(getDirName(resolvedPath), getBaseName(resolvedPath));
+        if (Array.isArray(matches) && matches.length > 0) {
+          const first = String(matches[0]);
+          actualPath = first.includes("/") ? first : joinPath(getDirName(resolvedPath), first);
+        }
+      } catch (_) {
+        // fall through to resolvedPath
+      }
+    }
+
     let content = null;
     try {
-      content = await readFile(resolvedPath);
+      content = await readFile(actualPath);
     } catch (_) {
       content = null;
     }
@@ -1015,9 +1030,12 @@ export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, re
     const text = String(content);
     let parsedValue = null;
     const trimmed = text.trim();
+    const actualBase = getBaseName(actualPath);
+    const actualStem = stripExtension(actualBase);
     const looksJson =
       rawName.toLowerCase().endsWith(".json") ||
       pathBase.toLowerCase().endsWith(".json") ||
+      actualBase.toLowerCase().endsWith(".json") ||
       trimmed.startsWith("{") ||
       trimmed.startsWith("[");
 
@@ -1044,6 +1062,12 @@ export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, re
     }
     if (pathStem && !Object.prototype.hasOwnProperty.call(byStem, pathStem)) {
       byStem[pathStem] = parsedValue;
+    }
+    if (actualBase && !Object.prototype.hasOwnProperty.call(byName, actualBase)) {
+      byName[actualBase] = parsedValue;
+    }
+    if (actualStem && !Object.prototype.hasOwnProperty.call(byStem, actualStem)) {
+      byStem[actualStem] = parsedValue;
     }
   }
 
@@ -1441,9 +1465,63 @@ function parseMarkdownForEach(content, itemKey, depField) {
   return nonEmpty.map((line, idx) => parseItemHeadingOrBullet(line, idx, depField, ""));
 }
 
+function normalizeCommitEntry(entry, idx) {
+  let sha = "";
+  let subject = "";
+
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    if (!trimmed) return null;
+    const m = trimmed.match(/^([0-9a-fA-F]{6,40})(?:[\t\s]+(.*))?$/);
+    if (m) {
+      sha = m[1];
+      subject = (m[2] || "").trim();
+    } else {
+      sha = slugifyId(trimmed, `commit-${idx + 1}`);
+      subject = trimmed;
+    }
+  } else if (entry && typeof entry === "object") {
+    sha = String(entry.sha ?? entry.hash ?? entry.commit ?? entry.id ?? "").trim();
+    const rawMsg = entry.subject ?? entry.message ?? entry.title ?? "";
+    subject = String(rawMsg).split(/\r?\n/)[0].trim();
+    if (!sha) {
+      sha = slugifyId(subject, `commit-${idx + 1}`);
+    }
+  } else {
+    return null;
+  }
+
+  const shortSha = sha.length > 7 && /^[0-9a-fA-F]+$/.test(sha) ? sha.slice(0, 7) : sha;
+  const label = subject ? `${shortSha} ${subject}` : shortSha;
+
+  return {
+    id: shortSha,
+    label,
+    raw: { sha, subject },
+    dependsOn: [],
+  };
+}
+
+function normalizeCommitItems(rawCommits) {
+  const list =
+    typeof rawCommits === "string"
+      ? rawCommits.split(/\r?\n/).filter((l) => l.trim())
+      : Array.isArray(rawCommits)
+      ? rawCommits
+      : [];
+  const items = [];
+  for (let i = 0; i < list.length; i++) {
+    const normalized = normalizeCommitEntry(list[i], i);
+    if (normalized) items.push(normalized);
+  }
+  return items;
+}
+
 /**
- * Resolves `step.execution.items` (e.g. `steps.plan.outputs.use_cases.md` or file path),
- * reads it via `readFile`, and extracts work items (`{ id, label, raw, dependsOn }`).
+ * Resolves `step.execution.items` (e.g. `steps.plan.outputs.use_cases.md`,
+ * `steps.implement.commits`, or file path), reads it via `readFile` (or
+ * `extraCtx.steps[id].commits` / `extraCtx.listCommits`), and extracts work
+ * items (`{ id, label, raw, dependsOn }`).
  */
 export async function parseForEachItems(step, doc, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
   const execCfg = step?.execution;
@@ -1455,6 +1533,45 @@ export async function parseForEachItems(step, doc, cwd = ".", varValues = {}, re
   const itemsExpr = substituteVars(execCfg.items, varValues, effCtx).trim();
   const itemKey = typeof execCfg.item_key === "string" ? execCfg.item_key.trim() : "";
   const depField = typeof execCfg.dependency_field === "string" ? execCfg.dependency_field.trim() : "";
+
+  // Special source: git commits produced by an upstream step or current git context
+  const stepCommitsMatch = itemsExpr.match(/^steps\.([a-zA-Z0-9_-]+)\.commits$/);
+  const isDirectCommits = itemsExpr === "commits" || itemsExpr === "git.commits";
+  if (stepCommitsMatch || isDirectCommits) {
+    const producerId = stepCommitsMatch ? stepCommitsMatch[1] : null;
+    let rawCommits = null;
+
+    if (producerId) {
+      const stored = effCtx?.steps?.[producerId]?.commits;
+      if (Array.isArray(stored) || typeof stored === "string") {
+        rawCommits = stored;
+      }
+    } else {
+      if (Array.isArray(effCtx?.commits) || typeof effCtx?.commits === "string") {
+        rawCommits = effCtx.commits;
+      } else if (Array.isArray(effCtx?.git?.commits) || typeof effCtx?.git?.commits === "string") {
+        rawCommits = effCtx.git.commits;
+      }
+    }
+
+    const isEmpty =
+      rawCommits == null ||
+      (Array.isArray(rawCommits) && rawCommits.length === 0) ||
+      (typeof rawCommits === "string" && !rawCommits.trim());
+
+    if (isEmpty && typeof extraCtx?.listCommits === "function") {
+      try {
+        const fetched = await extraCtx.listCommits(producerId);
+        if (Array.isArray(fetched) || typeof fetched === "string") {
+          rawCommits = fetched;
+        }
+      } catch (_) {
+        // ignore listCommits failure
+      }
+    }
+
+    return normalizeCommitItems(rawCommits);
+  }
 
   let resolvedPath = "";
   const stepOutMatch = itemsExpr.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.(.+)$/);
@@ -1484,6 +1601,18 @@ export async function parseForEachItems(step, doc, cwd = ".", varValues = {}, re
       : resolveArtifactPath(outName, cwd, varValues, effCtx);
   } else {
     resolvedPath = resolveArtifactPath(itemsExpr, cwd, varValues, effCtx);
+  }
+
+  if (resolvedPath && resolvedPath.includes("*") && typeof extraCtx?.listMatches === "function") {
+    try {
+      const matches = await extraCtx.listMatches(getDirName(resolvedPath), getBaseName(resolvedPath));
+      if (Array.isArray(matches) && matches.length > 0) {
+        const first = String(matches[0]);
+        resolvedPath = first.includes("/") ? first : joinPath(getDirName(resolvedPath), first);
+      }
+    } catch (_) {
+      // keep resolvedPath
+    }
   }
 
   let content = null;
@@ -2012,4 +2141,65 @@ export function matchesCron(cronExpr, date = new Date(), timezone = null) {
     matchCronField(fields[3], month, 1, 12, false) &&
     matchCronField(fields[4], dow, 0, 7, true)
   );
+}
+
+// ---------------------------------------------------------------------------
+// 15. collectDownstreamSteps
+// ---------------------------------------------------------------------------
+
+/**
+ * Traverses `transitions.on_pass` (`goto` and `parallel`) forward from
+ * `startStepId`, returning a `Set<string>` of all step IDs reachable from
+ * `startStepId` (including `startStepId` itself, excluding terminal states
+ * like `END`, `ABORT`, `HUMAN_ESCALATION`).
+ *
+ * Used when an `on_fail` retry loop jumps back to an earlier step so callers
+ * can clear `completedSteps` and `startedSteps` for every downstream step.
+ */
+export function collectDownstreamSteps(steps, startStepId) {
+  const visited = new Set();
+  if (!startStepId || typeof startStepId !== "string" || TERMINAL_STATES.has(startStepId)) {
+    return visited;
+  }
+
+  const stepMap = new Map();
+  if (steps instanceof Map) {
+    for (const [k, v] of steps.entries()) {
+      if (v && (v.id || k)) stepMap.set(v.id || k, v);
+    }
+  } else if (Array.isArray(steps)) {
+    for (const s of steps) {
+      if (s && s.id) stepMap.set(s.id, s);
+    }
+  }
+
+  const stack = [startStepId];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (!id || typeof id !== "string" || TERMINAL_STATES.has(id) || visited.has(id)) {
+      continue;
+    }
+    visited.add(id);
+
+    const step = stepMap.get(id);
+    if (!step) continue;
+
+    const rawPass = step.transitions?.on_pass;
+    const passEdges = Array.isArray(rawPass) ? rawPass : rawPass ? [rawPass] : [];
+    for (const edge of passEdges) {
+      if (!edge || typeof edge !== "object") continue;
+      if (Array.isArray(edge.parallel)) {
+        for (const target of edge.parallel) {
+          if (typeof target === "string" && target && !TERMINAL_STATES.has(target) && !visited.has(target)) {
+            stack.push(target);
+          }
+        }
+      }
+      if (typeof edge.goto === "string" && edge.goto && !TERMINAL_STATES.has(edge.goto) && !visited.has(edge.goto)) {
+        stack.push(edge.goto);
+      }
+    }
+  }
+
+  return visited;
 }

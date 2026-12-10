@@ -833,6 +833,27 @@
         <button type="button" data-view-mode="spec" class="view-mode-btn st-seg-btn px-3 py-1">Spec Detail</button>
       </div>
 
+      <div id="triggers-toolbar-wrap" class="relative hidden shrink-0">
+        <button id="btn-triggers-popover" type="button" title="Live schedule &amp; webhook triggers" class="st-btn st-btn--subtle flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] cursor-pointer shrink-0">
+          <span id="triggers-status-dot" class="w-2 h-2 rounded-full shrink-0" style="background-color: var(--ok);"></span>
+          <span class="hidden sm:inline font-semibold whitespace-nowrap">Triggers</span>
+          <span id="triggers-count-badge" class="font-mono text-[10.5px] px-1.5 py-0.2 rounded-full" style="background-color: var(--panel-subtle); color: var(--ink);">0</span>
+        </button>
+        <div id="triggers-popover" class="hidden absolute right-0 mt-2 w-[370px] max-w-[92vw] max-h-[75vh] flex flex-col rounded-[14px] border shadow-2xl overflow-hidden z-50" style="background-color: var(--panel); border-color: var(--line); box-shadow: var(--shadow-modal);">
+          <div class="px-3.5 py-2.5 border-b flex items-center justify-between gap-2 shrink-0" style="background-color: var(--surface); border-color: var(--line);">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-[12.5px] font-bold tracking-tight" style="color: var(--ink);">Live Triggers</span>
+              <span id="triggers-scheduler-pill" class="font-mono text-[10px] px-1.5 py-0.5 rounded" style="background-color: var(--panel-subtle); color: var(--muted);">scheduler</span>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button id="btn-refresh-triggers" type="button" title="Refresh triggers &amp; recent runs" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]">↻</button>
+              <button id="btn-close-triggers" type="button" aria-label="Close triggers" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]">✕</button>
+            </div>
+          </div>
+          <div id="triggers-popover-body" class="flex-1 overflow-y-auto p-3 space-y-3 text-[11.5px]"></div>
+        </div>
+      </div>
+
       <button id="btn-open-install" type="button" aria-label="Install or export workflow" title="Install for runtime or export to A2UI / OpenUI" class="st-btn st-btn--primary flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 text-[12px] shrink-0">
         <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -1050,6 +1071,8 @@
           <span class="font-semibold shrink-0" style="color: var(--muted);">Run variables:</span>
           <div id="run-vars-inputs" class="flex flex-wrap items-center gap-2"></div>
         </div>
+
+        <div id="run-human-banner" class="hidden border-b px-3.5 py-2.5 text-[12px] shrink-0 z-10" style="background-color: var(--warn-soft); border-color: var(--line);"></div>
 
         <div id="mermaid-source-drawer" class="hidden border-b p-3 font-mono text-[11.5px] max-h-44 overflow-auto shrink-0 relative" style="background-color: var(--code-bg); color: var(--code-ink); border-color: var(--line);">
           <button id="btn-copy-mermaid-inline" type="button" class="st-btn sticky top-0 float-right px-2 py-1 text-[11px] font-sans">Copy</button>
@@ -1615,13 +1638,32 @@ steps:
       runState: {
         status: 'idle', // idle | running | paused | done
         mode: 'dry-run', // dry-run | live
-        stepStatus: new Map(), // stepId -> idle | running | passed | waiting_human | failed
+        stepStatus: new Map(), // stepId -> idle | running | passed | waiting_human | failed | escalated
         stepResults: new Map(), // stepId -> response object
-        retryCounts: new Map(), // stepId -> count
+        stepOutputs: new Map(), // stepId -> { byName, byStem }
+        stepContext: new Map(), // stepId -> { status, outputs, verification }
+        stepExecCounts: new Map(), // stepId -> execution count (step.bounds.max)
+        retryCounts: new Map(), // edgeKey -> retry count
+        pendingRetries: new Map(), // stepId -> { attempt, max, fromStep, reason, humanComment, injectLines, escalatedExecutor }
+        completedSteps: new Set(),
+        startedSteps: new Set(),
+        humanComments: new Map(), // stepId -> draft reject comment
         logs: [],
         varValues: {},
         abortRequested: false,
-        pendingHuman: null, // { stepId, resolve }
+        pendingHuman: null, // { stepId, gateId, message, resolve }
+        pendingEscalation: null, // { stepId, edgeLabel, maxRetries, reason, resolve }
+      },
+      triggers: {
+        available: false,
+        open: false,
+        loading: false,
+        schedulerEnabled: false,
+        mode: 'dry-run',
+        schedules: [],
+        webhooks: [],
+        recentRuns: [],
+        runningIds: new Set(),
       },
     };
 
@@ -3798,6 +3840,12 @@ steps:
           <button type="button" class="ob-run-btn ob-run-btn--reject" data-action="reject-step" data-step-id="${escapeHtml(step.id)}">✕ Reject</button>
         </div>`;
       }
+      if (status === 'escalated') {
+        return `<div class="grid grid-cols-2 gap-1.5 w-full">
+          <button type="button" class="ob-run-btn ob-run-btn--approve" data-action="escalate-continue" data-step-id="${escapeHtml(step.id)}">↻ Continue</button>
+          <button type="button" class="ob-run-btn ob-run-btn--reject" data-action="escalate-abort" data-step-id="${escapeHtml(step.id)}">✕ Abort</button>
+        </div>`;
+      }
       if (status === 'passed') {
         return `<button type="button" class="ob-run-btn ob-run-btn--passed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
           <span>✓ Passed · Re-run</span>
@@ -3853,7 +3901,7 @@ steps:
             ? 'is-running'
             : status === 'passed'
             ? 'is-passed'
-            : status === 'waiting_human'
+            : status === 'waiting_human' || status === 'escalated'
             ? 'is-waiting'
             : status === 'failed'
             ? 'is-failed'
@@ -3865,6 +3913,8 @@ steps:
           badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-400 shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-sky-400 ob-dot-pulse"></span>Live</span>`;
         } else if (status === 'waiting_human') {
           badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-400 shrink-0">Approve?</span>`;
+        } else if (status === 'escalated') {
+          badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-400 shrink-0">Escalated</span>`;
         } else if (status === 'passed') {
           badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 shrink-0">✓ Pass</span>`;
         } else if (status === 'failed') {
@@ -3934,6 +3984,8 @@ steps:
             if (act === 'run-step') runSingleStep(sid);
             else if (act === 'approve-step') resolveHumanGate(sid, 'approve');
             else if (act === 'reject-step') resolveHumanGate(sid, 'reject');
+            else if (act === 'escalate-continue') resolveHumanEscalation('continue');
+            else if (act === 'escalate-abort') resolveHumanEscalation('abort');
             return;
           }
           state.expandedBuilderSteps.add(sid);
@@ -9885,6 +9937,719 @@ steps:
     });
 
     // =========================================================================
+    // LIVE ENGINE HELPERS (1:1 parity with herdr-mods/agenticworkflow-canvas/live-engine.js)
+    // =========================================================================
+    const ENGINE_DEFAULT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+    function engineGetBaseName(p) {
+      if (!p || typeof p !== 'string') return '';
+      const clean = p.replace(/\/+$/, '');
+      const idx = clean.lastIndexOf('/');
+      return idx >= 0 ? clean.slice(idx + 1) : clean;
+    }
+
+    function engineStripExtension(name) {
+      if (!name || typeof name !== 'string') return '';
+      const base = engineGetBaseName(name);
+      const dot = base.lastIndexOf('.');
+      return dot > 0 ? base.slice(0, dot) : base;
+    }
+
+    function engineLookupRaw(container, key) {
+      if (container == null) return { found: false, value: undefined };
+      if (container instanceof Map) {
+        if (container.has(key)) return { found: true, value: container.get(key) };
+        return { found: false, value: undefined };
+      }
+      if (typeof container === 'object' && Object.prototype.hasOwnProperty.call(container, key)) {
+        return { found: true, value: container[key] };
+      }
+      return { found: false, value: undefined };
+    }
+
+    function engineLookupStemInContainer(container, stem) {
+      if (container == null) return { found: false, value: undefined };
+      const keys = container instanceof Map
+        ? Array.from(container.keys())
+        : typeof container === 'object'
+        ? Object.keys(container)
+        : [];
+      let fallbackKey = null;
+      for (const k of keys) {
+        if (engineStripExtension(k) === stem) {
+          if (k.toLowerCase().endsWith('.json')) {
+            const val = container instanceof Map ? container.get(k) : container[k];
+            return { found: true, value: val };
+          }
+          if (fallbackKey === null) fallbackKey = k;
+        }
+      }
+      if (fallbackKey !== null) {
+        const val = container instanceof Map ? container.get(fallbackKey) : container[fallbackKey];
+        return { found: true, value: val };
+      }
+      return { found: false, value: undefined };
+    }
+
+    function engineParseScalarValue(raw) {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      if (
+        (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+        (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+      ) {
+        return s.slice(1, -1);
+      }
+      const cleaned = s.replace(/^\*\*(.*)\*\*$/, '$1').replace(/^`(.*)`$/, '$1').trim();
+      if (cleaned === 'true') return true;
+      if (cleaned === 'false') return false;
+      if (cleaned === 'null') return null;
+      if (/^-?\d+(\.\d+)?$/.test(cleaned)) return Number(cleaned);
+      return cleaned;
+    }
+
+    function extractTextFields(text) {
+      const fields = {};
+      if (typeof text !== 'string' || !text.trim()) return fields;
+      const lines = text.split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const kv = line.match(
+          /^(?:[-*+>]\s+)?(?:#+\s+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{0,48})(?:\*\*|__)?\s*:\s*(.+)$/
+        );
+        if (kv) {
+          const rawKey = kv[1].trim();
+          const normKey = rawKey.toLowerCase().replace(/[\s-]+/g, '_');
+          const val = engineParseScalarValue(kv[2]);
+          if (normKey && val !== '') {
+            fields[normKey] = val;
+            if (rawKey !== normKey) fields[rawKey.toLowerCase()] = val;
+          }
+        }
+      }
+      if (fields.status === undefined && fields.verdict !== undefined) {
+        fields.status = fields.verdict;
+      }
+      if (fields.status === undefined) {
+        const verdictMatch = text.match(/\b(?:VERDICT|STATUS|RESULT)\s*[:=-]\s*(?:\*\*)?(PASS|FAIL)(?:\*\*)?\b/i);
+        if (verdictMatch) {
+          fields.status = verdictMatch[1].toUpperCase();
+        } else {
+          const standalone = text.match(/^\s*(?:#+\s*)?(?:\*\*)?(PASS|FAIL)(?:\*\*)?\s*$/im);
+          if (standalone) fields.status = standalone[1].toUpperCase();
+        }
+      }
+      return fields;
+    }
+
+    function resolveDottedSegments(root, segments) {
+      let cur = root;
+      let i = 0;
+      while (i < segments.length) {
+        if (cur == null) return undefined;
+        const seg = segments[i];
+
+        if (typeof cur === 'string') {
+          const fields = extractTextFields(cur);
+          const exact = engineLookupRaw(fields, seg);
+          if (exact.found) {
+            cur = exact.value;
+            i += 1;
+            continue;
+          }
+          const lower = engineLookupRaw(fields, String(seg).toLowerCase());
+          if (lower.found) {
+            cur = lower.value;
+            i += 1;
+            continue;
+          }
+          return undefined;
+        }
+
+        if (i + 1 < segments.length) {
+          const joined2 = `${seg}.${segments[i + 1]}`;
+          const hit2 = engineLookupRaw(cur, joined2);
+          if (hit2.found) {
+            cur = hit2.value;
+            i += 2;
+            continue;
+          }
+        }
+
+        const hit = engineLookupRaw(cur, seg);
+        if (hit.found) {
+          cur = hit.value;
+          i += 1;
+          continue;
+        }
+
+        if (typeof cur === 'object' && !(cur instanceof Map) && (cur.byName || cur.byStem)) {
+          if (i + 1 < segments.length) {
+            const joined2 = `${seg}.${segments[i + 1]}`;
+            const hitName2 = engineLookupRaw(cur.byName, joined2);
+            if (hitName2.found) {
+              cur = hitName2.value;
+              i += 2;
+              continue;
+            }
+          }
+          const hitStem = engineLookupRaw(cur.byStem, seg);
+          if (hitStem.found) {
+            cur = hitStem.value;
+            i += 1;
+            continue;
+          }
+          const hitName = engineLookupRaw(cur.byName, seg);
+          if (hitName.found) {
+            cur = hitName.value;
+            i += 1;
+            continue;
+          }
+        }
+
+        const stemHit = engineLookupStemInContainer(cur, seg);
+        if (stemHit.found) {
+          cur = stemHit.value;
+          i += 1;
+          continue;
+        }
+
+        if (typeof cur === 'object' && !(cur instanceof Map) && !Array.isArray(cur)) {
+          const lowerSeg = String(seg).toLowerCase();
+          const matchedKey = Object.keys(cur).find((k) => k.toLowerCase() === lowerSeg);
+          if (matchedKey !== undefined) {
+            cur = cur[matchedKey];
+            i += 1;
+            continue;
+          }
+        }
+
+        if (Array.isArray(cur) && /^\d+$/.test(String(seg))) {
+          cur = cur[Number(seg)];
+          i += 1;
+          continue;
+        }
+
+        return undefined;
+      }
+      return cur;
+    }
+
+    function tokenizeCondition(expr) {
+      const tokens = [];
+      let i = 0;
+      const len = expr.length;
+      while (i < len) {
+        const ch = expr[i];
+        if (/\s/.test(ch)) {
+          i += 1;
+          continue;
+        }
+        const three = expr.slice(i, i + 3);
+        if (three === '===' || three === '!==') {
+          tokens.push({ type: 'OP', value: three });
+          i += 3;
+          continue;
+        }
+        const two = expr.slice(i, i + 2);
+        if (two === '&&' || two === '||' || two === '==' || two === '!=' || two === '>=' || two === '<=') {
+          tokens.push({ type: 'OP', value: two });
+          i += 2;
+          continue;
+        }
+        if (ch === '(' || ch === ')' || ch === '[' || ch === ']' || ch === ',' || ch === '.') {
+          tokens.push({ type: 'PUNCT', value: ch });
+          i += 1;
+          continue;
+        }
+        if (ch === '!' || ch === '>' || ch === '<') {
+          tokens.push({ type: 'OP', value: ch });
+          i += 1;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          const quote = ch;
+          i += 1;
+          let val = '';
+          let closed = false;
+          while (i < len) {
+            const c = expr[i];
+            if (c === '\\' && i + 1 < len) {
+              const next = expr[i + 1];
+              if (next === 'n') val += '\n';
+              else if (next === 't') val += '\t';
+              else if (next === 'r') val += '\r';
+              else val += next;
+              i += 2;
+              continue;
+            }
+            if (c === quote) {
+              i += 1;
+              closed = true;
+              break;
+            }
+            val += c;
+            i += 1;
+          }
+          if (!closed) return null;
+          tokens.push({ type: 'STR', value: val });
+          continue;
+        }
+        const prev = tokens[tokens.length - 1];
+        const allowNeg =
+          !prev ||
+          prev.type === 'OP' ||
+          (prev.type === 'PUNCT' && (prev.value === '(' || prev.value === '[' || prev.value === ','));
+        if (/[0-9]/.test(ch) || (ch === '-' && allowNeg && i + 1 < len && /[0-9]/.test(expr[i + 1]))) {
+          const start = i;
+          if (ch === '-') i += 1;
+          while (i < len && /[0-9]/.test(expr[i])) i += 1;
+          if (i < len && expr[i] === '.' && i + 1 < len && /[0-9]/.test(expr[i + 1])) {
+            i += 1;
+            while (i < len && /[0-9]/.test(expr[i])) i += 1;
+          }
+          tokens.push({ type: 'NUM', value: Number(expr.slice(start, i)) });
+          continue;
+        }
+        if (/[a-zA-Z_$]/.test(ch)) {
+          const start = i;
+          i += 1;
+          while (i < len && /[a-zA-Z0-9_$-]/.test(expr[i])) i += 1;
+          const word = expr.slice(start, i);
+          if (word === 'true') tokens.push({ type: 'BOOL', value: true });
+          else if (word === 'false') tokens.push({ type: 'BOOL', value: false });
+          else if (word === 'null') tokens.push({ type: 'NULL', value: null });
+          else if (word === 'undefined') tokens.push({ type: 'UNDEF', value: undefined });
+          else if (word === 'contains' || word === 'in') tokens.push({ type: 'OP', value: word });
+          else if (word === 'and') tokens.push({ type: 'OP', value: '&&' });
+          else if (word === 'or') tokens.push({ type: 'OP', value: '||' });
+          else if (word === 'not') tokens.push({ type: 'OP', value: '!' });
+          else tokens.push({ type: 'IDENT', value: word });
+          continue;
+        }
+        return null;
+      }
+      return tokens;
+    }
+
+    function evalContains(left, right) {
+      if (left == null) return false;
+      if (Array.isArray(left)) return left.some((x) => x === right || x == right);
+      if (typeof left === 'string') return left.includes(String(right ?? ''));
+      if (left instanceof Map) return left.has(right);
+      if (typeof left === 'object') {
+        if (typeof left._raw === 'string') return left._raw.includes(String(right ?? ''));
+        if (typeof left.text === 'string') return left.text.includes(String(right ?? ''));
+        return Object.prototype.hasOwnProperty.call(left, String(right));
+      }
+      return false;
+    }
+
+    function evalIn(left, right) {
+      if (right == null) return false;
+      if (Array.isArray(right)) return right.some((x) => x === left || x == left);
+      if (typeof right === 'string') return right.includes(String(left ?? ''));
+      if (right instanceof Map) return right.has(left);
+      if (typeof right === 'object') return Object.prototype.hasOwnProperty.call(right, String(left));
+      return false;
+    }
+
+    function compareOrdered(left, right, op) {
+      if (left == null || right == null) return false;
+      const ln = typeof left === 'number' ? left : Number(left);
+      const rn = typeof right === 'number' ? right : Number(right);
+      const bothNum = !Number.isNaN(ln) && !Number.isNaN(rn) && String(left).trim() !== '' && String(right).trim() !== '';
+      const a = bothNum ? ln : String(left);
+      const b = bothNum ? rn : String(right);
+      if (op === '>') return a > b;
+      if (op === '<') return a < b;
+      if (op === '>=') return a >= b;
+      if (op === '<=') return a <= b;
+      return false;
+    }
+
+    async function evaluateCondition(expr, ctx = {}) {
+      if (typeof expr !== 'string' || !expr.trim()) return false;
+      const tokens = tokenizeCondition(expr.trim());
+      if (!tokens || tokens.length === 0) return null;
+
+      let pos = 0;
+      const peek = () => tokens[pos];
+      const consume = () => tokens[pos++];
+
+      function parseOr() {
+        let left = parseAnd();
+        while (peek()?.type === 'OP' && peek().value === '||') {
+          consume();
+          const right = parseAnd();
+          left = Boolean(left) || Boolean(right);
+        }
+        return left;
+      }
+
+      function parseAnd() {
+        let left = parseNot();
+        while (peek()?.type === 'OP' && peek().value === '&&') {
+          consume();
+          const right = parseNot();
+          left = Boolean(left) && Boolean(right);
+        }
+        return left;
+      }
+
+      function parseNot() {
+        if (peek()?.type === 'OP' && peek().value === '!') {
+          consume();
+          return !Boolean(parseNot());
+        }
+        return parseComparison();
+      }
+
+      function parseComparison() {
+        const left = parsePrimary();
+        const tok = peek();
+        if (!tok || tok.type !== 'OP') return left;
+        const op = tok.value;
+        if (
+          op === '==' || op === '!=' || op === '===' || op === '!==' ||
+          op === '>' || op === '<' || op === '>=' || op === '<=' ||
+          op === 'contains' || op === 'in'
+        ) {
+          consume();
+          const right = parsePrimary();
+          if (op === '==') return left == right;
+          if (op === '!=') return left != right;
+          if (op === '===') return left === right;
+          if (op === '!==') return left !== right;
+          if (op === 'contains') return evalContains(left, right);
+          if (op === 'in') return evalIn(left, right);
+          return compareOrdered(left, right, op);
+        }
+        return left;
+      }
+
+      function parsePrimary() {
+        const tok = peek();
+        if (!tok) throw new Error('Unexpected end of expression');
+        if (tok.type === 'PUNCT' && tok.value === '(') {
+          consume();
+          const val = parseOr();
+          if (peek()?.type !== 'PUNCT' || peek().value !== ')') throw new Error('Missing closing parenthesis');
+          consume();
+          return val;
+        }
+        if (tok.type === 'PUNCT' && tok.value === '[') {
+          consume();
+          const arr = [];
+          while (peek() && !(peek().type === 'PUNCT' && peek().value === ']')) {
+            arr.push(parseOr());
+            if (peek()?.type === 'PUNCT' && peek().value === ',') consume();
+            else break;
+          }
+          if (peek()?.type !== 'PUNCT' || peek().value !== ']') throw new Error('Missing closing bracket');
+          consume();
+          return arr;
+        }
+        if (tok.type === 'STR' || tok.type === 'NUM' || tok.type === 'BOOL' || tok.type === 'NULL' || tok.type === 'UNDEF') {
+          consume();
+          return tok.value;
+        }
+        if (tok.type === 'IDENT') {
+          const segs = [consume().value];
+          while (peek()) {
+            if (peek().type === 'PUNCT' && peek().value === '.') {
+              consume();
+              const next = peek();
+              if (!next || (next.type !== 'IDENT' && next.type !== 'NUM' && next.type !== 'OP')) {
+                throw new Error('Expected property name after dot');
+              }
+              segs.push(String(consume().value));
+            } else if (peek().type === 'PUNCT' && peek().value === '[') {
+              consume();
+              const keyVal = parseOr();
+              if (peek()?.type !== 'PUNCT' || peek().value !== ']') throw new Error('Missing closing bracket');
+              consume();
+              segs.push(String(keyVal));
+            } else {
+              break;
+            }
+          }
+          let resolved = resolveDottedSegments(ctx, segs);
+          if (resolved === undefined && ctx?.vars) {
+            resolved = resolveDottedSegments(ctx.vars, segs);
+          }
+          return resolved;
+        }
+        throw new Error(`Unexpected token: ${tok.value}`);
+      }
+
+      try {
+        const value = parseOr();
+        if (pos !== tokens.length) return null;
+        return Boolean(value);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function selectTransitionEdge(rawEdges, ctx = {}) {
+      if (!rawEdges) return { edge: null, matchedBy: 'none' };
+      const edges = Array.isArray(rawEdges) ? rawEdges : [rawEdges];
+      if (edges.length === 0) return { edge: null, matchedBy: 'none' };
+
+      for (const edge of edges) {
+        if (edge && typeof edge.when === 'string' && edge.when.trim()) {
+          const matched = await evaluateCondition(edge.when, ctx);
+          if (matched === true) return { edge, matchedBy: 'when' };
+        }
+      }
+      for (const edge of edges) {
+        if (edge && edge.default === true) return { edge, matchedBy: 'default' };
+      }
+      for (const edge of edges) {
+        if (edge && (!edge.when || !String(edge.when).trim())) return { edge, matchedBy: 'unconditional' };
+      }
+      return { edge: null, matchedBy: 'none' };
+    }
+
+    async function selectPassEdge(step, ctx = {}) {
+      return selectTransitionEdge(step?.transitions?.on_pass, ctx);
+    }
+
+    async function selectFailEdge(step, ctx = {}) {
+      return selectTransitionEdge(step?.transitions?.on_fail, ctx);
+    }
+
+    function resolveEscalatedExecutor(step, failEdge, runtimeProfile = {}) {
+      const next = { ...(step?.executor || {}) };
+      const esc = failEdge?.escalate;
+      if (!esc || typeof esc !== 'object') return next;
+
+      if (typeof esc.model === 'string' && esc.model.trim()) {
+        next.model = esc.model.trim();
+      }
+      if (typeof esc.effort === 'string' && esc.effort.trim()) {
+        const requested = esc.effort.trim();
+        if (requested === '+1') {
+          const scale =
+            Array.isArray(runtimeProfile?.efforts) && runtimeProfile.efforts.length > 0
+              ? runtimeProfile.efforts
+              : ENGINE_DEFAULT_EFFORTS;
+          const curRaw = String(next.effort || '').trim().toLowerCase();
+          const idx = scale.indexOf(curRaw);
+          if (idx >= 0) {
+            next.effort = scale[Math.min(idx + 1, scale.length - 1)];
+          } else {
+            const stdIdx = ENGINE_DEFAULT_EFFORTS.indexOf(curRaw);
+            if (stdIdx >= 0) {
+              let bumped = null;
+              for (let j = stdIdx + 1; j < ENGINE_DEFAULT_EFFORTS.length; j += 1) {
+                if (scale.includes(ENGINE_DEFAULT_EFFORTS[j])) {
+                  bumped = ENGINE_DEFAULT_EFFORTS[j];
+                  break;
+                }
+              }
+              next.effort = bumped || scale[scale.length - 1];
+            } else {
+              const defEff = String(runtimeProfile?.defaultEffort || 'medium').toLowerCase();
+              const defIdx = scale.indexOf(defEff);
+              next.effort =
+                defIdx >= 0
+                  ? scale[Math.min(defIdx + 1, scale.length - 1)]
+                  : scale[Math.min(Math.floor(scale.length / 2) + 1, scale.length - 1)];
+            }
+          }
+        } else {
+          next.effort = requested;
+        }
+      }
+      return next;
+    }
+
+    function collectDownstreamSteps(docOrSteps, targetStepId) {
+      const steps = Array.isArray(docOrSteps)
+        ? docOrSteps
+        : Array.isArray(docOrSteps?.steps)
+        ? docOrSteps.steps
+        : [];
+      const stepMap = new Map(steps.filter((s) => s && s.id).map((s) => [s.id, s]));
+      const visited = new Set();
+      if (!targetStepId || !stepMap.has(targetStepId)) return visited;
+
+      const adj = new Map();
+      const addEdge = (from, to) => {
+        if (!from || !to || TERMINAL_STATES.has(to) || !stepMap.has(to)) return;
+        if (!adj.has(from)) adj.set(from, new Set());
+        adj.get(from).add(to);
+      };
+
+      for (const s of stepMap.values()) {
+        for (const e of getStepEdges(s.transitions?.on_pass)) {
+          if (e?.goto) addEdge(s.id, e.goto);
+          if (Array.isArray(e?.parallel)) {
+            e.parallel.forEach((tid) => addEdge(s.id, tid));
+          }
+        }
+      }
+
+      const queue = [targetStepId];
+      visited.add(targetStepId);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        const nexts = adj.get(cur);
+        if (!nexts) continue;
+        for (const nxt of nexts) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            queue.push(nxt);
+          }
+        }
+      }
+      return visited;
+    }
+
+    function resolveInjectContext(failEdge, { step = null, verificationResults = {}, humanComment = '', stepOutputs = {}, allStepOutputs = null } = {}) {
+      const lines = [];
+      const entries = [];
+      const injectMap = failEdge?.inject;
+      if (!injectMap || typeof injectMap !== 'object') return { lines, entries };
+
+      for (const [slot, rawExpr] of Object.entries(injectMap)) {
+        const expr = typeof rawExpr === 'string' ? rawExpr.trim() : '';
+        if (!expr) continue;
+
+        const verMatch = expr.match(/^verification\.([a-zA-Z0-9_-]+)\.(.+)$/);
+        if (verMatch) {
+          const gateId = verMatch[1];
+          const fieldSegs = verMatch[2].split('.').filter(Boolean);
+          const gateRes = verificationResults?.[gateId];
+          let val = resolveDottedSegments(gateRes, fieldSegs);
+          if ((val === undefined || val === null || val === '') && fieldSegs[fieldSegs.length - 1] === 'comment' && humanComment) {
+            val = humanComment;
+          }
+          const text = val != null ? (typeof val === 'object' ? JSON.stringify(val) : String(val)).trim().slice(0, 1200) : '';
+          entries.push({ slot, source: expr, value: text });
+          lines.push(text ? `${slot} ← ${expr}: ${text}` : `${slot} ← ${expr} (empty)`);
+          continue;
+        }
+
+        const outMatch = expr.match(/^outputs\.(.+)$/);
+        if (outMatch) {
+          const name = outMatch[1];
+          const val = resolveDottedSegments(stepOutputs, name.split('.'));
+          const text = val != null ? (typeof val === 'object' ? JSON.stringify(val) : String(val)).trim().slice(0, 1200) : '';
+          entries.push({ slot, source: expr, value: text });
+          lines.push(text ? `${slot} ← ${expr}: ${text}` : `${slot} ← ${expr}`);
+          continue;
+        }
+
+        const stepOutMatch = expr.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.(.+)$/);
+        if (stepOutMatch) {
+          const upOut = allStepOutputs instanceof Map ? allStepOutputs.get(stepOutMatch[1]) : null;
+          const val = upOut ? resolveDottedSegments(upOut, stepOutMatch[2].split('.')) : undefined;
+          const text = val != null ? (typeof val === 'object' ? JSON.stringify(val) : String(val)).trim().slice(0, 1200) : '';
+          entries.push({ slot, source: expr, value: text });
+          lines.push(text ? `${slot} ← ${expr}: ${text}` : `${slot} ← ${expr}`);
+          continue;
+        }
+
+        entries.push({ slot, source: expr, value: expr });
+        lines.push(`${slot} ← ${expr}`);
+      }
+      return { lines, entries };
+    }
+
+    function buildStepEvalContext(step, result, { humanGateId = null, humanDecision = null, humanComment = '' } = {}) {
+      const byName = {};
+      const byStem = {};
+      const priorOut = state.runState.stepOutputs.get(step?.id);
+      if (priorOut?.byName) Object.assign(byName, priorOut.byName);
+      if (priorOut?.byStem) Object.assign(byStem, priorOut.byStem);
+
+      if (result?.outputs && typeof result.outputs === 'object') {
+        for (const [k, v] of Object.entries(result.outputs)) {
+          byName[k] = v;
+          const stem = engineStripExtension(k);
+          if (stem) byStem[stem] = v;
+        }
+      }
+      if (Array.isArray(result?.outputChecks)) {
+        for (const oc of result.outputChecks) {
+          if (!oc || !oc.name || oc.content === undefined) continue;
+          let parsed = null;
+          if (typeof oc.content === 'string') {
+            const trimmed = oc.content.trim();
+            if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+              try {
+                parsed = JSON.parse(trimmed);
+              } catch (_) {}
+            }
+            if (parsed === null) parsed = { ...extractTextFields(oc.content), text: oc.content };
+          } else {
+            parsed = oc.content;
+          }
+          byName[oc.name] = parsed;
+          const stem = engineStripExtension(oc.name);
+          if (stem) byStem[stem] = parsed;
+        }
+      }
+
+      const outputsObj = { byName, byStem };
+      if (step?.id) state.runState.stepOutputs.set(step.id, outputsObj);
+
+      const verification = {};
+      if (Array.isArray(result?.gateResults)) {
+        for (const g of result.gateResults) {
+          if (!g || !g.id) continue;
+          verification[g.id] = {
+            id: g.id,
+            type: g.type,
+            ok: g.ok,
+            exitCode: g.exitCode ?? null,
+            expectedExitCode: g.expectedExitCode ?? 0,
+            stdout: g.stdout || '',
+            stderr: g.stderr || '',
+            message: g.message || '',
+          };
+        }
+      }
+      if (humanGateId) {
+        const prev = verification[humanGateId] || { id: humanGateId, type: 'human' };
+        verification[humanGateId] = {
+          ...prev,
+          decision: humanDecision,
+          ok: humanDecision === 'approve',
+          comment: humanComment || '',
+          input: { comment: humanComment || '' },
+        };
+      }
+
+      if (step?.id) {
+        state.runState.stepContext.set(step.id, {
+          status: state.runState.stepStatus.get(step.id) || result?.status || 'idle',
+          outputs: outputsObj,
+          verification,
+        });
+      }
+
+      const stepsObj = {};
+      for (const [sid, sctx] of state.runState.stepContext.entries()) {
+        stepsObj[sid] = sctx;
+      }
+
+      return {
+        outputs: outputsObj,
+        steps: stepsObj,
+        verification,
+        vars: state.runState.varValues || {},
+        decision: humanDecision
+          ? { decision: humanDecision, comment: humanComment || '', input: { comment: humanComment || '' } }
+          : null,
+      };
+    }
+
+    // =========================================================================
     // INTERACTIVE STEP & WORKFLOW RUNNER ENGINE (Dry Run & Live Execution)
     // =========================================================================
     function renderRunVariablesBar() {
@@ -9947,7 +10712,9 @@ steps:
           statusLabel.textContent = 'Running workflow…';
         } else if (st === 'paused') {
           statusDot.style.backgroundColor = '#fbbf24';
-          statusLabel.textContent = 'Waiting for human approval';
+          statusLabel.textContent = state.runState.pendingEscalation
+            ? 'Human Escalation — Continue or Abort'
+            : 'Waiting for human approval';
         } else if (st === 'done') {
           statusDot.style.backgroundColor = '#34d399';
           statusLabel.textContent = 'Run finished';
@@ -9978,6 +10745,111 @@ steps:
       listEl.scrollTop = listEl.scrollHeight;
     }
 
+    function renderHumanBanner() {
+      const banner = document.getElementById('run-human-banner');
+      if (!banner) return;
+
+      // 1. Check active HUMAN_ESCALATION pause first
+      const esc = state.runState.pendingEscalation;
+      if (esc) {
+        const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+        const step = steps.find((s) => s && s.id === esc.stepId);
+        const stepTitle = step?.name || esc.stepId;
+        banner.classList.remove('hidden');
+        banner.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex items-start gap-2 min-w-0 flex-1">
+              <span class="w-2.5 h-2.5 mt-1 rounded-full bg-amber-400 ob-dot-pulse shrink-0"></span>
+              <div class="min-w-0">
+                <div class="font-semibold text-[12px]" style="color: var(--ink);">
+                  HUMAN_ESCALATION · ${escapeHtml(stepTitle)}
+                </div>
+                <div class="text-[11.5px] mt-0.5 break-words" style="color: var(--ink-secondary);">
+                  ${escapeHtml(esc.reason || `Retry limit (${esc.maxRetries}) exhausted on ${esc.edgeLabel || esc.stepId}.`)}
+                </div>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" id="btn-banner-escalate-continue" class="ob-run-btn ob-run-btn--approve !w-auto !h-[30px] px-3 text-[11.5px]">↻ Continue</button>
+              <button type="button" id="btn-banner-escalate-abort" class="ob-run-btn ob-run-btn--reject !w-auto !h-[30px] px-3 text-[11.5px]">✕ Abort</button>
+            </div>
+          </div>`;
+        banner.querySelector('#btn-banner-escalate-continue')?.addEventListener('click', () => resolveHumanEscalation('continue'));
+        banner.querySelector('#btn-banner-escalate-abort')?.addEventListener('click', () => resolveHumanEscalation('abort'));
+        return;
+      }
+
+      // 2. Check active Human Approval gate (either workflow pendingHuman or single-step waiting_human)
+      let waitingStepId = state.runState.pendingHuman?.stepId || null;
+      if (!waitingStepId) {
+        for (const [sid, st] of state.runState.stepStatus.entries()) {
+          if (st === 'waiting_human') {
+            waitingStepId = sid;
+            break;
+          }
+        }
+      }
+      if (!waitingStepId) {
+        banner.classList.add('hidden');
+        banner.innerHTML = '';
+        return;
+      }
+
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+      const step = steps.find((s) => s && s.id === waitingStepId);
+      const stepTitle = step?.name || waitingStepId;
+      const lastRes = state.runState.stepResults.get(waitingStepId);
+      const humanGateDef = (Array.isArray(step?.verification) ? step.verification : []).find((v) => v && v.type === 'human');
+      const gateId = state.runState.pendingHuman?.gateId || lastRes?.waitingHuman?.id || lastRes?.humanGate?.id || humanGateDef?.id || `${waitingStepId}_approval`;
+      const gateMsg = state.runState.pendingHuman?.message || lastRes?.waitingHuman?.message || lastRes?.humanGate?.message || humanGateDef?.message || 'Approve this step output?';
+      const draftComment = state.runState.humanComments.get(waitingStepId) || '';
+
+      const existingInput = banner.querySelector('#human-reject-comment-input');
+      if (existingInput && existingInput.dataset.stepId === waitingStepId) {
+        banner.classList.remove('hidden');
+        return;
+      }
+
+      banner.classList.remove('hidden');
+      banner.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div class="flex items-start gap-2 min-w-0 flex-1">
+            <span class="w-2.5 h-2.5 mt-1 rounded-full bg-amber-400 ob-dot-pulse shrink-0"></span>
+            <div class="min-w-0">
+              <div class="font-semibold text-[12px]" style="color: var(--ink);">
+                Human Approval · ${escapeHtml(stepTitle)} <span class="font-mono text-[10.5px] opacity-75">(${escapeHtml(gateId)})</span>
+              </div>
+              <div class="text-[11.5px] mt-0.5 break-words" style="color: var(--ink-secondary);">${escapeHtml(gateMsg)}</div>
+            </div>
+          </div>
+          <div class="flex flex-wrap sm:flex-nowrap items-center gap-1.5 shrink-0">
+            <input
+              id="human-reject-comment-input"
+              type="text"
+              data-step-id="${escapeHtml(waitingStepId)}"
+              value="${escapeHtml(draftComment)}"
+              placeholder="Optional reject comment…"
+              class="st-input px-2.5 py-1 text-[11.5px] w-full sm:w-56"
+              style="background-color: var(--panel);"
+            />
+            <button type="button" id="btn-banner-approve" class="ob-run-btn ob-run-btn--approve !w-auto !h-[30px] px-3 text-[11.5px] shrink-0">✓ Approve</button>
+            <button type="button" id="btn-banner-reject" class="ob-run-btn ob-run-btn--reject !w-auto !h-[30px] px-3 text-[11.5px] shrink-0">✕ Reject</button>
+          </div>
+        </div>`;
+
+      const commentInput = banner.querySelector('#human-reject-comment-input');
+      commentInput?.addEventListener('input', () => {
+        state.runState.humanComments.set(waitingStepId, commentInput.value);
+      });
+      banner.querySelector('#btn-banner-approve')?.addEventListener('click', () => {
+        resolveHumanGate(waitingStepId, 'approve', '');
+      });
+      banner.querySelector('#btn-banner-reject')?.addEventListener('click', () => {
+        const comment = (commentInput?.value || state.runState.humanComments.get(waitingStepId) || '').trim();
+        resolveHumanGate(waitingStepId, 'reject', comment);
+      });
+    }
+
     function updateRunWorkflowButton() {
       const btn = document.getElementById('btn-run-workflow');
       if (!btn) return;
@@ -9997,6 +10869,7 @@ steps:
       if (state.diagramType === 'flow' && state.flowSvgCode) {
         renderNativeFlowDiagram(state.flowSvgCode);
       }
+      renderHumanBanner();
       updateRunWorkflowButton();
       renderRunLogs();
     }
@@ -10004,13 +10877,24 @@ steps:
     function resetWorkflowRun(silent = false) {
       state.runState.abortRequested = true;
       if (state.runState.pendingHuman?.resolve) {
-        state.runState.pendingHuman.resolve('abort');
+        state.runState.pendingHuman.resolve({ outcome: 'abort' });
         state.runState.pendingHuman = null;
+      }
+      if (state.runState.pendingEscalation?.resolve) {
+        state.runState.pendingEscalation.resolve('abort');
+        state.runState.pendingEscalation = null;
       }
       state.runState.status = 'idle';
       state.runState.stepStatus.clear();
       state.runState.stepResults.clear();
+      state.runState.stepOutputs.clear();
+      state.runState.stepContext.clear();
+      state.runState.stepExecCounts.clear();
       state.runState.retryCounts.clear();
+      state.runState.pendingRetries.clear();
+      state.runState.completedSteps.clear();
+      state.runState.startedSteps.clear();
+      state.runState.humanComments.clear();
       state.runState.logs = [];
       state.runState.abortRequested = false;
       refreshFlowCardsStatus();
@@ -10022,6 +10906,7 @@ steps:
         step,
         workflowMeta: state.currentWorkflow?.metadata || {},
         workspace: state.currentWorkflow?.workspace || {},
+        workingDir: state.currentWorkflow?.workspace?.workingDir || '',
         runtimeId: state.targetRuntime || 'claude-code',
         mode: state.runState.mode,
         variables: state.runState.varValues || {},
@@ -10044,16 +10929,46 @@ steps:
       const ver = Array.isArray(step.verification) ? step.verification : [];
       const humanGate = ver.find((v) => v && v.type === 'human');
       const simLogs = [
-        { level: 'info', text: `[DRY-RUN] "${step.name || step.id}" · agent=${step.executor?.agent || 'orchestrator'} · model=${step.executor?.model || 'default'}` },
+        {
+          level: 'info',
+          text: `[DRY-RUN] "${step.name || step.id}" · agent=${step.executor?.agent || (step.uses ? `uses:${step.uses}` : 'orchestrator')} · model=${step.executor?.model || 'default'} · effort=${step.executor?.effort || 'default'}`,
+        },
       ];
+      if (step.uses) {
+        const withPairs = step.with && typeof step.with === 'object'
+          ? Object.entries(step.with).map(([k, v]) => `${k}=${subst(v)}`).join(', ')
+          : '';
+        simLogs.push({
+          level: 'info',
+          text: `  [sub-workflow] uses: ${subst(step.uses)}${withPairs ? ` · with: ${withPairs}` : ''}`,
+        });
+      }
+      if (step.execution?.mode === 'for_each') {
+        const fe = step.execution;
+        const maxC = fe.max_concurrency ?? 3;
+        const depNote = fe.dependency_field ? ` · dependency_field=${fe.dependency_field}` : '';
+        simLogs.push({
+          level: 'info',
+          text: `  [for_each] items=${subst(fe.items || '(unspecified)')} · item_key=${fe.item_key || '(auto)'} · max_concurrency=${maxC}${depNote}`,
+        });
+      }
       (Array.isArray(step.inputs) ? step.inputs : []).forEach((inp) => {
         if (inp?.name) simLogs.push({ level: 'info', text: `  Input: ${subst(inp.name)}` });
       });
+      const gateResults = [];
       ver.forEach((v) => {
         if (!v) return;
-        if (v.type === 'deterministic') simLogs.push({ level: 'cmd', text: `  [dry-run] would execute: ${v.command || 'check'}` });
-        else if (v.type === 'judge') simLogs.push({ level: 'info', text: `  [dry-run] AI Review rubric check (${v.id || 'review'})` });
-        else if (v.type === 'human') simLogs.push({ level: 'warn', text: `  ⏸ Waiting for Human Approval: "${v.message || 'Approve this step output?'}"` });
+        if (v.type === 'deterministic') {
+          const expected = v.expectExitCode !== undefined && v.expectExitCode !== null ? Number(v.expectExitCode) : 0;
+          simLogs.push({ level: 'cmd', text: `  [dry-run] would execute: ${subst(v.command || 'check')} (expectExitCode: ${expected})` });
+          gateResults.push({ id: v.id || 'check', type: 'deterministic', ok: true, exitCode: expected, expectedExitCode: expected, simulated: true });
+        } else if (v.type === 'judge') {
+          simLogs.push({ level: 'info', text: `  [dry-run] AI Review rubric check (${v.id || 'review'}): ${v.rule || v.rubric || 'criteria'}` });
+          gateResults.push({ id: v.id || 'review', type: 'judge', ok: true, simulated: true });
+        } else if (v.type === 'human') {
+          simLogs.push({ level: 'warn', text: `  ⏸ Waiting for Human Approval: "${v.message || 'Approve this step output?'}"` });
+          gateResults.push({ id: v.id || `${step.id}_approval`, type: 'human', ok: null, waiting: true, message: v.message || 'Approve this step output?' });
+        }
       });
       (Array.isArray(step.outputs) ? step.outputs : []).forEach((out) => {
         if (out?.name) simLogs.push({ level: 'ok', text: `  Output: ${subst(out.name)}` });
@@ -10066,7 +10981,9 @@ steps:
         mode: state.runState.mode,
         status: humanGate ? 'waiting_human' : 'passed',
         durationMs: 3000,
-        humanGate: humanGate ? { id: humanGate.id, message: humanGate.message || 'Approve this step output?' } : null,
+        waitingHuman: humanGate ? { id: humanGate.id || `${step.id}_approval`, message: humanGate.message || 'Approve this step output?' } : null,
+        humanGate: humanGate ? { id: humanGate.id || `${step.id}_approval`, message: humanGate.message || 'Approve this step output?' } : null,
+        gateResults,
         logs: simLogs,
       };
     }
@@ -10079,7 +10996,7 @@ steps:
         if (!container || !card) return;
         const cRect = container.getBoundingClientRect();
         const nRect = card.getBoundingClientRect();
-        const isLR = state.direction === 'LR';
+        const isLR = state.diagramDirection === 'LR';
         const targetLeft = isLR
           ? Math.max(0, container.scrollLeft + (nRect.left - cRect.left) - (cRect.width - nRect.width) / 2)
           : container.scrollLeft;
@@ -10099,15 +11016,74 @@ steps:
       const step = steps.find((s) => s && s.id === stepId);
       if (!step) return 'failed';
 
+      // Consume any queued retry context (escalation + injected feedback) for this step
+      const retryCtx = state.runState.pendingRetries.get(stepId) || null;
+      if (retryCtx) state.runState.pendingRetries.delete(stepId);
+
+      let effectiveStep = step;
+      if (retryCtx) {
+        const extraLines = [];
+        extraLines.push(`Retry attempt ${retryCtx.attempt}${retryCtx.max ? `/${retryCtx.max}` : ''} (from ${retryCtx.fromStep})`);
+        if (retryCtx.reason) extraLines.push(`Failure detail: ${retryCtx.reason}`);
+        if (retryCtx.humanComment) extraLines.push(`Reviewer comment: ${retryCtx.humanComment}`);
+        if (Array.isArray(retryCtx.injectLines) && retryCtx.injectLines.length > 0) {
+          extraLines.push('Injected context:', ...retryCtx.injectLines.map((l) => `- ${l}`));
+        }
+        if (step.retry_instruction) extraLines.push(`Retry instruction: ${step.retry_instruction}`);
+        const combinedCustom = [step.custom_instructions || '', extraLines.join('\n')].filter((x) => x && x.trim()).join('\n\n');
+        effectiveStep = {
+          ...step,
+          ...(retryCtx.escalatedExecutor ? { executor: retryCtx.escalatedExecutor } : {}),
+          custom_instructions: combinedCustom,
+        };
+      }
+
       const startedAt = Date.now();
       openRunLogDrawer(true);
+      state.runState.startedSteps.add(stepId);
       state.runState.stepStatus.set(stepId, 'running');
       if (!fromWorkflow) state.runState.status = 'running';
       refreshFlowCardsStatus();
       scrollCanvasToStep(stepId);
-      appendRunLog('info', stepId, `Starting "${step.name || stepId}" (${state.runState.mode})…`);
 
-      const result = await executeStepViaApi(step);
+      const execCount = state.runState.stepExecCounts.get(stepId) || 1;
+      const boundsNote = step.bounds?.max ? ` [run ${execCount}/${step.bounds.max}]` : '';
+      appendRunLog('info', stepId, `Starting "${step.name || stepId}" (${state.runState.mode})${boundsNote}…`);
+
+      if (retryCtx) {
+        if (retryCtx.escalatedExecutor) {
+          appendRunLog(
+            'warn',
+            stepId,
+            `Escalated executor → model=${retryCtx.escalatedExecutor.model || 'default'}, effort=${retryCtx.escalatedExecutor.effort || 'default'}`
+          );
+        }
+        if (retryCtx.humanComment) {
+          appendRunLog('warn', stepId, `Retry reviewer comment: "${retryCtx.humanComment}"`);
+        }
+        if (Array.isArray(retryCtx.injectLines) && retryCtx.injectLines.length > 0) {
+          retryCtx.injectLines.forEach((line) => appendRunLog('info', stepId, `  Injected: ${line}`));
+        }
+      }
+
+      const vars = state.runState.varValues || {};
+      const subst = (s) => String(s || '').replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_, k) => (vars[k] ? vars[k] : `{${k}}`));
+      if (effectiveStep.uses) {
+        const withPairs = effectiveStep.with && typeof effectiveStep.with === 'object'
+          ? Object.entries(effectiveStep.with).map(([k, v]) => `${k}=${subst(v)}`).join(', ')
+          : '';
+        appendRunLog('info', stepId, `Sub-workflow: uses=${subst(effectiveStep.uses)}${withPairs ? ` (${withPairs})` : ''}`);
+      }
+      if (effectiveStep.execution?.mode === 'for_each') {
+        const fe = effectiveStep.execution;
+        appendRunLog(
+          'info',
+          stepId,
+          `Parallel fan-out (for_each): items=${subst(fe.items || '(unspecified)')}, item_key=${fe.item_key || '(auto)'}, max_concurrency=${fe.max_concurrency ?? 3}${fe.dependency_field ? `, dependency_field=${fe.dependency_field}` : ''}`
+        );
+      }
+
+      const result = await executeStepViaApi(effectiveStep);
 
       // In Dry Run mode, always run for at least 3 seconds even if files are missing so step execution is clearly visible
       if (state.runState.mode === 'dry-run') {
@@ -10129,6 +11105,27 @@ steps:
         }
       }
 
+      // Enforce expectExitCode on deterministic gateResults (in case server returned raw exitCode)
+      let gateFailedByExitCode = false;
+      if (Array.isArray(result.gateResults)) {
+        const verDefs = Array.isArray(step.verification) ? step.verification : [];
+        result.gateResults.forEach((g) => {
+          if (!g || g.type !== 'deterministic' || g.simulated) return;
+          const def = verDefs.find((v) => v && v.id === g.id);
+          const expected = def?.expectExitCode !== undefined && def?.expectExitCode !== null
+            ? Number(def.expectExitCode)
+            : (g.expectedExitCode !== undefined && g.expectedExitCode !== null ? Number(g.expectedExitCode) : 0);
+          g.expectedExitCode = expected;
+          if (g.exitCode !== undefined && g.exitCode !== null) {
+            const matched = Number(g.exitCode) === expected;
+            if (!matched) {
+              g.ok = false;
+              gateFailedByExitCode = true;
+            }
+          }
+        });
+      }
+
       const totalMs = Math.max(Date.now() - startedAt, result.durationMs ?? 0);
       state.runState.stepResults.set(stepId, { ...result, durationMs: totalMs });
       if (Array.isArray(result.logs)) {
@@ -10142,8 +11139,9 @@ steps:
         });
       }
 
-      const finalStatus = result.status || (result.ok ? 'passed' : 'failed');
+      const finalStatus = gateFailedByExitCode ? 'failed' : (result.status || (result.ok ? 'passed' : 'failed'));
       state.runState.stepStatus.set(stepId, finalStatus);
+      buildStepEvalContext(step, result);
 
       if (finalStatus === 'waiting_human') {
         if (!fromWorkflow) state.runState.status = 'paused';
@@ -10163,14 +11161,40 @@ steps:
       return finalStatus;
     }
 
-    function resolveHumanGate(stepId, decision) {
+    function resolveHumanGate(stepId, decision, commentOverride = undefined) {
       const passed = decision === 'approve';
+      const commentInput = document.getElementById('human-reject-comment-input');
+      const rawComment =
+        commentOverride !== undefined
+          ? commentOverride
+          : commentInput && commentInput.dataset.stepId === stepId
+          ? commentInput.value
+          : state.runState.humanComments.get(stepId) || '';
+      const comment = passed ? '' : String(rawComment || '').trim();
+
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+      const step = steps.find((s) => s && s.id === stepId);
+      const lastRes = state.runState.stepResults.get(stepId);
+      const humanGateDef = (Array.isArray(step?.verification) ? step.verification : []).find((v) => v && v.type === 'human');
+      const gateId =
+        state.runState.pendingHuman?.gateId ||
+        lastRes?.waitingHuman?.id ||
+        lastRes?.humanGate?.id ||
+        humanGateDef?.id ||
+        `${stepId}_approval`;
+
+      state.runState.humanComments.delete(stepId);
       state.runState.stepStatus.set(stepId, passed ? 'passed' : 'failed');
+      if (step) {
+        buildStepEvalContext(step, lastRes, { humanGateId: gateId, humanDecision: decision, humanComment: comment });
+      }
+
       appendRunLog(
         passed ? 'ok' : 'error',
         stepId,
-        `Human Approval → ${passed ? 'APPROVED (pass)' : 'REJECTED (fail)'}`
+        `Human Approval (${gateId}) → ${passed ? 'APPROVED (pass)' : 'REJECTED (fail)'}${comment ? ` · comment: "${comment}"` : ''}`
       );
+
       if (window.location.protocol !== 'file:') {
         const activeRunId = state.runState.externalRunId || 'studio';
         fetch(`./api/runs/${encodeURIComponent(activeRunId)}/decision`, {
@@ -10178,28 +11202,67 @@ steps:
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             stepId,
+            gateId,
             decision,
+            comment,
             workflowId: state.currentWorkflow?.metadata?.id || '',
           }),
         }).catch(() => {});
       }
+
       if (state.runState.pendingHuman && state.runState.pendingHuman.stepId === stepId) {
         const resolver = state.runState.pendingHuman.resolve;
         state.runState.pendingHuman = null;
         state.runState.status = 'running';
         refreshFlowCardsStatus();
-        resolver(passed ? 'passed' : 'failed');
+        resolver({ outcome: passed ? 'passed' : 'failed', gateId, decision, comment });
       } else {
         state.runState.status = 'done';
         refreshFlowCardsStatus();
       }
     }
 
-    function waitForHumanGate(stepId) {
+    function waitForHumanGate(stepId, gateInfo = null) {
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+      const step = steps.find((s) => s && s.id === stepId);
+      const humanGateDef = (Array.isArray(step?.verification) ? step.verification : []).find((v) => v && v.type === 'human');
+      const gateId = gateInfo?.id || humanGateDef?.id || `${stepId}_approval`;
+      const message = gateInfo?.message || humanGateDef?.message || 'Approve this step output?';
       state.runState.status = 'paused';
-      refreshFlowCardsStatus();
       return new Promise((resolve) => {
-        state.runState.pendingHuman = { stepId, resolve };
+        state.runState.pendingHuman = { stepId, gateId, message, resolve };
+        refreshFlowCardsStatus();
+      });
+    }
+
+    function resolveHumanEscalation(action) {
+      const esc = state.runState.pendingEscalation;
+      if (!esc) return;
+      state.runState.pendingEscalation = null;
+      const isContinue = action === 'continue';
+      appendRunLog(
+        isContinue ? 'warn' : 'error',
+        esc.stepId,
+        `HUMAN_ESCALATION → ${isContinue ? 'CONTINUE (retry resumed by human)' : 'ABORT (workflow stopped)'}`
+      );
+      if (isContinue) {
+        state.runState.status = 'running';
+      } else {
+        state.runState.status = 'done';
+        state.runState.stepStatus.set(esc.stepId, 'failed');
+      }
+      refreshFlowCardsStatus();
+      esc.resolve(isContinue ? 'continue' : 'abort');
+    }
+
+    function waitForHumanEscalation(stepId, { edgeLabel = '', maxRetries = 0, reason = '' } = {}) {
+      state.runState.status = 'paused';
+      state.runState.stepStatus.set(stepId, 'escalated');
+      return new Promise((resolve) => {
+        state.runState.pendingEscalation = { stepId, edgeLabel, maxRetries, reason, resolve };
+        refreshFlowCardsStatus();
+        scrollCanvasToStep(stepId);
+        showToast(`"${stepId}" paused for Human Escalation`);
       });
     }
 
@@ -10207,8 +11270,12 @@ steps:
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
         state.runState.abortRequested = true;
         if (state.runState.pendingHuman?.resolve) {
-          state.runState.pendingHuman.resolve('abort');
+          state.runState.pendingHuman.resolve({ outcome: 'abort' });
           state.runState.pendingHuman = null;
+        }
+        if (state.runState.pendingEscalation?.resolve) {
+          state.runState.pendingEscalation.resolve('abort');
+          state.runState.pendingEscalation = null;
         }
         state.runState.status = 'idle';
         appendRunLog('warn', '', 'Workflow run stopped by user.');
@@ -10230,33 +11297,81 @@ steps:
       appendRunLog('info', '', `=== Starting workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}) ===`);
       refreshFlowCardsStatus();
 
-      const completed = new Set();
+      const clearDownstreamForRetry = (targetId, fromStepId) => {
+        const downstream = collectDownstreamSteps(state.currentWorkflow, targetId);
+        for (const dId of downstream) {
+          state.runState.completedSteps.delete(dId);
+          state.runState.startedSteps.delete(dId);
+          if (dId !== fromStepId) {
+            state.runState.stepStatus.set(dId, 'idle');
+          }
+        }
+      };
 
       const runBranch = async (startId, stopAtJoinIds = new Set()) => {
         let curId = startId;
         let safety = 0;
-        while (curId && !TERMINAL_STATES.has(curId) && !state.runState.abortRequested && safety < 40) {
+        while (curId && !TERMINAL_STATES.has(curId) && !state.runState.abortRequested && safety < 60) {
           safety += 1;
           if (stopAtJoinIds.has(curId)) return curId;
           const step = stepMap.get(curId);
           if (!step) break;
 
+          // Honor step-level bounds.max
+          const nextExec = (state.runState.stepExecCounts.get(curId) || 0) + 1;
+          if (step.bounds?.max && nextExec > Number(step.bounds.max)) {
+            appendRunLog('error', curId, `Step "${curId}" exceeded step.bounds.max (${step.bounds.max}) → ABORT`);
+            state.runState.stepStatus.set(curId, 'failed');
+            refreshFlowCardsStatus();
+            return 'ABORT';
+          }
+          state.runState.stepExecCounts.set(curId, nextExec);
+
           let outcome = await runSingleStep(curId, { fromWorkflow: true });
           if (state.runState.abortRequested) return null;
 
+          let humanGateId = null;
+          let humanDecision = null;
+          let humanComment = '';
           if (outcome === 'waiting_human') {
-            outcome = await waitForHumanGate(curId);
-            if (outcome === 'abort' || state.runState.abortRequested) return null;
+            const lastRes = state.runState.stepResults.get(curId);
+            const hRes = await waitForHumanGate(curId, lastRes?.waitingHuman || lastRes?.humanGate || null);
+            const resolvedOutcome = typeof hRes === 'object' ? hRes.outcome : hRes;
+            if (resolvedOutcome === 'abort' || state.runState.abortRequested) return null;
+            outcome = resolvedOutcome;
+            humanGateId = hRes?.gateId || null;
+            humanDecision = hRes?.decision || null;
+            humanComment = hRes?.comment || '';
           }
 
+          const lastResult = state.runState.stepResults.get(curId);
+          const evalCtx = buildStepEvalContext(step, lastResult, { humanGateId, humanDecision, humanComment });
+
           if (outcome === 'passed') {
-            completed.add(curId);
-            const passEdges = getStepEdges(step.transitions?.on_pass);
-            const parallelEdge = passEdges.find((e) => Array.isArray(e?.parallel) && e.parallel.length >= 2);
-            if (parallelEdge) {
-              const targets = parallelEdge.parallel.filter((id) => stepMap.has(id));
+            state.runState.completedSteps.add(curId);
+
+            // Clear per_attempt retry counters for this step upon pass
+            for (const fe of getStepEdges(step.transitions?.on_fail)) {
+              if (fe?.bounds?.scope === 'per_attempt') {
+                state.runState.retryCounts.delete(`${curId}:${fe.id || fe.goto}`);
+              }
+            }
+
+            const passSel = await selectPassEdge(step, evalCtx);
+            const edge = passSel?.edge || null;
+            if (!edge) {
+              curId = 'END';
+              break;
+            }
+            if (passSel.matchedBy === 'when') {
+              appendRunLog('info', curId, `Branch matched (${edge.when}) → ${edge.goto || (edge.parallel || []).join(', ')}`);
+            } else if (passSel.matchedBy === 'default' && getStepEdges(step.transitions?.on_pass).some((e) => e?.when)) {
+              appendRunLog('info', curId, `Branch default → ${edge.goto || (edge.parallel || []).join(', ')}`);
+            }
+
+            if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
+              const targets = edge.parallel.filter((id) => stepMap.has(id));
               appendRunLog('info', curId, `Forking parallel branches: ${targets.join(', ')}`);
-              // Find join target(s) shared by downstream branches
               const joinCandidates = new Set(
                 steps
                   .filter((s) => Array.isArray(s.trigger?.from) && s.trigger.from.length >= 2)
@@ -10268,26 +11383,113 @@ steps:
               curId = nextJoin || null;
               continue;
             }
-            const nextEdge = passEdges.find((e) => e?.default || !e?.when) || passEdges[0];
-            curId = nextEdge?.goto || null;
+            curId = edge.goto || null;
           } else {
-            // Handle on_fail retry loop
-            const failEdges = getStepEdges(step.transitions?.on_fail);
-            const failEdge = failEdges[0];
-            if (failEdge && failEdge.goto && stepMap.has(failEdge.goto)) {
-              const maxRetries = failEdge.bounds?.max ?? 1;
-              const used = state.runState.retryCounts.get(curId) || 0;
-              if (used < maxRetries) {
-                state.runState.retryCounts.set(curId, used + 1);
-                appendRunLog('warn', curId, `Retry ${used + 1}/${maxRetries} → jumping to ${failEdge.goto}`);
-                curId = failEdge.goto;
+            // Conditional fail edge selection via selectFailEdge
+            const failSel = await selectFailEdge(step, evalCtx);
+            const failEdge = failSel?.edge || null;
+            if (!failEdge) {
+              appendRunLog('error', curId, 'Stopped on failure (no matching on_fail transition → ABORT).');
+              return 'ABORT';
+            }
+            if (failSel.matchedBy === 'when') {
+              appendRunLog('warn', curId, `Fail branch matched (${failEdge.when}) → ${failEdge.goto}`);
+            }
+
+            if (TERMINAL_STATES.has(failEdge.goto)) {
+              appendRunLog('error', curId, `Stopped on failure → ${failEdge.goto}.`);
+              return failEdge.goto;
+            }
+
+            if (!failEdge.goto || !stepMap.has(failEdge.goto)) {
+              appendRunLog('error', curId, `Stopped on failure (unknown target "${failEdge.goto || 'ABORT'}").`);
+              return 'ABORT';
+            }
+
+            const edgeKey = `${curId}:${failEdge.id || failEdge.goto}`;
+            const maxRetries = failEdge.bounds?.max !== undefined && failEdge.bounds?.max !== null
+              ? Number(failEdge.bounds.max)
+              : null;
+            const nextAttempt = (state.runState.retryCounts.get(edgeKey) || 0) + 1;
+
+            if (maxRetries !== null && nextAttempt > maxRetries) {
+              const exhTarget = failEdge.onExhausted?.goto || 'HUMAN_ESCALATION';
+              const exhReason = `Retry limit (${maxRetries}) exhausted on "${failEdge.id || failEdge.goto}" → ${exhTarget}`;
+              appendRunLog('error', curId, exhReason);
+
+              if (exhTarget === 'HUMAN_ESCALATION') {
+                const action = await waitForHumanEscalation(curId, {
+                  edgeLabel: failEdge.id || failEdge.goto,
+                  maxRetries,
+                  reason: exhReason,
+                });
+                if (action === 'continue' && !state.runState.abortRequested) {
+                  state.runState.retryCounts.set(edgeKey, 0);
+                  clearDownstreamForRetry(failEdge.goto, curId);
+                  curId = failEdge.goto;
+                  continue;
+                }
+                return 'HUMAN_ESCALATION';
+              }
+              if (TERMINAL_STATES.has(exhTarget)) {
+                return exhTarget;
+              }
+              if (stepMap.has(exhTarget)) {
+                appendRunLog('warn', curId, `onExhausted → jumping to ${exhTarget}`);
+                clearDownstreamForRetry(exhTarget, curId);
+                curId = exhTarget;
                 continue;
               }
-              appendRunLog('error', curId, `Retry limit (${maxRetries}) exhausted → ${failEdge.onExhausted?.goto || 'HUMAN_ESCALATION'}`);
-              return null;
+              return 'ABORT';
             }
-            appendRunLog('error', curId, `Stopped on failure (${failEdge?.goto || 'ABORT'}).`);
-            return null;
+
+            state.runState.retryCounts.set(edgeKey, nextAttempt);
+            const targetStep = stepMap.get(failEdge.goto);
+            const runtimeProfile = runtimeRegistry.runtimes?.[state.targetRuntime] || {};
+            const escalatedExecutor = failEdge.escalate
+              ? resolveEscalatedExecutor(targetStep, failEdge, runtimeProfile)
+              : null;
+            const injected = failEdge.inject
+              ? resolveInjectContext(failEdge, {
+                  step,
+                  verificationResults: evalCtx.verification,
+                  humanComment,
+                  stepOutputs: evalCtx.outputs,
+                  allStepOutputs: state.runState.stepOutputs,
+                })
+              : { lines: [], entries: [] };
+
+            const failedGate = Array.isArray(lastResult?.gateResults)
+              ? lastResult.gateResults.find((g) => g && g.ok === false)
+              : null;
+            const failureReason = humanComment
+              ? `Rejected by human: ${humanComment}`
+              : failedGate
+              ? `Gate "${failedGate.id}" failed${failedGate.exitCode != null ? ` (exit ${failedGate.exitCode}, expected ${failedGate.expectedExitCode ?? 0})` : ''}`
+              : `Step "${curId}" failed`;
+
+            state.runState.pendingRetries.set(targetStep.id, {
+              attempt: nextAttempt,
+              max: maxRetries,
+              fromStep: curId,
+              reason: failureReason,
+              humanComment,
+              injectLines: injected.lines,
+              escalatedExecutor,
+            });
+
+            const escSummary = escalatedExecutor
+              ? ` [escalate: model=${escalatedExecutor.model || 'default'}, effort=${escalatedExecutor.effort || 'default'}]`
+              : '';
+            appendRunLog(
+              'warn',
+              curId,
+              `Retry ${nextAttempt}${maxRetries != null ? `/${maxRetries}` : ''} → jumping to ${failEdge.goto}${escSummary}`
+            );
+
+            clearDownstreamForRetry(failEdge.goto, curId);
+            curId = failEdge.goto;
+            continue;
           }
         }
         return curId;
@@ -10298,7 +11500,7 @@ steps:
         state.runState.status = 'done';
         appendRunLog('ok', '', `=== Workflow finished (${endState || 'END'}) ===`);
         refreshFlowCardsStatus();
-        showToast('Workflow run completed');
+        showToast(`Workflow finished (${endState || 'END'})`);
       }
     }
 
@@ -10341,6 +11543,226 @@ steps:
       renderVisualBuilder();
     });
 
+    // =========================================================================
+    // LIVE TRIGGERS PANEL (GET /api/triggers & POST /api/workflows/:id/run)
+    // =========================================================================
+    function formatTriggerRunTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function renderTriggersPopover() {
+      const wrap = document.getElementById('triggers-toolbar-wrap');
+      const countBadge = document.getElementById('triggers-count-badge');
+      const dot = document.getElementById('triggers-status-dot');
+      const pill = document.getElementById('triggers-scheduler-pill');
+      const body = document.getElementById('triggers-popover-body');
+      const popover = document.getElementById('triggers-popover');
+      if (!wrap || !body) return;
+
+      if (!state.triggers.available) {
+        wrap.classList.add('hidden');
+        return;
+      }
+      wrap.classList.remove('hidden');
+
+      const totalCount = state.triggers.schedules.length + state.triggers.webhooks.length;
+      if (countBadge) countBadge.textContent = String(totalCount);
+      if (dot) {
+        dot.style.backgroundColor = state.triggers.schedulerEnabled ? 'var(--ok)' : 'var(--muted)';
+      }
+      if (pill) {
+        pill.textContent = state.triggers.schedulerEnabled
+          ? `scheduler ON · ${state.triggers.mode}`
+          : 'scheduler OFF';
+      }
+      if (popover) {
+        popover.classList.toggle('hidden', !state.triggers.open);
+      }
+      if (!state.triggers.open) return;
+
+      const sections = [];
+
+      // Schedules
+      if (state.triggers.schedules.length > 0) {
+        const rows = state.triggers.schedules
+          .map((s) => {
+            const busy = state.triggers.runningIds.has(s.workflowId);
+            const tz = s.timezone ? ` · ${s.timezone}` : '';
+            return `<div class="p-2 rounded-[10px] border flex items-center justify-between gap-2" style="background-color: var(--panel-subtle); border-color: var(--line);">
+              <div class="min-w-0 flex-1">
+                <div class="font-semibold truncate" style="color: var(--ink);" title="${escapeHtml(s.workflowName || s.workflowId)}">${escapeHtml(s.workflowName || s.workflowId)}</div>
+                <div class="font-mono text-[10.5px] truncate mt-0.5" style="color: var(--muted);">⏰ ${escapeHtml(s.cron || '')}${escapeHtml(tz)}</div>
+              </div>
+              <button type="button" data-trigger-run-id="${escapeHtml(s.workflowId)}" data-trigger-run-name="${escapeHtml(s.workflowName || s.workflowId)}" ${busy ? 'disabled' : ''} class="st-btn st-btn--primary px-2.5 py-1 text-[11px] shrink-0">${busy ? 'Starting…' : 'Run Now ▷'}</button>
+            </div>`;
+          })
+          .join('');
+        sections.push(`<div>
+          <div class="text-[10.5px] font-bold uppercase tracking-wider mb-1.5" style="color: var(--muted);">Schedules (${state.triggers.schedules.length})</div>
+          <div class="space-y-1.5">${rows}</div>
+        </div>`);
+      }
+
+      // Webhooks
+      if (state.triggers.webhooks.length > 0) {
+        const rows = state.triggers.webhooks
+          .map((w) => {
+            const busy = state.triggers.runningIds.has(w.workflowId);
+            const evNote = w.event ? ` · event:${w.event}` : '';
+            return `<div class="p-2 rounded-[10px] border flex items-center justify-between gap-2" style="background-color: var(--panel-subtle); border-color: var(--line);">
+              <div class="min-w-0 flex-1">
+                <div class="font-semibold truncate" style="color: var(--ink);" title="${escapeHtml(w.workflowName || w.workflowId)}">${escapeHtml(w.workflowName || w.workflowId)}</div>
+                <div class="font-mono text-[10.5px] truncate mt-0.5" style="color: var(--muted);">⚡ POST ${escapeHtml(w.path || '')}${escapeHtml(evNote)}</div>
+              </div>
+              <button type="button" data-trigger-run-id="${escapeHtml(w.workflowId)}" data-trigger-run-name="${escapeHtml(w.workflowName || w.workflowId)}" ${busy ? 'disabled' : ''} class="st-btn st-btn--primary px-2.5 py-1 text-[11px] shrink-0">${busy ? 'Starting…' : 'Run Now ▷'}</button>
+            </div>`;
+          })
+          .join('');
+        sections.push(`<div>
+          <div class="text-[10.5px] font-bold uppercase tracking-wider mb-1.5" style="color: var(--muted);">Webhooks (${state.triggers.webhooks.length})</div>
+          <div class="space-y-1.5">${rows}</div>
+        </div>`);
+      }
+
+      if (totalCount === 0) {
+        sections.push(`<div class="p-2.5 rounded-[10px] border text-[11px]" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--muted);">
+          No schedule or webhook workflows discovered in <span class="font-mono">.agenticWorkflows/</span> or <span class="font-mono">local-workflows/</span>.
+        </div>`);
+      }
+
+      // Recent Runs
+      const recent = state.triggers.recentRuns.slice(0, 8);
+      if (recent.length > 0) {
+        const rows = recent
+          .map((r) => {
+            const st = String(r.status || 'running').toLowerCase();
+            const dotCol =
+              st === 'running'
+                ? '#60a5fa'
+                : st === 'completed' || st === 'passed' || r.ok === true
+                ? '#34d399'
+                : st === 'waiting_human'
+                ? '#fbbf24'
+                : '#f87171';
+            const pulse = st === 'running' ? 'ob-dot-pulse' : '';
+            const ts = formatTriggerRunTime(r.startedAt);
+            const dur = typeof r.durationMs === 'number' ? ` · ${r.durationMs}ms` : '';
+            const errTitle = r.error ? ` title="${escapeHtml(r.error)}"` : '';
+            return `<div class="px-2 py-1.5 rounded-[8px] border flex items-center justify-between gap-2 text-[11px]" style="border-color: var(--line);"${errTitle}>
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <span class="w-2 h-2 rounded-full shrink-0 ${pulse}" style="background-color:${dotCol};"></span>
+                <span class="font-medium truncate" style="color: var(--ink);">${escapeHtml(r.workflowName || r.workflowId || 'workflow')}</span>
+                <span class="font-mono text-[10px] px-1 rounded shrink-0" style="background-color: var(--panel-subtle); color: var(--muted);">${escapeHtml(r.trigger || 'api')}</span>
+              </div>
+              <div class="font-mono text-[10px] shrink-0" style="color: var(--muted);">${escapeHtml(st)}${escapeHtml(dur)}${ts ? ` · ${escapeHtml(ts)}` : ''}</div>
+            </div>`;
+          })
+          .join('');
+        sections.push(`<div>
+          <div class="text-[10.5px] font-bold uppercase tracking-wider mb-1.5" style="color: var(--muted);">Recent Runs (${recent.length})</div>
+          <div class="space-y-1">${rows}</div>
+        </div>`);
+      }
+
+      body.innerHTML = sections.join('');
+      body.querySelectorAll('button[data-trigger-run-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          triggerWorkflowNow(btn.dataset.triggerRunId, btn.dataset.triggerRunName || btn.dataset.triggerRunId);
+        });
+      });
+    }
+
+    async function probeLiveTriggers() {
+      if (window.location.protocol === 'file:') return;
+      state.triggers.loading = true;
+      try {
+        const res = await fetch('./api/triggers', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data || !Array.isArray(data.schedules) || !Array.isArray(data.webhooks)) return;
+        state.triggers.available = true;
+        state.triggers.schedulerEnabled = Boolean(data.schedulerEnabled);
+        state.triggers.mode = data.mode || 'dry-run';
+        state.triggers.schedules = data.schedules;
+        state.triggers.webhooks = data.webhooks;
+        state.triggers.recentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
+        renderTriggersPopover();
+      } catch (_) {
+        // Silently ignore on GitHub Pages / static hosts where /api/triggers does not exist
+      } finally {
+        state.triggers.loading = false;
+      }
+    }
+
+    async function triggerWorkflowNow(workflowId, workflowName) {
+      if (!workflowId || window.location.protocol === 'file:') return;
+      state.triggers.runningIds.add(workflowId);
+      renderTriggersPopover();
+      try {
+        const res = await fetch(`./api/workflows/${encodeURIComponent(workflowId)}/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: state.runState.mode,
+            variables: state.runState.varValues || {},
+            runtimeId: state.targetRuntime || null,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          showToast(data.error || `Failed to run "${workflowName}"`, true);
+        } else {
+          showToast(`Triggered "${workflowName}" (${data.mode || state.runState.mode})`);
+          openRunLogDrawer(true);
+          appendRunLog('info', '', `[Trigger API] Started "${workflowName}" (runId=${data.runId || 'n/a'}, mode=${data.mode || state.runState.mode})`);
+          await probeLiveTriggers();
+          setTimeout(() => probeLiveTriggers(), 1500);
+        }
+      } catch (err) {
+        showToast(`Trigger request failed: ${err.message}`, true);
+      } finally {
+        state.triggers.runningIds.delete(workflowId);
+        renderTriggersPopover();
+      }
+    }
+
+    document.getElementById('btn-triggers-popover')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.triggers.open = !state.triggers.open;
+      renderTriggersPopover();
+      if (state.triggers.open) probeLiveTriggers();
+    });
+    document.getElementById('btn-refresh-triggers')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      probeLiveTriggers();
+    });
+    document.getElementById('btn-close-triggers')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.triggers.open = false;
+      renderTriggersPopover();
+    });
+    document.addEventListener('click', (e) => {
+      if (!state.triggers.open) return;
+      const wrap = document.getElementById('triggers-toolbar-wrap');
+      if (wrap && !wrap.contains(e.target)) {
+        state.triggers.open = false;
+        renderTriggersPopover();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.triggers.open) {
+        state.triggers.open = false;
+        renderTriggersPopover();
+      }
+    });
+
     function connectLiveEventStream() {
       if (window.location.protocol === 'file:' || typeof EventSource === 'undefined') return;
       try {
@@ -10362,6 +11784,7 @@ steps:
             openRunLogDrawer(true);
             state.runState.status = 'running';
             appendRunLog('info', '', `[SSE ${ev.runId}] Workflow started (${p.mode || 'live'})`);
+            if (state.triggers.available && state.triggers.open) probeLiveTriggers();
           } else if (ev.type === 'step.started' && sid) {
             openRunLogDrawer(true);
             state.runState.status = 'running';
@@ -10387,6 +11810,7 @@ steps:
           } else if (ev.type === 'run.completed' || ev.type === 'run.failed' || ev.type === 'run.aborted') {
             state.runState.status = 'done';
             appendRunLog(ev.type === 'run.completed' ? 'ok' : 'error', '', `[SSE ${ev.runId}] ${ev.type}`);
+            if (state.triggers.available && state.triggers.open) probeLiveTriggers();
           }
           refreshFlowCardsStatus();
         };
@@ -10447,6 +11871,7 @@ steps:
 
     window.addEventListener('DOMContentLoaded', async () => {
       connectLiveEventStream();
+      probeLiveTriggers();
       const earlyParams = new URLSearchParams(window.location.search);
       const paneParam = (earlyParams.get('pane') || '').toLowerCase();
       if (paneParam === 'canvas' || paneParam === 'builder') {
