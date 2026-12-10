@@ -597,9 +597,9 @@ export function WorkflowCanvasCore({
   const doc: WorkflowDoc | null = fixedDoc ?? effectiveSyncedDraft?.doc ?? loadQuery.data?.doc ?? null;
   const activeFilePath =
     fixedFilePath ??
-    effectiveSyncedDraft?.filePath ??
-    loadQuery.data?.filePath ??
-    selectedFilePath;
+    (effectiveSyncedDraft
+      ? effectiveSyncedDraft.filePath
+      : (loadQuery.data?.filePath ?? selectedFilePath));
 
   const handleSelectStep = useCallback(
     (stepId: string) => {
@@ -647,7 +647,7 @@ export function WorkflowCanvasCore({
       liveSnapshot.workflowId &&
       doc.metadata?.id &&
       liveSnapshot.workflowId !== doc.metadata.id &&
-      liveSnapshot.filePath !== activeFilePath
+      !(activeFilePath && liveSnapshot.filePath === activeFilePath)
     ) {
       return null;
     }

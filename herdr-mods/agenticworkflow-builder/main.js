@@ -1148,8 +1148,8 @@ export default class AgenticWorkflowBuilder extends View {
     const doc = st.doc || { metadata: { id: "workflow", name: "Workflow" }, orchestration: "orchestrator", workspace: { dir: "", variables: [] }, steps: [] };
     const steps = doc.steps || [];
 
-    // Sync Builder inputs & YAML editor when Canvas opens a different workflow file
-    const curFileKey = `${st.filePath || ""}::${doc.metadata?.id || ""}`;
+    // Sync Builder inputs & YAML editor ONLY when Canvas opens a different file path (never while typing Workflow Name!)
+    const curFileKey = st.filePath || "";
     if (this.lastSyncedFileKey === undefined) {
       this.lastSyncedFileKey = curFileKey;
     } else if (curFileKey !== this.lastSyncedFileKey) {

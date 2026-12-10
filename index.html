@@ -17202,16 +17202,20 @@ steps:
 
       const savedPrefs = loadStudioPrefs();
       if (savedPrefs.diagramType && ['flow', 'kanban', 'sequence'].includes(savedPrefs.diagramType)) {
-        state.diagramType = savedPrefs.diagramType;
+        setDiagramType(savedPrefs.diagramType);
       }
       if (savedPrefs.diagramDirection && ['TD', 'LR'].includes(savedPrefs.diagramDirection)) {
-        state.diagramDirection = savedPrefs.diagramDirection;
+        setDiagramDirection(savedPrefs.diagramDirection);
       }
       if (typeof savedPrefs.zoom === 'number' && savedPrefs.zoom >= 0.4 && savedPrefs.zoom <= 2.0) {
         state.zoom = savedPrefs.zoom;
+        applyZoom();
       }
       if (savedPrefs.runMode && ['dry-run', 'live'].includes(savedPrefs.runMode)) {
         state.runState.mode = savedPrefs.runMode;
+        document.querySelectorAll('.run-mode-btn').forEach((b) => {
+          b.classList.toggle('is-active', b.dataset.runMode === savedPrefs.runMode);
+        });
       }
       if (savedPrefs.varValues && typeof savedPrefs.varValues === 'object') {
         state.runState.varValues = { ...(state.runState.varValues || {}), ...savedPrefs.varValues };

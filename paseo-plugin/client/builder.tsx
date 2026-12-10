@@ -185,9 +185,18 @@ export function WorkflowBuilderCore({
   docRef.current = doc;
 
   useEffect(() => {
-    if (fixedFilePath) setSelectedFilePath(fixedFilePath);
-    else if (initialFilePath) setSelectedFilePath(initialFilePath);
-  }, [fixedFilePath, initialFilePath]);
+    if (fixedFilePath) {
+      setSelectedFilePath(fixedFilePath);
+      return;
+    }
+    if (initialFilePath) {
+      const synced = getWorkspaceSync(workspaceId || cwd || "default");
+      if (synced.doc && synced.dirty && synced.filePath !== initialFilePath) {
+        return;
+      }
+      setSelectedFilePath(initialFilePath);
+    }
+  }, [fixedFilePath, initialFilePath, workspaceId, cwd]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -438,6 +447,8 @@ export function WorkflowBuilderCore({
       if (!prev) return prev;
       const next = syncAutoStepInstructions(updater(prev));
       setDirty(true);
+      setRawYaml("");
+      setYamlError(null);
       return next;
     });
     setBuilderDraftRev((r) => r + 1);
@@ -1056,7 +1067,29 @@ export function WorkflowBuilderCore({
         {onOpenCanvas && (
           <Pressable
             accessibilityRole="button"
-            onPress={() => onOpenCanvas(selectedFilePath)}
+            onPress={() => {
+              if (modeTab === "yaml" && rawYaml.trim()) {
+                if (parseTimerRef.current) {
+                  clearTimeout(parseTimerRef.current);
+                  parseTimerRef.current = null;
+                }
+                void parseYamlRpc({ yaml: rawYaml })
+                  .then((res) => {
+                    if (res.doc) {
+                      setDoc(res.doc);
+                      updateWorkspaceSync(workspaceKey, {
+                        doc: res.doc,
+                        filePath: selectedFilePath,
+                        dirty,
+                        focusSource: "builder",
+                      });
+                    }
+                  })
+                  .finally(() => onOpenCanvas(selectedFilePath));
+                return;
+              }
+              onOpenCanvas(selectedFilePath);
+            }}
             style={btnStyle()}
           >
             <Icon name="GitBranch" size={13} color={theme.colors.foreground} />
