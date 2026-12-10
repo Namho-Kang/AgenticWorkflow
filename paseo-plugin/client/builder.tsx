@@ -2894,13 +2894,17 @@ export function WorkflowBuilderPanel({
         panelId: "workflow-canvas",
         params: filePath ? { filePath } : undefined,
       };
+      if (layout.compact) {
+        workspaceLayout.open(target);
+        return;
+      }
       try {
         workspaceLayout.open(target, { placement: { type: "beside" } });
       } catch {
         workspaceLayout.open(target);
       }
     },
-    [workspaceLayout],
+    [workspaceLayout, layout.compact],
   );
 
   return (

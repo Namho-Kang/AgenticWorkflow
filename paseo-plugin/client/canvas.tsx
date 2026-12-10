@@ -56,6 +56,7 @@ import {
   type FlowULoop,
   type FlowVLine,
 } from "../shared/flow-layout";
+import { WorkflowBuilderCore } from "./builder";
 
 export const workflowPanelParamsSchema = z.object({
   filePath: z.string().optional(),
@@ -2365,13 +2366,17 @@ export function WorkflowCanvasPanel({
         panelId: "workflow-builder",
         params: filePath ? { filePath } : undefined,
       };
+      if (layout.compact) {
+        workspaceLayout.open(target);
+        return;
+      }
       try {
         workspaceLayout.open(target, { placement: { type: "beside" } });
       } catch {
         workspaceLayout.open(target);
       }
     },
-    [workspaceLayout],
+    [workspaceLayout, layout.compact],
   );
 
   return (
@@ -2434,9 +2439,14 @@ function ScopedScreenCanvas({
   theme,
   layout,
   host,
-  params,
+  filePath,
   navigation,
-}: PluginScreenProps & { workspaceId: string }) {
+  onOpenBuilder,
+}: PluginScreenProps & {
+  workspaceId: string;
+  filePath?: string;
+  onOpenBuilder: (filePath?: string) => void;
+}) {
   const wsInfo = useWorkspace(workspaceId, (w) => ({
     directory: w.directory,
     name: w.title || w.name,
@@ -2448,13 +2458,38 @@ function ScopedScreenCanvas({
       hostId={host.id}
       workspaceId={workspaceId}
       cwd={wsInfo?.directory}
-      initialFilePath={params.filePath}
+      initialFilePath={filePath}
       navigation={navigation}
-      onOpenBuilder={() => {
-        if (navigation?.openWorkspace) {
-          navigation.openWorkspace({ workspaceId, serverId: host.id });
-        }
-      }}
+      onOpenBuilder={onOpenBuilder}
+    />
+  );
+}
+
+function ScopedScreenBuilder({
+  workspaceId,
+  theme,
+  layout,
+  filePath,
+  onOpenCanvas,
+}: {
+  workspaceId: string;
+  theme: PluginTheme;
+  layout: PluginScreenProps["layout"];
+  filePath?: string;
+  onOpenCanvas: (filePath?: string) => void;
+}) {
+  const wsInfo = useWorkspace(workspaceId, (w) => ({
+    directory: w.directory,
+    name: w.title || w.name,
+  }));
+  return (
+    <WorkflowBuilderCore
+      theme={theme}
+      layout={layout}
+      workspaceId={workspaceId}
+      cwd={wsInfo?.directory}
+      initialFilePath={filePath}
+      onOpenCanvas={onOpenCanvas}
     />
   );
 }
@@ -2464,6 +2499,8 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
   const workspaceRefs = useWorkspaces();
   const [selectedWsId, setSelectedWsId] = useState<string | undefined>(params.workspaceId);
   const [wsPickerOpen, setWsPickerOpen] = useState(false);
+  const [screenMode, setScreenMode] = useState<"canvas" | "builder">("canvas");
+  const [activeFilePath, setActiveFilePath] = useState<string | undefined>(params.filePath);
 
   useEffect(() => {
     if (selectedWsId && workspaceRefs.some((w) => w.id === selectedWsId)) return;
@@ -2473,6 +2510,16 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
   }, [workspaceRefs, selectedWsId]);
 
   const activeWsId = selectedWsId ?? workspaceRefs[0]?.id;
+
+  const openBuilderInScreen = useCallback((fp?: string) => {
+    if (fp) setActiveFilePath(fp);
+    setScreenMode("builder");
+  }, []);
+
+  const openCanvasInScreen = useCallback((fp?: string) => {
+    if (fp) setActiveFilePath(fp);
+    setScreenMode("canvas");
+  }, []);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -2515,15 +2562,38 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
         </View>
       )}
 
-      {activeWsId ? (
-        <ScopedScreenCanvas {...props} workspaceId={activeWsId} />
+      {screenMode === "builder" ? (
+        activeWsId ? (
+          <ScopedScreenBuilder
+            workspaceId={activeWsId}
+            theme={theme}
+            layout={layout}
+            filePath={activeFilePath}
+            onOpenCanvas={openCanvasInScreen}
+          />
+        ) : (
+          <WorkflowBuilderCore
+            theme={theme}
+            layout={layout}
+            initialFilePath={activeFilePath}
+            onOpenCanvas={openCanvasInScreen}
+          />
+        )
+      ) : activeWsId ? (
+        <ScopedScreenCanvas
+          {...props}
+          workspaceId={activeWsId}
+          filePath={activeFilePath}
+          onOpenBuilder={openBuilderInScreen}
+        />
       ) : (
         <WorkflowCanvasCore
           theme={theme}
           layout={layout}
           hostId={props.host.id}
-          initialFilePath={params.filePath}
+          initialFilePath={activeFilePath}
           navigation={props.navigation}
+          onOpenBuilder={openBuilderInScreen}
         />
       )}
 
