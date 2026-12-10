@@ -133,8 +133,7 @@ function createStarterWorkflow(): WorkflowDoc {
       on_pass: { goto: "END" },
     },
   };
-  step1.instructions = buildAutoPromptPreview(step1, [step1]);
-  return {
+  const doc: WorkflowDoc = {
     specVersion: "0.4",
     kind: "AgenticWorkflow",
     orchestration: "orchestrator",
@@ -149,80 +148,316 @@ function createStarterWorkflow(): WorkflowDoc {
     },
     steps: [step1],
   };
+  step1.instructions = buildFullStepInstructions(step1, doc);
+  return doc;
 }
 
 const DEFAULT_RETRY_INSTRUCTION =
   "On retry: inspect the previous failure feedback, fix the root cause without regressions, and re-verify all gates before finishing.";
 
-function buildAutoPromptPreview(step: WorkflowStep, steps: WorkflowStep[]): string {
-  if (step.uses) {
-    const withPairs =
-      step.with && typeof step.with === "object"
-        ? Object.entries(step.with)
-            .map(([k, v]) => `${k}=${String(v ?? "")}`)
-            .join(", ")
-        : "";
-    return withPairs
-      ? `Invoke reusable sub-workflow: ${step.uses} (${withPairs})`
-      : `Invoke reusable sub-workflow: ${step.uses}`;
+function toTitleCase(str: string): string {
+  return String(str ?? "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    .trim();
+}
+
+function humanizeIdentifier(id: string): string {
+  if (!id) return "";
+  return toTitleCase(id);
+}
+
+function humanizeAgentName(agentId: string): string {
+  if (!agentId) return "Agent";
+  const norm = String(agentId).trim().toLowerCase();
+  if (norm === "orchestrator" || norm === "auto") return "Auto (Orchestrator)";
+  return toTitleCase(agentId);
+}
+
+function buildWorkflowDictionary(doc: WorkflowDoc | null | undefined) {
+  const steps = new Map<string, string>();
+  const outputs = new Map<string, string>();
+  const verifications = new Map<string, string>();
+  if (doc && Array.isArray(doc.steps)) {
+    for (const step of doc.steps) {
+      if (!step || !step.id) continue;
+      steps.set(step.id, step.name || humanizeIdentifier(step.id));
+      for (const o of step.outputs ?? []) {
+        if (o?.name) {
+          outputs.set(`${step.id}.${o.name}`, o.name);
+          outputs.set(o.name, o.name);
+        }
+      }
+      for (const v of step.verification ?? []) {
+        if (v?.id) verifications.set(v.id, humanizeIdentifier(v.id));
+      }
+    }
   }
-  const stepMap = new Map(steps.map((s) => [s.id, s]));
-  const lines: string[] = [];
-  lines.push(`Step: ${step.name || step.id} (${step.id})`);
+  return { steps, outputs, verifications };
+}
+
+function humanizeReferencePath(
+  pathExpr: string,
+  dict: ReturnType<typeof buildWorkflowDictionary>,
+): string {
+  if (!pathExpr) return "";
+  const clean = String(pathExpr).replace(/^\$\{\{\s*|\s*\}\}$/g, "").trim();
+
+  const stepOutMatch = clean.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+  if (stepOutMatch) {
+    const [, sid, outName] = stepOutMatch;
+    const stepTitle = dict.steps.get(sid) || humanizeIdentifier(sid);
+    const outTitle = dict.outputs.get(`${sid}.${outName}`) || outName;
+    return `${outTitle} (from ${stepTitle})`;
+  }
+
+  const verInputMatch = clean.match(/^verification\.([a-zA-Z0-9_-]+)\.input\.([a-zA-Z0-9_]+)$/);
+  if (verInputMatch) {
+    const [, vid, field] = verInputMatch;
+    const verTitle = dict.verifications.get(vid) || humanizeIdentifier(vid);
+    const fieldTitle = humanizeIdentifier(field);
+    return `Reviewer ${fieldTitle} (${verTitle})`;
+  }
+
+  const verStderrMatch = clean.match(/^verification\.([a-zA-Z0-9_-]+)\.stderr$/);
+  if (verStderrMatch) {
+    const [, vid] = verStderrMatch;
+    const verTitle = dict.verifications.get(vid) || humanizeIdentifier(vid);
+    return `${verTitle} Error Log`;
+  }
+
+  const localOutMatch = clean.match(/^outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+  if (localOutMatch) {
+    const [, outName] = localOutMatch;
+    return dict.outputs.get(outName) || outName;
+  }
+
+  return dict.steps.get(clean) || humanizeIdentifier(clean.split(".").pop() || clean);
+}
+
+function getIncomingInjectMap(doc: WorkflowDoc | null | undefined) {
+  const map = new Map<string, Map<string, Array<{ srcStepId: string; expr: string }>>>();
+  const steps = doc?.steps ?? [];
+  for (const srcStep of steps) {
+    if (!srcStep?.id) continue;
+    for (const edge of asArray(srcStep.transitions?.on_fail)) {
+      if (
+        !edge?.goto ||
+        TERMINAL_TARGETS.includes(edge.goto as (typeof TERMINAL_TARGETS)[number]) ||
+        !edge.inject ||
+        typeof edge.inject !== "object"
+      ) {
+        continue;
+      }
+      if (!map.has(edge.goto)) map.set(edge.goto, new Map());
+      const targetSlots = map.get(edge.goto)!;
+      for (const [slotName, expr] of Object.entries(edge.inject)) {
+        if (!targetSlots.has(slotName)) targetSlots.set(slotName, []);
+        targetSlots.get(slotName)!.push({ srcStepId: srcStep.id, expr: String(expr || "") });
+      }
+    }
+  }
+  return map;
+}
+
+function getDownstreamForEachRequirements(step: WorkflowStep, doc: WorkflowDoc | null | undefined) {
+  if (!step?.id || !Array.isArray(doc?.steps)) return [];
+  const reqs: Array<
+    | {
+        kind: "output";
+        outputName: string;
+        targetStepId: string;
+        targetStepName: string;
+        itemKey: string;
+        depField: string;
+      }
+    | {
+        kind: "commits";
+        targetStepId: string;
+        targetStepName: string;
+      }
+  > = [];
+  const outPrefix = `steps.${step.id}.outputs.`;
+  const commitsRef = `steps.${step.id}.commits`;
+  for (const ds of doc.steps) {
+    if (!ds?.id || ds.id === step.id || ds.execution?.mode !== "for_each") continue;
+    const items = String(ds.execution.items || "").trim();
+    if (!items) continue;
+    const dsName = ds.name || humanizeIdentifier(ds.id);
+    if (items.startsWith(outPrefix)) {
+      reqs.push({
+        kind: "output",
+        outputName: items.slice(outPrefix.length),
+        targetStepId: ds.id,
+        targetStepName: dsName,
+        itemKey: String(ds.execution.item_key || "").trim(),
+        depField: String(ds.execution.dependency_field || "").trim(),
+      });
+    } else if (items === commitsRef) {
+      reqs.push({
+        kind: "commits",
+        targetStepId: ds.id,
+        targetStepName: dsName,
+      });
+    }
+  }
+  return reqs;
+}
+
+function getDefaultRetryAppendix(step: WorkflowStep, doc: WorkflowDoc | null | undefined): string {
+  const injectedMap = doc ? getIncomingInjectMap(doc).get(step.id) : null;
+  const retrySlotNames = injectedMap ? Array.from(injectedMap.keys()) : [];
+  if (retrySlotNames.length > 0) {
+    const names = retrySlotNames.map((n) => `\`${n}\``).join(", ");
+    return `On retry: inspect the injected feedback (${names}), fix the root cause without regressions, and re-verify all gates before finishing.`;
+  }
+  return DEFAULT_RETRY_INSTRUCTION;
+}
+
+function buildAutoPromptPreview(step: WorkflowStep, doc: WorkflowDoc | null | undefined): string {
+  if (!step) return "";
+  if (step.uses) return `Invoke reusable sub-workflow: ${step.uses}`;
+  const dict = buildWorkflowDictionary(doc);
+  const stepTitle = step.name || humanizeIdentifier(step.id);
+  const rawAgent = String(step.executor?.agent || step.executor?.role || "").trim();
+  const isAutoAgent =
+    !rawAgent || rawAgent.toLowerCase() === "orchestrator" || rawAgent.toLowerCase() === "auto";
+  const roleName = isAutoAgent ? "" : humanizeAgentName(rawAgent);
+  const article = /^[aeiou]/i.test(roleName) ? "an" : "a";
+  const inputs = (step.inputs ?? []).filter((i) => i && i.name);
+  const reqInputs = inputs.filter((i) => i.required !== false || i.from || i.source);
+  const outputs = (step.outputs ?? []).filter((o) => o && o.name);
+  const vers = (step.verification ?? []).filter(Boolean);
+
+  const sections: string[] = [];
+  sections.push(
+    isAutoAgent
+      ? `Your role is the specialist assigned by the orchestrator for the "${stepTitle}" step.`
+      : `Your role is ${article} ${roleName} responsible for the "${stepTitle}" step.`,
+  );
+  sections.push("");
+  sections.push("1. Objective");
+  sections.push(`   - Execute the "${stepTitle}" step accurately using the inputs below.`);
   if (step.execution?.mode === "for_each") {
-    lines.push(
-      `Execution: for_each over ${step.execution.items || "(items)"} (key: ${step.execution.item_key || "items"}, max_concurrency: ${step.execution.max_concurrency ?? 3})`,
-    );
+    const itemSrc = step.execution.items || "upstream list";
+    const fieldNote = step.execution.item_key ? ` (field: \`${step.execution.item_key}\`)` : "";
+    sections.push(`   - Process each assigned item from \`${itemSrc}\`${fieldNote} independently.`);
   }
-  const reqInputs = (step.inputs ?? []).filter((i) => i.required !== false);
-  const optInputs = (step.inputs ?? []).filter((i) => i.required === false);
-  if (reqInputs.length > 0) {
-    lines.push(
-      `1. Read required inputs:\n${reqInputs
-        .map((i) => {
-          const fromLabel = i.from ? ` (from ${stepMap.get(i.from)?.name || i.from})` : "";
-          const dirPrefix = i.dir ? `${i.dir.replace(/\/+$/, "")}/` : "";
-          return `   - ${dirPrefix}${i.name}${fromLabel}`;
-        })
-        .join("\n")}`,
-    );
+  sections.push("   - Produce every required deliverable and verify all criteria before finishing.");
+
+  const wfDir = doc?.workspace?.dir || "";
+  const injectedSlotsForPrompt = getIncomingInjectMap(doc).get(step.id) ?? new Map();
+  const optInputs = (step.inputs ?? []).filter(
+    (i) => i && i.name && i.required === false && !injectedSlotsForPrompt.has(i.name),
+  );
+  sections.push("");
+  sections.push("2. Inputs to Read");
+  if (reqInputs.length > 0 || optInputs.length > 0) {
+    for (const inp of reqInputs) {
+      const origin = inp.from
+        ? humanizeReferencePath(inp.from, dict)
+        : inp.source
+          ? `source: ${inp.source}`
+          : "provided at start";
+      const loc = inp.path
+        ? `, file: \`${inp.path}\``
+        : inp.dir || wfDir
+          ? `, dir: \`${inp.dir || wfDir}\``
+          : "";
+      sections.push(`   - Read \`${inp.name}\` (${origin}${loc}).`);
+    }
+    for (const inp of optInputs) {
+      const origin = inp.from
+        ? humanizeReferencePath(inp.from, dict)
+        : inp.source
+          ? `source: ${inp.source}`
+          : "optional";
+      const loc = inp.path
+        ? `, file: \`${inp.path}\``
+        : inp.dir || wfDir
+          ? `, dir: \`${inp.dir || wfDir}\``
+          : "";
+      sections.push(`   - Optional: read \`${inp.name}\` if present, skip if missing (${origin}${loc}).`);
+    }
+  } else {
+    sections.push("   - Read the trigger payload and workflow context.");
   }
-  if (optInputs.length > 0) {
-    lines.push(
-      `   Optional inputs (if present): ${optInputs
-        .map((i) => (i.dir ? `${i.dir.replace(/\/+$/, "")}/${i.name}` : i.name))
-        .join(", ")}`,
-    );
+
+  const downstreamFeReqs = getDownstreamForEachRequirements(step, doc);
+  const commitReqs = downstreamFeReqs.filter((r) => r.kind === "commits");
+  sections.push("");
+  sections.push("3. Required Outputs");
+  if (outputs.length > 0 || commitReqs.length > 0) {
+    for (const o of outputs) {
+      const loc = o.path
+        ? ` at \`${o.path}\``
+        : o.dir || wfDir
+          ? ` in \`${o.dir || wfDir}\``
+          : "";
+      const verb = o.mode === "update" ? "Update and save" : "Produce";
+      const outReqs = downstreamFeReqs.filter(
+        (r): r is Extract<(typeof downstreamFeReqs)[number], { kind: "output" }> =>
+          r.kind === "output" && r.outputName === o.name,
+      );
+      sections.push(`   - ${verb} \`${o.name}\`${loc}.`);
+      for (const req of outReqs) {
+        const parts: string[] = [];
+        if (req.itemKey) parts.push(`list items under \`${req.itemKey}\``);
+        if (req.depField) {
+          parts.push(`include \`${req.depField}\` on each item for execution ordering`);
+        }
+        if (parts.length > 0) {
+          sections.push(
+            `     - Formatting for parallel "${req.targetStepName}": ${parts.join(" and ")}.`,
+          );
+        } else {
+          sections.push(
+            `     - Structure clearly as discrete items for parallel "${req.targetStepName}".`,
+          );
+        }
+      }
+    }
+    for (const req of commitReqs) {
+      sections.push(
+        `   - Create clean, atomic git commits (each commit will be processed in parallel by "${req.targetStepName}").`,
+      );
+    }
+  } else {
+    sections.push("   - Write a clear summary of your results for the next step.");
   }
-  if ((step.outputs ?? []).length > 0) {
-    lines.push(
-      `2. Produce outputs:\n${(step.outputs ?? [])
-        .map((o) => {
-          const dirPrefix = o.dir ? `${o.dir.replace(/\/+$/, "")}/` : "";
-          return `   - [${o.mode || "create"}] ${dirPrefix}${o.name}`;
-        })
-        .join("\n")}`,
-    );
+
+  if (vers.length > 0) {
+    sections.push("");
+    sections.push("4. Verification Criteria (must pass before handing off)");
+    for (const v of vers) {
+      if (v.type === "deterministic") {
+        sections.push(
+          `   - Run \`${v.command || v.rule || ""}\` and verify it exits with code ${v.expectExitCode ?? 0}.`,
+        );
+      } else if (v.type === "judge") {
+        sections.push(
+          `   - Ensure your output satisfies the AI Review criteria: ${v.rubric || v.rule || "meets quality rubric"}`,
+        );
+      } else if (v.type === "human") {
+        sections.push(
+          `   - Prepare the output clearly for Human Approval: ${v.message || "ready for sign-off"}`,
+        );
+      }
+    }
   }
-  if ((step.verification ?? []).length > 0) {
-    lines.push(
-      `3. Satisfy verification gates:\n${(step.verification ?? [])
-        .map((g) => {
-          if (g.type === "deterministic") {
-            return `   - [shell] ${g.command || "(command)"} (exit ${g.expectExitCode ?? 0})`;
-          }
-          if (g.type === "judge") {
-            return `   - [judge] ${g.rule || g.rubric || "(rubric)"}`;
-          }
-          return `   - [human] ${g.message || "Human approval required"}`;
-        })
-        .join("\n")}`,
-    );
-  }
-  if (step.custom_instructions?.trim()) {
-    lines.push(`4. Additional instructions:\n${step.custom_instructions.trim()}`);
-  }
-  return lines.join("\n");
+
+  return sections.join("\n");
+}
+
+function buildFullStepInstructions(step: WorkflowStep, doc: WorkflowDoc): string {
+  const basePrompt = buildAutoPromptPreview(step, doc);
+  const extra = String(step.custom_instructions || "").trim();
+  const hasVers = Array.isArray(step.verification) && step.verification.length > 0;
+  const nextNum = hasVers ? 5 : 4;
+  return extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
 }
 
 function computeLocalDiagnostics(doc: WorkflowDoc | null): WorkflowDiagnostic[] {
@@ -562,11 +797,30 @@ export function WorkflowBuilderCore({
     setDoc((prev) => {
       if (!prev) return prev;
       const rawNext = updater(prev);
-      const syncedSteps = (rawNext.steps ?? []).map((s) =>
-        s.uses !== undefined
-          ? s
-          : { ...s, instructions: buildAutoPromptPreview(s, rawNext.steps ?? []) },
-      );
+      const retryTargets = new Set<string>();
+      for (const src of rawNext.steps ?? []) {
+        for (const fe of asArray(src?.transitions?.on_fail)) {
+          if (
+            fe?.goto &&
+            !TERMINAL_TARGETS.includes(fe.goto as (typeof TERMINAL_TARGETS)[number])
+          ) {
+            retryTargets.add(fe.goto);
+          }
+        }
+      }
+      const syncedSteps = (rawNext.steps ?? []).map((s) => {
+        if (s.uses !== undefined) return s;
+        const nextStep: WorkflowStep = {
+          ...s,
+          instructions: buildFullStepInstructions(s, rawNext),
+        };
+        if (retryTargets.has(s.id)) {
+          nextStep.retry_instruction = getDefaultRetryAppendix(s, rawNext);
+        } else {
+          delete nextStep.retry_instruction;
+        }
+        return nextStep;
+      });
       setDirty(true);
       return { ...rawNext, steps: syncedSteps };
     });
@@ -2967,7 +3221,7 @@ export function WorkflowBuilderCore({
                                     color: theme.colors.foregroundMuted,
                                   }}
                                 >
-                                  {buildAutoPromptPreview(step, doc.steps)}
+                                  {buildAutoPromptPreview(step, doc)}
                                 </Text>
                               </View>
                             </View>
@@ -3018,7 +3272,7 @@ export function WorkflowBuilderCore({
                                       color: theme.colors.statusDanger,
                                     }}
                                   >
-                                    {step.retry_instruction || DEFAULT_RETRY_INSTRUCTION}
+                                    {getDefaultRetryAppendix(step, doc)}
                                   </Text>
                                 </View>
                               </View>
