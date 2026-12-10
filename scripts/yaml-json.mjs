@@ -73,6 +73,14 @@ if (cmd === 'parse' && target) {
   const text = fs.readFileSync(target, 'utf8');
   const parsed = parseYaml(text);
   process.stdout.write(JSON.stringify(parsed));
+} else if (cmd === 'parse-text') {
+  const text = target !== undefined ? target : fs.readFileSync(0, 'utf8');
+  const parsed = parseYaml(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    console.error('YAML root must be a mapping object.');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(parsed));
 } else if (cmd === 'stringify') {
   const raw = target ? fs.readFileSync(target, 'utf8') : fs.readFileSync(0, 'utf8');
   const obj = JSON.parse(raw);

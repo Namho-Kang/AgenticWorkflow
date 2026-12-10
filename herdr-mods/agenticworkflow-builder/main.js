@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, ScrollHandle, Popup, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, EditorState, Editor, ScrollHandle, Popup, Scrollbar } from "gpui-base";
 import {
   theme,
   run,
@@ -360,10 +360,27 @@ export default class AgenticWorkflowBuilder extends View {
     this.pendingDeleteIdx = null;
     this.lastSyncedSelectedStepId = null;
     this.builderScroll = ScrollHandle.new();
+    this.yamlDirty = false;
+    this.yamlError = "";
 
     const st = getState();
     const firstStep = (st.doc?.steps || [])[0];
     if (firstStep?.id) this.expanded.add(firstStep.id);
+
+    this.yamlEditor = EditorState.new({
+      language: "yaml",
+      value: st.doc ? serializeYaml(st.doc) : "",
+      font_size: 12,
+      line_numbers: true,
+      tab_size: 2,
+    });
+    this.yamlEditor.on("change", (_e, cx) => {
+      if (this.viewTab === "yaml") {
+        this.yamlDirty = true;
+        this.yamlError = "";
+        cx.notify();
+      }
+    });
 
     this.wfNameInput = InputState.new({ value: st.doc?.metadata?.name || "Untitled Workflow", placeholder: "Workflow title" });
     this.wfNameInput.on("change", (_e, cx) => {
@@ -612,6 +629,7 @@ export default class AgenticWorkflowBuilder extends View {
       this.wfNameInput.set_value(parsed.metadata?.name || "Workflow");
       this.stepNameInput.set_value(first?.name || "");
       this.stepCustomInput.set_value(first?.custom_instructions || "");
+      this.syncYamlEditorFromDoc(parsed);
       this.expanded = new Set(first?.id ? [first.id] : []);
       this.activeEdit = null;
       this.openDropdown = null;
@@ -684,6 +702,7 @@ export default class AgenticWorkflowBuilder extends View {
     this.wfNameInput.set_value("Untitled Workflow");
     this.stepNameInput.set_value("Step 1");
     this.stepCustomInput.set_value("");
+    this.syncYamlEditorFromDoc(doc);
     setState({ filePath: "", doc, selectedStepId: "step_1", stepStatus: {}, runStatus: "idle", logs: [] });
     cx.notify();
   }
@@ -975,8 +994,56 @@ export default class AgenticWorkflowBuilder extends View {
     }, cx);
   }
 
+  syncYamlEditorFromDoc(doc) {
+    if (!this.yamlEditor || !doc) return;
+    this.yamlEditor.set_value(serializeYaml(doc));
+    this.yamlDirty = false;
+    this.yamlError = "";
+  }
+
+  async applyYamlEdits(cx) {
+    if (checking() || !this.yamlEditor) return true;
+    const rawText = this.yamlEditor.value();
+    try {
+      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse-text", rawText]);
+      if (res.code !== 0) {
+        this.yamlError = (res.stderr || "Invalid YAML syntax.").trim();
+        cx.notify();
+        return false;
+      }
+      const parsed = JSON.parse(res.stdout);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.steps)) {
+        this.yamlError = "YAML must contain a top-level 'steps' list.";
+        cx.notify();
+        return false;
+      }
+      const prevSel = getState().selectedStepId;
+      const keepSel = parsed.steps.some((s) => s?.id === prevSel) ? prevSel : parsed.steps[0]?.id || null;
+      setState({ doc: parsed, selectedStepId: keepSel });
+      this.wfNameInput.set_value(parsed.metadata?.name || "Untitled Workflow");
+      const selStep = parsed.steps.find((s) => s?.id === keepSel) || parsed.steps[0];
+      this.stepNameInput.set_value(selStep?.name || "");
+      this.stepCustomInput.set_value(selStep?.custom_instructions || "");
+      this.yamlDirty = false;
+      this.yamlError = "";
+      cx.notify();
+      return true;
+    } catch (err) {
+      this.yamlError = String(err);
+      cx.notify();
+      return false;
+    }
+  }
+
   async saveYaml(cx) {
     if (checking()) return;
+    if (this.viewTab === "yaml" && this.yamlDirty) {
+      const ok = await this.applyYamlEdits(cx);
+      if (!ok) {
+        notify({ title: "Invalid YAML", body: this.yamlError || "Fix YAML syntax before saving." });
+        return;
+      }
+    }
     const st = getState();
     const doc = st.doc;
     if (!doc) return;
@@ -1223,8 +1290,27 @@ export default class AgenticWorkflowBuilder extends View {
             h_flex().items_center().gap(5).flex_wrap()
               .child(
                 h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
-                  .child(this.pill("tab-b", "Builder", this.viewTab === "builder", (_, cx) => { this.viewTab = "builder"; cx.notify(); }))
-                  .child(this.pill("tab-y", "YAML", this.viewTab === "yaml", (_, cx) => { this.viewTab = "yaml"; cx.notify(); }))
+                  .child(this.pill("tab-b", "Builder", this.viewTab === "builder", (_, cx) => {
+                    if (this.viewTab === "yaml" && this.yamlDirty) {
+                      cx.spawn(async (cx) => {
+                        const ok = await this.applyYamlEdits(cx);
+                        if (ok) {
+                          this.viewTab = "builder";
+                          cx.notify();
+                        }
+                      });
+                    } else {
+                      this.viewTab = "builder";
+                      cx.notify();
+                    }
+                  }))
+                  .child(this.pill("tab-y", "YAML", this.viewTab === "yaml", (_, cx) => {
+                    if (this.viewTab !== "yaml") {
+                      this.syncYamlEditorFromDoc(doc);
+                      this.viewTab = "yaml";
+                      cx.notify();
+                    }
+                  }))
               )
               .child(this.pill("b-new", "+ New", false, (_, cx) => this.newBlankWorkflow(cx)))
               .child(this.pill("b-folder", "Load Folder…", false, (_, cx) => cx.spawn((cx) => this.loadFolder(cx))))
@@ -1301,11 +1387,33 @@ export default class AgenticWorkflowBuilder extends View {
             .children(issues.map((msg, i) => div().id(`iss-${i}`).text_size(10.5).text_color("#fca5a5").child(`• ${msg}`)))
         )
       )
-      // YAML CODE VIEW
+      // YAML CODE VIEW (Live Editable Source Editor)
       .when(this.viewTab === "yaml", (el) =>
         el.child(
-          v_flex().id("b-yaml-scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).bg("#0f1116")
-            .child(div().text_size(11).text_color("#cbd5e1").child(serializeYaml(doc)))
+          v_flex().id("b-yaml-wrap").flex_1().min_h(0).bg("#0f1116")
+            .child(
+              h_flex().px(10).py(6).gap(6).items_center().justify_between().bg("#121418").border_b_1().border_color(t.border).flex_none()
+                .child(
+                  div().text_size(10.5).text_color(this.yamlDirty ? "#fbbf24" : "#848c99")
+                    .child(this.yamlDirty ? "● Unapplied YAML edits (click Apply, Save, or switch to Builder)" : "Editable YAML — synced with Builder & Canvas")
+                )
+                .child(
+                  h_flex().gap(5).items_center()
+                    .when(this.yamlDirty, (r) =>
+                      r.child(this.pill("b-yaml-reset", "Revert", false, (_, cx) => { this.syncYamlEditorFromDoc(doc); cx.notify(); }))
+                    )
+                    .child(this.pill("b-yaml-apply", "Apply YAML", this.yamlDirty, (_, cx) => cx.spawn((cx) => this.applyYamlEdits(cx)), true))
+                )
+            )
+            .when(Boolean(this.yamlError), (r) =>
+              r.child(
+                div().px(12).py(6).bg("#dc262622").border_b_1().border_color("#f8717155").text_size(11).text_color("#fca5a5").flex_none()
+                  .child(`YAML Error: ${this.yamlError}`)
+              )
+            )
+            .child(
+              div().id("b-yaml-editor").flex_1().min_h(0).w_full().child(Editor.new(this.yamlEditor))
+            )
         )
       )
       // VISUAL BUILDER VIEW (Exact 1:1 Web Studio Structure — max-w 500px centered + ScrollHandle + exact OUT/IN ports!)

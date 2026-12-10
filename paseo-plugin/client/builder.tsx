@@ -668,16 +668,30 @@ export function WorkflowBuilderCore({
     }
   }, [doc?.steps, allExpanded]);
 
-  // Precompute true-bypass skips & retry loops for gutters
+  // Precompute true-bypass skips, retry loops, and incoming edges
   const gutterInfo = useMemo(() => {
     const steps = doc?.steps ?? [];
     const bypassByStep = new Map<string, string[]>();
     const retryByStep = new Map<string, string[]>();
+    const incomingByStep = new Map<string, string[]>();
+    for (const s of steps) {
+      incomingByStep.set(s.id, []);
+    }
     for (const s of steps) {
       const skips: string[] = [];
       for (const pe of asArray(s.transitions?.on_pass)) {
         if (pe.goto && isTrueBypass(steps, s.id, pe.goto)) {
           skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+        }
+        if (pe.goto && pe.goto !== s.id && incomingByStep.has(pe.goto)) {
+          incomingByStep.get(pe.goto)!.push(s.id);
+        }
+        if (Array.isArray(pe.parallel)) {
+          for (const target of pe.parallel) {
+            if (target && target !== s.id && incomingByStep.has(target)) {
+              incomingByStep.get(target)!.push(s.id);
+            }
+          }
         }
       }
       if (skips.length > 0) bypassByStep.set(s.id, skips);
@@ -686,11 +700,14 @@ export function WorkflowBuilderCore({
       for (const fe of asArray(s.transitions?.on_fail)) {
         if (fe.goto && !TERMINAL_TARGETS.includes(fe.goto as (typeof TERMINAL_TARGETS)[number])) {
           retries.push(`↺ ${fe.goto} (max ${fe.bounds?.max ?? 1})`);
+          if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
+            incomingByStep.get(fe.goto)!.push(s.id);
+          }
         }
       }
       if (retries.length > 0) retryByStep.set(s.id, retries);
     }
-    return { bypassByStep, retryByStep };
+    return { bypassByStep, retryByStep, incomingByStep };
   }, [doc?.steps]);
 
   const currentProviderObj = providers.find((p) => p.id === selectedProvider);
@@ -1579,30 +1596,50 @@ export function WorkflowBuilderCore({
                         </View>
 
                         {/* Trigger Section */}
-                        <View style={{ gap: 6 }}>
-                          <Text style={labelStyle}>Trigger</Text>
-                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                            {TRIGGER_TYPES.map((tType) => {
-                              const active = (step.trigger?.type ?? "after_step") === tType;
-                              return (
-                                <Pressable
-                                  key={tType}
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      trigger: { ...(s.trigger ?? { type: tType }), type: tType },
-                                    }))
-                                  }
-                                  style={btnStyle({ active })}
-                                >
-                                  <Text style={btnTextStyle({ active })}>{tType}</Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
+                        {(() => {
+                          const incomingSources = gutterInfo.incomingByStep.get(step.id) ?? [];
+                          const hasIncomingTrigger = incomingSources.length > 0;
+                          const currentTrigType =
+                            step.trigger?.type ?? (idx === 0 ? "manual" : "after_step");
+                          return (
+                            <View style={{ gap: 6 }}>
+                              <Text style={labelStyle}>Trigger</Text>
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                {TRIGGER_TYPES.map((tType) => {
+                                  const active = currentTrigType === tType;
+                                  const disabled =
+                                    tType === "after_step" && !hasIncomingTrigger && !active;
+                                  return (
+                                    <Pressable
+                                      key={tType}
+                                      accessibilityRole="button"
+                                      disabled={disabled}
+                                      onPress={() => {
+                                        if (disabled) return;
+                                        updateStep(idx, (s) => ({
+                                          ...s,
+                                          trigger: { ...(s.trigger ?? { type: tType }), type: tType },
+                                        }));
+                                      }}
+                                      style={{
+                                        ...btnStyle({ active }),
+                                        opacity: disabled ? 0.45 : 1,
+                                      }}
+                                    >
+                                      <Text style={btnTextStyle({ active })}>
+                                        {disabled ? `${tType} (no incoming)` : tType}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            </View>
+                          );
+                        })()}
 
-                          {(step.trigger?.type ?? "after_step") === "after_step" && (
+                        <View style={{ gap: 6 }}>
+                          {(step.trigger?.type ?? (idx === 0 ? "manual" : "after_step")) ===
+                            "after_step" && (
                             <View style={{ gap: 6 }}>
                               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                                 <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
@@ -2066,7 +2103,21 @@ export function WorkflowBuilderCore({
                                   }
                                   placeholder="from step"
                                   placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={{ ...inputStyle, flex: 1, minWidth: 100 }}
+                                  style={{ ...inputStyle, flex: 1, minWidth: 96 }}
+                                />
+                                <TextInput
+                                  value={inp.dir ?? ""}
+                                  onChangeText={(text) =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      inputs: (s.inputs ?? []).map((x, j) =>
+                                        j === iIdx ? { ...x, dir: text.trim() || undefined } : x,
+                                      ),
+                                    }))
+                                  }
+                                  placeholder={`dir (${doc.workspace?.dir || "workspace.dir"})`}
+                                  placeholderTextColor={theme.colors.foregroundMuted}
+                                  style={{ ...inputStyle, flex: 1, minWidth: 110 }}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
@@ -2176,6 +2227,20 @@ export function WorkflowBuilderCore({
                                   <Text style={btnTextStyle()}>✕</Text>
                                 </Pressable>
                               </View>
+                              <TextInput
+                                value={out.dir ?? ""}
+                                onChangeText={(text) =>
+                                  updateStep(idx, (s) => ({
+                                    ...s,
+                                    outputs: (s.outputs ?? []).map((x, j) =>
+                                      j === oIdx ? { ...x, dir: text.trim() || undefined } : x,
+                                    ),
+                                  }))
+                                }
+                                placeholder={`dir override (${doc.workspace?.dir || "workspace.dir"})`}
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                style={inputStyle}
+                              />
                             </View>
                           ))}
                         </View>

@@ -4,18 +4,22 @@ Instructions for AI coding agents entering this repository.
 
 ## Overview
 
-AgenticWorkflow is a zero-dependency YAML workflow specification, browser studio (`index.html`), CLI validator/installer, and two universal agent skills (`skills/agenticworkflow-author/SKILL.md` for creating/editing YAML and `skills/agenticworkflow-runner/SKILL.md` for executing it).
+AgenticWorkflow is a zero-dependency YAML workflow specification, browser studio (`index.html`), native Herdr GPUI mods (`herdr-mods/`), cross-platform Paseo plugin (`paseo-plugin/`), headless CLI/daemon runner (`scripts/workflow-runner.mjs`), CLI validator/installer, and two universal agent skills (`skills/agenticworkflow-author/SKILL.md` for creating/editing YAML and `skills/agenticworkflow-runner/SKILL.md` for executing it).
 
-All Node.js scripts use built-in modules only. Do not run `npm install` or add third-party packages.
+All root Node.js scripts under `scripts/` use built-in modules only. Do not run `npm install` in the repository root or add third-party packages to root scripts (`paseo-plugin/` manages its own Paseo SDK dependencies separately, with `paseo-plugin/node_modules/` gitignored).
 
 ## Repository layout
 
 ```text
-index.html                         Single-file web studio (GitHub Pages entry)
+index.html                         Single-file web studio (Flow + Kanban + Visual Builder + YAML, GitHub Pages entry)
 spec/
   workflow.schema.json             JSON Schema (Draft 2020-12) for AgenticWorkflow (single source of truth for specVersion)
   events.schema.json               JSON Schema for the Runtime Event Protocol (SSE / NDJSON)
   runtime-profiles.json            Runtime capabilities, model/effort mappings, install paths
+herdr-mods/
+  agenticworkflow-canvas/          Native Herdr GPUI Canvas mod (Flow + Kanban + Live Engine + triggers + resume)
+  agenticworkflow-builder/         Native Herdr GPUI Visual Builder & editable YAML mod
+paseo-plugin/                      Cross-platform Paseo native plugin (React Native client + Node server runner)
 examples/
   workflow.yaml                    Reference workflow (design -> implement -> review -> test)
   env-profile.example.json         Sample static host environment profile
@@ -23,11 +27,16 @@ skills/
   agenticworkflow-author/SKILL.md    Skill for authoring, editing, and validating workflow YAML files
   agenticworkflow-runner/SKILL.md    Skill for executing and orchestrating any workflow YAML
 scripts/
-  serve.mjs                        Local HTTP server (/api/fs, /api/run-step, /api/events, /api/local-workflows)
-  detect-env.mjs                   Scans installed agent CLIs and models into env-profile.json
+  serve.mjs                        Local HTTP server (/api/fs, /api/workflows/run, /api/events, /api/checkpoint, /api/triggers)
+  workflow-runner.mjs              Headless CLI & cron/webhook trigger daemon (--once, --daemon, --list-triggers)
+  detect-env.mjs                   Real-time scanner for installed agent CLIs and live model lists
+  spec-version.mjs                 Reads specVersion single source of truth from spec/workflow.schema.json
+  yaml-json.mjs                    Lossless YAML <-> JSON & folder scan helper for Herdr mods
   validate-workflow.mjs            Static and semantic YAML/graph validator
+  test-live-engine.mjs             Unit test suite for the unified DAG scheduler & live execution engine
   install-workflow.mjs             Installs a specific workflow YAML into a target project
   install-skill.mjs                Installs author & runner skills into provider directories
+  install-herdr-mods.mjs           Installs Herdr GPUI mods into ~/.config/herdr-app/mods/
   export-ui.mjs                    Converts a workflow YAML to Google A2UI or Thesys OpenUI
 docs/
   environment-install-guide.md     Runtime capability matrix and manual setup notes
@@ -103,6 +112,9 @@ node scripts/serve.mjs --port 9090
 
 ## Working in this repository
 
-- Keep `env-profile.json` and `local-workflows/` untracked (both are in `.gitignore`).
+- Keep `env-profile.json`, `local-workflows/`, and `paseo-plugin/node_modules/` untracked (all in `.gitignore`).
+- Keep workflows stored in `.agenticWorkflows/<id>.yaml`; never hardcode `specVersion`, model versions, or shell paths.
 - After editing `index.html`, check inline script syntax with `node -e` and test the local server.
-- After editing `spec/` or `scripts/`, run `node scripts/validate-workflow.mjs examples/workflow.yaml --strict` and dry-run `scripts/install-workflow.mjs` and `scripts/install-skill.mjs`.
+- After editing `herdr-mods/`, reinstall with `node scripts/install-herdr-mods.mjs` and verify with `herdr-app check`.
+- After editing `paseo-plugin/`, run `npx tsc --noEmit` inside `paseo-plugin/` and reload via `paseo plugin reload agenticworkflow`.
+- After editing `spec/`, `scripts/`, or `live-engine.js`, run `node scripts/test-live-engine.mjs`, `node scripts/validate-workflow.mjs examples/workflow.yaml --strict`, and dry-run `scripts/install-workflow.mjs` and `scripts/install-skill.mjs`.

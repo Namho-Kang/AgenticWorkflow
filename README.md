@@ -6,12 +6,14 @@ Try the studio in your browser: https://namho-kang.github.io/AgenticWorkflow/
 
 ## What you can do
 
-- Design step-by-step pipelines with parallel branches, verification gates, human approval checkpoints, and bounded retry loops.
-- Test individual steps or the full workflow right on the canvas in dry-run or live mode.
+- Design step-by-step pipelines with parallel branches, conditional `when` routing, `for_each` fan-out, reusable sub-workflows (`uses`/`with`), verification gates (`deterministic`, `judge`, `human`), bounded retry loops with model/effort escalation, and `schedule` / `webhook` triggers.
+- Visualize and run workflows in **Flow** (`TD` / `LR`) or **Kanban** (`Planned` / `Ongoing` / `Done`) view, in dry-run or live mode, with checkpoint resume.
+- Use the same YAML workflow across **Web Studio**, **Herdr Desktop App** (native GPUI mods), **Paseo** (native cross-platform plugin for desktop & mobile), or the **headless CLI/daemon runner**.
 - Export workflows to your agent runtime (Claude Code, Codex, Antigravity, OpenCode, Hermes, Kiro) or to Google A2UI / Thesys OpenUI.
 
 ## Run locally
 
+### Web Studio
 Requires Node.js (no `npm install` needed):
 
 ```bash
@@ -20,7 +22,29 @@ cd AgenticWorkflow
 node scripts/serve.mjs --port 9090
 ```
 
-Open `http://127.0.0.1:9090` in your browser. Running locally detects your installed agent CLIs, lets you pick local folders, and runs shell verification gates on your machine.
+Open `http://127.0.0.1:9090` in your browser. Running locally detects your installed agent CLIs and models, manages `.agenticWorkflows/` folders, and runs live agent sessions, cron/webhook triggers, and shell verification gates on your machine.
+
+### Headless CLI / Trigger Daemon
+
+```bash
+# Run a workflow once
+node scripts/workflow-runner.mjs --once --workflow examples/workflow.yaml
+
+# Run cron schedules & webhook triggers as a background daemon
+node scripts/workflow-runner.mjs --daemon --dir .agenticWorkflows --port 0
+```
+
+### Herdr Desktop App Mods
+
+```bash
+node scripts/install-herdr-mods.mjs
+```
+
+Installs the native `agenticworkflow-canvas` and `agenticworkflow-builder` GPUI mods into `~/.config/herdr-app/mods/`.
+
+### Paseo Plugin
+
+The cross-platform Paseo plugin lives in `paseo-plugin/` (canvas, Kanban, visual builder, YAML editor, and live Paseo agent execution for desktop & mobile). See [paseo-plugin/OVERVIEW.md](./paseo-plugin/OVERVIEW.md) for details.
 
 ## Let your AI agent author and run workflows
 
