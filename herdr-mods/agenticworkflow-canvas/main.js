@@ -191,6 +191,7 @@ export default class AgenticWorkflowCanvas extends View {
     this.scheduleLoopSeq = 0;
     this.lastCronFireKey = "";
     this.direction = "TD";
+    this.viewMode = "flow";
     this.panX = 0;
     this.panY = 0;
     this.viewW = 760;
@@ -2408,7 +2409,43 @@ export default class AgenticWorkflowCanvas extends View {
     }
   }
 
-  renderCard(step, idx, st, t, cx, primaryWaitingStepId = null) {
+  formatTransitionHint(step, stepMap) {
+    const passEdges = getEdges(step.transitions?.on_pass);
+    const passParts = [];
+    for (const e of passEdges) {
+      if (!e) continue;
+      if (Array.isArray(e.parallel) && e.parallel.length > 0) {
+        const names = e.parallel.map((id) => stepMap?.get(id)?.name || id);
+        passParts.push(`∥ ${names.join(", ")}`);
+      } else if (e.goto) {
+        const label =
+          e.goto === "END" || e.goto === "ABORT" || e.goto === "HUMAN_ESCALATION"
+            ? e.goto
+            : stepMap?.get(e.goto)?.name || e.goto;
+        passParts.push(label);
+      }
+    }
+    const uniquePass = [...new Set(passParts)];
+    const passStr = uniquePass.length > 0 ? `→ ${uniquePass.join(" / ")}` : "→ END";
+
+    const failEdges = getEdges(step.transitions?.on_fail);
+    const failTargets = [];
+    for (const fe of failEdges) {
+      if (!fe?.goto) continue;
+      const label =
+        fe.goto === "END" || fe.goto === "ABORT" || fe.goto === "HUMAN_ESCALATION"
+          ? fe.goto
+          : stepMap?.get(fe.goto)?.name || fe.goto;
+      failTargets.push(label);
+    }
+    const uniqueFail = [...new Set(failTargets)];
+    return uniqueFail.length > 0 ? `${passStr}  ·  ✕ ${uniqueFail.join(" / ")}` : passStr;
+  }
+
+  renderCard(step, idx, st, t, cx, primaryWaitingStepId = null, opts = {}) {
+    const isKanban = opts?.variant === "kanban";
+    const idPrefix = opts?.idPrefix || "";
+    const stepMap = opts?.stepMap || null;
     const status = st.stepStatus?.[step.id] || "idle";
     const isSelected = st.selectedStepId === step.id;
     const isPrimaryBtn = isSelected || (idx === 0 && !st.selectedStepId);
@@ -2468,25 +2505,28 @@ export default class AgenticWorkflowCanvas extends View {
     const preview = String(step.instructions || "Executes step instructions.").replace(/\s+/g, " ").slice(0, 78);
     const agent = step.uses ? step.uses : step.executor?.agent || "orchestrator";
     const model = step.uses ? "sub-workflow" : step.executor?.model || step.executor?.effort || "medium";
+    const failList = getEdges(step.transitions?.on_fail);
+    const retryMax = failList.reduce((acc, fe) => Math.max(acc, Number(fe?.bounds?.max) || 0), 0);
+    const kickerLine = retryMax ? `${kicker}  ·  ↺ max ${retryMax}` : kicker;
 
     let footer;
     if (status === "waiting_human") {
       footer = h_flex().gap(6).w_full()
         .child(
-          div().id(`approve-${step.id}`).flex_1().h(28).rounded(8).bg("#10b981").text_color("#052e1c")
+          div().id(`${idPrefix}approve-${step.id}`).flex_1().h(28).rounded(8).bg("#10b981").text_color("#052e1c")
             .text_size(11).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "approve", cx))
             .child(isEscalated ? "✓ Continue" : "✓ Approve")
         )
         .child(
-          div().id(`reject-${step.id}`).flex_1().h(28).rounded(8).bg("#f8717126").border_1().border_color("#f8717166")
+          div().id(`${idPrefix}reject-${step.id}`).flex_1().h(28).rounded(8).bg("#f8717126").border_1().border_color("#f8717166")
             .text_color("#fca5a5").text_size(11).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "reject", cx))
             .child(isEscalated ? "✕ Abort" : "✕ Reject")
         )
         .when(Boolean(stepTerm), (el) =>
           el.child(
-            div().id(`tab-${step.id}`).px(7).h(28).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
+            div().id(`${idPrefix}tab-${step.id}`).px(7).h(28).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
               .text_color("#93c5fd").text_size(10.5).flex().items_center().justify_center().cursor_pointer().flex_none()
               .on_click(() => this.focusStepSession(step.id))
               .child(tabBtnLabel)
@@ -2497,7 +2537,7 @@ export default class AgenticWorkflowCanvas extends View {
       const doneBtnLabel = activeLiveCount > 1 ? `✓ Done (1/${activeLiveCount})` : "✓ Done";
       footer = h_flex().gap(6).w_full()
         .child(
-          h_flex().id(`tab-${step.id}`).flex_1().h(30).rounded(8)
+          h_flex().id(`${idPrefix}tab-${step.id}`).flex_1().h(30).rounded(8)
             .bg(status === "blocked" ? "#d9770633" : "#3b82f62e")
             .text_color(status === "blocked" ? "#fbbf24" : "#93c5fd")
             .text_size(11).gap(5).items_center().justify_center().cursor_pointer()
@@ -2506,7 +2546,7 @@ export default class AgenticWorkflowCanvas extends View {
             .child(status === "blocked" ? "↗ Input Tab" : tabCount > 1 ? `↗ Tabs (${tabCount})` : "↗ Open Tab")
         )
         .child(
-          div().id(`done-${step.id}`).px(10).h(30).rounded(8).bg("#05966933").border_1().border_color("#10b98166")
+          div().id(`${idPrefix}done-${step.id}`).px(10).h(30).rounded(8).bg("#05966933").border_1().border_color("#10b98166")
             .text_color("#34d399").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
             .on_click((_, cx) => this.resolveLiveStep(step.id, "passed", cx))
             .child(doneBtnLabel)
@@ -2543,7 +2583,7 @@ export default class AgenticWorkflowCanvas extends View {
 
       footer = h_flex().gap(6).w_full()
         .child(
-          h_flex().id(`run-${step.id}`).flex_1().h(30).rounded(8).bg(btnBg).text_color(btnFg)
+          h_flex().id(`${idPrefix}run-${step.id}`).flex_1().h(30).rounded(8).bg(btnBg).text_color(btnFg)
             .text_size(11.5).gap(6).items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => {
               if (status !== "running" && status !== "blocked") cx.spawn((cx) => this.runStep(step.id, cx));
@@ -2553,7 +2593,7 @@ export default class AgenticWorkflowCanvas extends View {
         )
         .when(Boolean(stepTerm), (el) =>
           el.child(
-            div().id(`tab-${step.id}`).px(8).h(30).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
+            div().id(`${idPrefix}tab-${step.id}`).px(8).h(30).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
               .text_color("#93c5fd").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
               .on_click(() => this.focusStepSession(step.id))
               .child(tabBtnLabel)
@@ -2566,9 +2606,12 @@ export default class AgenticWorkflowCanvas extends View {
       (step.verification || []).find((v) => v?.type === "human")?.message ||
       "Review outputs and approve or reject:";
 
-    const cardBody = v_flex().id(`card-${step.id}`).w_full().h_full().rounded(12).bg("#16181d")
+    const cardBody = v_flex().id(`${idPrefix}card-${step.id}`).w_full()
+      .when(!isKanban, (el) => el.h_full().justify_between())
+      .when(isKanban, (el) => el.flex_none())
+      .rounded(12).bg("#16181d")
       .when(status !== "running" && status !== "blocked", (el) => el.border_1().border_color(borderCol).shadow_md())
-      .p(10).gap(5).justify_between().cursor_pointer()
+      .p(10).gap(isKanban ? 6 : 5).cursor_pointer()
       .on_click((_, cx) => {
         if (st.selectedStepId !== step.id) {
           this.clearRejectInput();
@@ -2577,15 +2620,38 @@ export default class AgenticWorkflowCanvas extends View {
         updateSharedState({ selectedStepId: step.id, focusSource: "canvas" });
         cx.notify();
       })
-      .child(
-        h_flex().items_center().justify_between().gap(6)
-          .child(div().text_size(12.5).text_color("#f3f4f6").truncate().child(step.name || step.id))
-          .when(Boolean(statusBadge), (el) =>
-            el.child(
-              div().px(6).py(2).rounded(6).bg(statusBadge.bg).text_color(statusBadge.fg).text_size(9.5).flex_none()
-                .child(statusBadge.text)
-            )
+      .when(isKanban, (el) =>
+        el
+          .child(
+            h_flex().items_center().justify_between().gap(6)
+              .child(
+                h_flex().items_center().gap(5).min_w(0).flex_1()
+                  .child(
+                    div().px(5).py(1).rounded(5).bg("#232730").text_size(9.5).text_color("#94a3b8").flex_none()
+                      .child(`#${idx + 1}`)
+                  )
+                  .child(div().text_size(10).text_color(t.dim).truncate().child(kickerLine))
+              )
+              .when(Boolean(statusBadge), (r) =>
+                r.child(
+                  div().px(6).py(2).rounded(6).bg(statusBadge.bg).text_color(statusBadge.fg).text_size(9.5).flex_none()
+                    .child(statusBadge.text)
+                )
+              )
           )
+          .child(div().text_size(12.5).text_color("#f3f4f6").truncate().child(step.name || step.id))
+      )
+      .when(!isKanban, (el) =>
+        el.child(
+          h_flex().items_center().justify_between().gap(6)
+            .child(div().text_size(12.5).text_color("#f3f4f6").truncate().child(step.name || step.id))
+            .when(Boolean(statusBadge), (r) =>
+              r.child(
+                div().px(6).py(2).rounded(6).bg(statusBadge.bg).text_color(statusBadge.fg).text_size(9.5).flex_none()
+                  .child(statusBadge.text)
+              )
+            )
+        )
       )
       .when(status === "waiting_human", (el) =>
         el
@@ -2594,9 +2660,9 @@ export default class AgenticWorkflowCanvas extends View {
           )
           .child(
             step.id === primaryWaitingStepId && this.rejectInput
-              ? div().id(`reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(2).text_size(10.5)
+              ? div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(2).text_size(10.5)
                   .child(Input.new(this.rejectInput))
-              : div().id(`reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(3).text_size(10).text_color("#64748b").truncate()
+              : div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(3).text_size(10).text_color("#64748b").truncate()
                   .child("Click card to add reject comment…")
           )
       )
@@ -2606,12 +2672,18 @@ export default class AgenticWorkflowCanvas extends View {
           .child(
             h_flex().items_center().justify_between().gap(8).text_size(10)
               .child(
-                h_flex().items_center().gap(5)
-                  .child(div().size(7).rounded_full().bg(agent === "orchestrator" ? "#60a5fa" : "#f59e0b"))
+                h_flex().items_center().gap(5).min_w(0)
+                  .child(div().size(7).rounded_full().bg(agent === "orchestrator" ? "#60a5fa" : "#f59e0b").flex_none())
                   .child(div().text_color("#c8ced8").truncate().child(agent))
               )
               .child(div().text_color("#848c99").truncate().child(model))
           )
+      )
+      .when(isKanban && Boolean(stepMap), (el) =>
+        el.child(
+          h_flex().items_center().gap(4).px(6).py(3).rounded(6).bg("#111318").border_1().border_color("#20242e")
+            .child(div().text_size(10).text_color("#848c99").truncate().child(this.formatTransitionHint(step, stepMap)))
+        )
       )
       .child(footer);
 
@@ -2621,7 +2693,8 @@ export default class AgenticWorkflowCanvas extends View {
         ? div()
             .relative()
             .w_full()
-            .h_full()
+            .when(!isKanban, (el) => el.h_full())
+            .when(isKanban, (el) => el.flex_none())
             .p(2)
             .rounded(14)
             .shadow_lg()
@@ -2638,11 +2711,155 @@ export default class AgenticWorkflowCanvas extends View {
             .child(cardBody)
         : cardBody;
 
-    const failList = getEdges(step.transitions?.on_fail);
-    const retryMax = failList.reduce((acc, fe) => Math.max(acc, Number(fe?.bounds?.max) || 0), 0);
-    const kickerLine = retryMax ? `${kicker}  ·  ↺ max ${retryMax}` : kicker;
-
     return { kickerLine, framedCard };
+  }
+
+  renderKanban(steps, stepMap, st, t, cx, primaryWaitingStepId) {
+    const planned = [];
+    const ongoing = [];
+    const done = [];
+
+    steps.forEach((step, idx) => {
+      const status = st.stepStatus?.[step.id] || "idle";
+      if (status === "passed") {
+        done.push({ step, idx });
+      } else if (status === "running" || status === "blocked" || status === "waiting_human" || status === "failed") {
+        ongoing.push({ step, idx });
+      } else {
+        planned.push({ step, idx });
+      }
+    });
+
+    const columns = [
+      {
+        id: "planned",
+        title: "Planned",
+        dotColor: "#94a3b8",
+        countBg: "#94a3b822",
+        countFg: "#cbd5e1",
+        emptyHint: "Idle steps waiting to run",
+        items: planned,
+      },
+      {
+        id: "ongoing",
+        title: "Ongoing",
+        dotColor: "#60a5fa",
+        countBg: "#3b82f626",
+        countFg: "#93c5fd",
+        emptyHint: "Active, blocked, or failed steps",
+        items: ongoing,
+      },
+      {
+        id: "done",
+        title: "Done",
+        dotColor: "#34d399",
+        countBg: "#05966933",
+        countFg: "#34d399",
+        emptyHint: "Passed steps appear here",
+        items: done,
+      },
+    ];
+
+    return h_flex()
+      .id("awf-kanban-board")
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .w_full()
+      .gap(12)
+      .p(14)
+      .overflow_hidden()
+      .children(
+        columns.map((col) =>
+          v_flex()
+            .id(`kb-col-${col.id}`)
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .rounded(12)
+            .bg("#101217")
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(
+              h_flex()
+                .px(12)
+                .py(10)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .bg("#13161d")
+                .border_b_1()
+                .border_color(t.border)
+                .flex_none()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(7)
+                    .min_w(0)
+                    .child(div().size(8).rounded_full().bg(col.dotColor).flex_none())
+                    .child(div().text_size(12).text_color("#f3f4f6").truncate().child(col.title))
+                )
+                .child(
+                  div()
+                    .px(7)
+                    .py(2)
+                    .rounded_full()
+                    .bg(col.countBg)
+                    .text_color(col.countFg)
+                    .text_size(10.5)
+                    .flex_none()
+                    .child(String(col.items.length))
+                )
+            )
+            .child(
+              div()
+                .relative()
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .child(
+                  v_flex()
+                    .id(`kb-scroll-${col.id}`)
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p(10)
+                    .pr(14)
+                    .gap(10)
+                    .when(col.items.length === 0, (el) =>
+                      el.child(
+                        v_flex()
+                          .w_full()
+                          .py(28)
+                          .px(12)
+                          .rounded(10)
+                          .border_1()
+                          .border_dashed()
+                          .border_color("#242832")
+                          .items_center()
+                          .justify_center()
+                          .gap(4)
+                          .child(div().text_size(11.5).text_color("#64748b").child("No steps"))
+                          .child(div().text_size(10).text_color("#475569").child(col.emptyHint))
+                      )
+                    )
+                    .when(col.items.length > 0, (el) =>
+                      el.children(
+                        col.items.map(({ step, idx }) => {
+                          const { framedCard } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId, {
+                            variant: "kanban",
+                            idPrefix: "kb-",
+                            stepMap,
+                          });
+                          return framedCard;
+                        })
+                      )
+                    )
+                )
+                .child(Scrollbar.vertical(`kb-scroll-${col.id}`).absolute().inset_0())
+            )
+        )
+      );
   }
 
   getFlowLayout(st) {
@@ -2664,7 +2881,7 @@ export default class AgenticWorkflowCanvas extends View {
     const stepMap = new Map(steps.map((s) => [s.id, s]));
     const isRunning = st.runStatus === "running" || st.runStatus === "paused";
     const logs = st.logs || [];
-    const fl = this.getFlowLayout(st);
+    const fl = this.viewMode === "flow" ? this.getFlowLayout(st) : null;
     const waitingIds = steps.filter((s) => st.stepStatus?.[s.id] === "waiting_human").map((s) => s.id);
     const primaryWaitingStepId = waitingIds.includes(st.selectedStepId) ? st.selectedStepId : waitingIds[0] || null;
     const docVars = Array.isArray(doc.workspace?.variables) ? doc.workspace.variables : [];
@@ -2677,7 +2894,7 @@ export default class AgenticWorkflowCanvas extends View {
         this.syncVarInputs(cur.doc, cur.varValues || {}, spawnCx, { notifyOnChange: true });
       });
     }
-    if (st.selectedStepId && st.focusSource === "builder" && st.selectedStepId !== this.lastCenteredStepId) {
+    if (this.viewMode === "flow" && st.selectedStepId && st.focusSource === "builder" && st.selectedStepId !== this.lastCenteredStepId) {
       this.lastCenteredStepId = st.selectedStepId;
       this.centerOnStep(st.selectedStepId);
     }
@@ -2836,26 +3053,57 @@ export default class AgenticWorkflowCanvas extends View {
                   .child(listBody);
                 return el.child(Popup.new("c-prov-pop", trigger).anchor("top_right").when(this.providerMenuOpen, (p) => p.content(menu)));
               })
-              // TD / LR Direction Toggle (exact 1:1 with Web Studio)
+              // Flow Direction (TD / LR) & Kanban View Toggle
               .child(
                 h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
                   .child(
                     div().id("dir-td").px(6).py(2).rounded(5).cursor_pointer()
-                      .bg(this.direction === "TD" ? "#2c313d" : "#00000000")
-                      .text_color(this.direction === "TD" ? "#f3f4f6" : "#848c99")
+                      .bg(this.viewMode === "flow" && this.direction === "TD" ? "#2c313d" : "#00000000")
+                      .text_color(this.viewMode === "flow" && this.direction === "TD" ? "#f3f4f6" : "#848c99")
                       .on_click((_, cx) => {
-                        if (this.direction !== "TD") { this.direction = "TD"; this.panX = 0; this.panY = 0; this.lastLayoutKey = ""; cx.notify(); }
+                        if (this.viewMode !== "flow" || this.direction !== "TD") {
+                          this.viewMode = "flow";
+                          if (this.direction !== "TD") {
+                            this.direction = "TD";
+                            this.panX = 0;
+                            this.panY = 0;
+                            this.lastLayoutKey = "";
+                          }
+                          cx.notify();
+                        }
                       })
                       .child("↓ TD")
                   )
                   .child(
                     div().id("dir-lr").px(6).py(2).rounded(5).cursor_pointer()
-                      .bg(this.direction === "LR" ? "#2c313d" : "#00000000")
-                      .text_color(this.direction === "LR" ? "#f3f4f6" : "#848c99")
+                      .bg(this.viewMode === "flow" && this.direction === "LR" ? "#2c313d" : "#00000000")
+                      .text_color(this.viewMode === "flow" && this.direction === "LR" ? "#f3f4f6" : "#848c99")
                       .on_click((_, cx) => {
-                        if (this.direction !== "LR") { this.direction = "LR"; this.panX = 0; this.panY = 0; this.lastLayoutKey = ""; cx.notify(); }
+                        if (this.viewMode !== "flow" || this.direction !== "LR") {
+                          this.viewMode = "flow";
+                          if (this.direction !== "LR") {
+                            this.direction = "LR";
+                            this.panX = 0;
+                            this.panY = 0;
+                            this.lastLayoutKey = "";
+                          }
+                          cx.notify();
+                        }
                       })
                       .child("→ LR")
+                  )
+                  .child(
+                    div().id("view-kanban").px(6).py(2).rounded(5).cursor_pointer()
+                      .bg(this.viewMode === "kanban" ? "#2c313d" : "#00000000")
+                      .text_color(this.viewMode === "kanban" ? "#f3f4f6" : "#848c99")
+                      .on_click((_, cx) => {
+                        if (this.viewMode !== "kanban") {
+                          this.viewMode = "kanban";
+                          this.dragScroll = null;
+                          cx.notify();
+                        }
+                      })
+                      .child("▥ Kanban")
                   )
               )
               .child(
@@ -2999,10 +3247,12 @@ export default class AgenticWorkflowCanvas extends View {
             )
         )
       )
-      // Main 2D Pannable/Scrollable Canvas (trackpad & mouse wheel in all 4 directions: up/down/left/right + Shift+wheel!)
+      // Main Viewport: Kanban Board OR 2D Pannable/Scrollable Flow Canvas
       .child(
-        div()
-          .id("awf-canvas-scroll")
+        this.viewMode === "kanban"
+          ? this.renderKanban(steps, stepMap, st, t, cx, primaryWaitingStepId)
+          : div()
+              .id("awf-canvas-scroll")
           .relative()
           .flex_1()
           .min_h(0)

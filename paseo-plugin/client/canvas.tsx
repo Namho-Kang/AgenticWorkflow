@@ -24,6 +24,7 @@ import {
 } from "react-native";
 import { z } from "zod";
 import {
+  type PassEdge,
   type ProviderSummary,
   type RunLogEntry,
   type RunMode,
@@ -60,6 +61,62 @@ export const workflowPanelParamsSchema = z.object({
   filePath: z.string().optional(),
 });
 export type WorkflowPanelParams = z.infer<typeof workflowPanelParamsSchema>;
+
+type CanvasViewMode = "flow" | "kanban";
+type KanbanColumnId = "planned" | "ongoing" | "done";
+
+function kanbanColumnForStatus(status: StepStatus | undefined): KanbanColumnId {
+  if (status === "passed") return "done";
+  if (
+    status === "running" ||
+    status === "blocked" ||
+    status === "waiting_human" ||
+    status === "failed"
+  ) {
+    return "ongoing";
+  }
+  return "planned";
+}
+
+function kanbanStepPreview(step: WorkflowStep): string {
+  if (step.uses) return `Sub-workflow: ${step.uses}`;
+  const instr = (step.instructions || step.custom_instructions || "").trim();
+  if (instr) {
+    return instr.replace(/\s+/g, " ").slice(0, 140);
+  }
+  return stepPreviewText(step);
+}
+
+function stepNextHint(
+  step: WorkflowStep,
+  stepById: Map<string, { step: WorkflowStep; index: number }>,
+): string | null {
+  const rawPass = step.transitions?.on_pass;
+  const passEdges: PassEdge[] = !rawPass
+    ? []
+    : Array.isArray(rawPass)
+      ? rawPass
+      : [rawPass];
+  const targets: string[] = [];
+  for (const edge of passEdges) {
+    if (!edge) continue;
+    if (Array.isArray(edge.parallel) && edge.parallel.length > 0) {
+      const names = edge.parallel.map((id) => stepById.get(id)?.step.name || id);
+      const label = `Parallel: ${names.join(" + ")}`;
+      if (!targets.includes(label)) targets.push(label);
+    } else if (edge.goto) {
+      const label =
+        edge.goto === "END" || edge.goto === "ABORT" || edge.goto === "HUMAN_ESCALATION"
+          ? edge.goto
+          : stepById.get(edge.goto)?.step.name || edge.goto;
+      if (!targets.includes(label)) targets.push(label);
+    }
+  }
+  if (targets.length > 0) {
+    return `Next: ${targets.join(" / ")}`;
+  }
+  return null;
+}
 
 function toneColor(theme: PluginTheme, tone: FlowTone): string {
   switch (tone) {
@@ -328,7 +385,9 @@ export function WorkflowCanvasCore({
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
     fixedFilePath || initialFilePath,
   );
+  const [viewMode, setViewMode] = useState<CanvasViewMode>("flow");
   const [direction, setDirection] = useState<FlowDirection>("TD");
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [runMode, setRunMode] = useState<RunMode>("live");
   const [selectedProvider, setSelectedProvider] = useState<string | undefined>(undefined);
   const [varValues, setVarValues] = useState<Record<string, string>>({});
@@ -554,6 +613,50 @@ export function WorkflowCanvasCore({
     return map;
   }, [doc]);
 
+  useEffect(() => {
+    if (!selectedStepId) return;
+    if (!doc?.steps.some((s) => s.id === selectedStepId)) {
+      setSelectedStepId(null);
+    }
+  }, [doc, selectedStepId]);
+
+  const kanbanColumns = useMemo(() => {
+    const planned: Array<{ step: WorkflowStep; index: number }> = [];
+    const ongoing: Array<{ step: WorkflowStep; index: number }> = [];
+    const done: Array<{ step: WorkflowStep; index: number }> = [];
+    (doc?.steps ?? []).forEach((step, index) => {
+      const st = activeSnapshot?.stepStatus?.[step.id] ?? "idle";
+      const bucket = kanbanColumnForStatus(st);
+      const item = { step, index };
+      if (bucket === "done") done.push(item);
+      else if (bucket === "ongoing") ongoing.push(item);
+      else planned.push(item);
+    });
+    return [
+      {
+        id: "planned" as const,
+        title: "Planned",
+        dotColor: theme.colors.foregroundMuted,
+        emptyText: "No planned steps",
+        items: planned,
+      },
+      {
+        id: "ongoing" as const,
+        title: "Ongoing",
+        dotColor: theme.colors.accent,
+        emptyText: "No ongoing steps",
+        items: ongoing,
+      },
+      {
+        id: "done" as const,
+        title: "Done",
+        dotColor: theme.colors.statusSuccess,
+        emptyText: "No completed steps yet",
+        items: done,
+      },
+    ];
+  }, [doc?.steps, activeSnapshot?.stepStatus, theme.colors]);
+
   const triggerCount =
     (triggersQuery.data?.schedules.length ?? 0) + (triggersQuery.data?.webhooks.length ?? 0);
 
@@ -613,6 +716,575 @@ export function WorkflowCanvasCore({
     [compact, theme.colors],
   );
 
+  const renderStepActions = (step: WorkflowStep, st: StepStatus) => {
+    const stepAgent = activeSnapshot?.stepAgents?.[step.id];
+    const humanPrompt =
+      activeSnapshot?.humanPrompts?.[step.id]?.message ||
+      step.verification?.find((v) => v.type === "human")?.message ||
+      "Approve this step to continue?";
+    const isWaitingHuman = st === "waiting_human";
+    const isActiveStep = st === "running" || st === "blocked";
+
+    if (isWaitingHuman) {
+      return (
+        <View
+          style={{
+            gap: 6,
+            paddingTop: 4,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              color: theme.colors.foreground,
+            }}
+          >
+            {humanPrompt}
+          </Text>
+          <TextInput
+            value={rejectComments[step.id] ?? ""}
+            onChangeText={(text) =>
+              setRejectComments((prev) => ({ ...prev, [step.id]: text }))
+            }
+            placeholder="Optional reject comment..."
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={{
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              borderRadius: 6,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              fontSize: 11,
+              color: theme.colors.foreground,
+            }}
+          />
+          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() =>
+                humanDecisionMutation.mutate({
+                  stepId: step.id,
+                  decision: "approve",
+                })
+              }
+              disabled={humanDecisionMutation.isPending}
+              style={{
+                flex: 1,
+                paddingVertical: 5,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.statusSuccess,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                ✓ Approve
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() =>
+                humanDecisionMutation.mutate({
+                  stepId: step.id,
+                  decision: "reject",
+                  comment: rejectComments[step.id]?.trim() || undefined,
+                })
+              }
+              disabled={humanDecisionMutation.isPending}
+              style={{
+                flex: 1,
+                paddingVertical: 5,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.statusDanger,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                ✕ Reject
+              </Text>
+            </Pressable>
+            {stepAgent?.agentId && (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => handleOpenAgent(stepAgent.agentId)}
+                style={{
+                  paddingVertical: 5,
+                  paddingHorizontal: 8,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color: theme.colors.accent,
+                  }}
+                >
+                  ↗ Agent
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      );
+    }
+
+    if (isActiveStep) {
+      return (
+        <View
+          style={{
+            flexDirection: "row",
+            gap: 6,
+            paddingTop: 4,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+          }}
+        >
+          {stepAgent?.agentId && (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleOpenAgent(stepAgent.agentId)}
+              style={{
+                flex: 1,
+                paddingVertical: 4,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "700",
+                  color: theme.colors.accent,
+                }}
+              >
+                ↗ Open Agent
+              </Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            onPress={() =>
+              markDoneMutation.mutate({ stepId: step.id, outcome: "passed" })
+            }
+            disabled={markDoneMutation.isPending}
+            style={{
+              paddingVertical: 4,
+              paddingHorizontal: 9,
+              borderRadius: 6,
+              backgroundColor: theme.colors.statusSuccess,
+              alignItems: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "700",
+                color: theme.colors.accentForeground,
+              }}
+            >
+              ✓ Done
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 6,
+          paddingTop: 4,
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => runMutation.mutate({ startStepId: step.id })}
+          disabled={isRunning || runMutation.isPending}
+          style={{
+            flex: 1,
+            paddingVertical: 4,
+            paddingHorizontal: 8,
+            borderRadius: 6,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            alignItems: "center",
+            opacity: isRunning ? 0.5 : 1,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+            }}
+          >
+            Run step ▷
+          </Text>
+        </Pressable>
+        {stepAgent?.agentId && (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => handleOpenAgent(stepAgent.agentId)}
+            style={{
+              paddingVertical: 4,
+              paddingHorizontal: 8,
+              borderRadius: 6,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              alignItems: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "700",
+                color: theme.colors.accent,
+              }}
+            >
+              ↗ Agent
+            </Text>
+          </Pressable>
+        )}
+      </View>
+    );
+  };
+
+  const renderKanbanColumn = (col: (typeof kanbanColumns)[number]) => (
+    <View
+      key={col.id}
+      style={{
+        flex: compact ? undefined : 1,
+        width: compact ? 284 : undefined,
+        minWidth: 0,
+        minHeight: 0,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden",
+      }}
+    >
+      {/* Column Header */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          backgroundColor: theme.colors.surface2,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: col.dotColor,
+            }}
+          />
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: "700",
+              color: theme.colors.foreground,
+            }}
+          >
+            {col.title}
+          </Text>
+        </View>
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 2,
+            borderRadius: 99,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor:
+              col.id === "ongoing" && col.items.length > 0
+                ? theme.colors.accent
+                : theme.colors.border,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: "700",
+              color:
+                col.id === "ongoing" && col.items.length > 0
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted,
+            }}
+          >
+            {col.items.length}
+          </Text>
+        </View>
+      </View>
+
+      {/* Column Body */}
+      <ScrollView
+        nestedScrollEnabled
+        showsVerticalScrollIndicator
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          padding: 10,
+          gap: 10,
+          flexGrow: 1,
+        }}
+      >
+        {col.items.length === 0 ? (
+          <View
+            style={{
+              borderRadius: 8,
+              borderWidth: 1,
+              borderStyle: "dashed",
+              borderColor: theme.colors.border,
+              paddingVertical: 24,
+              paddingHorizontal: 12,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                color: theme.colors.foregroundMuted,
+                textAlign: "center",
+              }}
+            >
+              {col.emptyText}
+            </Text>
+          </View>
+        ) : (
+          col.items.map(({ step, index }) => {
+            const st = activeSnapshot?.stepStatus?.[step.id] ?? "idle";
+            const meta = statusMeta(theme, st);
+            const escalation = activeSnapshot?.stepEscalation?.[step.id];
+            const isSelected = selectedStepId === step.id;
+            const nextHint = stepNextHint(step, stepById);
+
+            return (
+              <View
+                key={step.id}
+                style={{
+                  borderRadius: 10,
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: isSelected || st !== "idle" ? 2 : 1.25,
+                  borderColor: isSelected ? theme.colors.accent : meta.borderColor,
+                  padding: 10,
+                  gap: 6,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Select step ${step.name || step.id}`}
+                  onPress={() => setSelectedStepId(step.id)}
+                  style={{ gap: 6 }}
+                >
+                  {/* Header: Step # + Kicker + Status Badge */}
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View
+                        style={{
+                          paddingHorizontal: 5,
+                          paddingVertical: 1,
+                          borderRadius: 5,
+                          backgroundColor: theme.colors.surface2,
+                          borderWidth: 1,
+                          borderColor: isSelected
+                            ? theme.colors.accent
+                            : theme.colors.border,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 9,
+                            fontWeight: "700",
+                            color: isSelected
+                              ? theme.colors.accent
+                              : theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {`#${index + 1}`}
+                        </Text>
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          fontSize: 9,
+                          fontWeight: "700",
+                          letterSpacing: 0.4,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {stepKicker(step, index)}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        paddingHorizontal: 6,
+                        paddingVertical: 2,
+                        borderRadius: 99,
+                        backgroundColor: theme.colors.surface2,
+                        borderWidth: 1,
+                        borderColor: meta.borderColor,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 9,
+                          fontWeight: "700",
+                          color: meta.color,
+                        }}
+                      >
+                        {meta.label}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {/* Title + Instruction Preview */}
+                  <View style={{ gap: 2 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 13,
+                        fontWeight: "700",
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      {step.name || step.id}
+                    </Text>
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.foregroundMuted,
+                        lineHeight: 15,
+                      }}
+                    >
+                      {kanbanStepPreview(step)}
+                    </Text>
+                  </View>
+
+                  {/* Agent + Model + Escalation Meta */}
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        fontSize: 10,
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {stepAgentSummary(step, selectedProvider)}
+                    </Text>
+                    {escalation && (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 9,
+                          fontWeight: "700",
+                          color: theme.colors.statusWarning,
+                        }}
+                      >
+                        {`↑ ${escalation.model || escalation.effort || `try ${escalation.attempt ?? ""}`}`}
+                      </Text>
+                    )}
+                  </View>
+
+                  {/* Next-step Hint */}
+                  {nextHint && (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 6,
+                        paddingVertical: 3,
+                        borderRadius: 5,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          fontSize: 10,
+                          fontWeight: "600",
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {nextHint}
+                      </Text>
+                    </View>
+                  )}
+                </Pressable>
+
+                {renderStepActions(step, st)}
+              </View>
+            );
+          })
+        )}
+      </ScrollView>
+    </View>
+  );
+
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       {/* Top Toolbar */}
@@ -663,14 +1335,75 @@ export function WorkflowCanvasCore({
           <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Toggle graph direction"
-          onPress={() => setDirection((d) => (d === "TD" ? "LR" : "TD"))}
-          style={btnStyle()}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            overflow: "hidden",
+          }}
         >
-          <Text style={btnTextStyle()}>{direction === "TD" ? "↓ TD" : "→ LR"}</Text>
-        </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Top-down flow view"
+            onPress={() => {
+              setViewMode("flow");
+              setDirection("TD");
+            }}
+            style={{
+              paddingHorizontal: compact ? 7 : 9,
+              paddingVertical: compact ? 5 : 6,
+              backgroundColor:
+                viewMode === "flow" && direction === "TD"
+                  ? theme.colors.surface2
+                  : theme.colors.surface1,
+              borderRightWidth: 1,
+              borderRightColor: theme.colors.border,
+            }}
+          >
+            <Text style={btnTextStyle({ active: viewMode === "flow" && direction === "TD" })}>
+              ↓ TD
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Left-to-right flow view"
+            onPress={() => {
+              setViewMode("flow");
+              setDirection("LR");
+            }}
+            style={{
+              paddingHorizontal: compact ? 7 : 9,
+              paddingVertical: compact ? 5 : 6,
+              backgroundColor:
+                viewMode === "flow" && direction === "LR"
+                  ? theme.colors.surface2
+                  : theme.colors.surface1,
+              borderRightWidth: 1,
+              borderRightColor: theme.colors.border,
+            }}
+          >
+            <Text style={btnTextStyle({ active: viewMode === "flow" && direction === "LR" })}>
+              → LR
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Kanban board view"
+            onPress={() => setViewMode("kanban")}
+            style={{
+              paddingHorizontal: compact ? 7 : 9,
+              paddingVertical: compact ? 5 : 6,
+              backgroundColor:
+                viewMode === "kanban" ? theme.colors.surface2 : theme.colors.surface1,
+            }}
+          >
+            <Text style={btnTextStyle({ active: viewMode === "kanban" })}>Kanban</Text>
+          </Pressable>
+        </View>
 
         <Pressable
           accessibilityRole="button"
@@ -898,6 +1631,33 @@ export function WorkflowCanvasCore({
               </Pressable>
             )}
           </View>
+        ) : viewMode === "kanban" ? (
+          compact ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator
+              style={{ flex: 1 }}
+              contentContainerStyle={{
+                padding: 10,
+                gap: 10,
+                flexGrow: 1,
+              }}
+            >
+              {kanbanColumns.map(renderKanbanColumn)}
+            </ScrollView>
+          ) : (
+            <View
+              style={{
+                flex: 1,
+                flexDirection: "row",
+                gap: 12,
+                padding: 14,
+                minHeight: 0,
+              }}
+            >
+              {kanbanColumns.map(renderKanbanColumn)}
+            </View>
+          )
         ) : (
           <ScrollView
             horizontal
@@ -1079,14 +1839,10 @@ export function WorkflowCanvasCore({
                   const { step, index } = entry;
                   const st = activeSnapshot?.stepStatus?.[step.id] ?? "idle";
                   const meta = statusMeta(theme, st);
-                  const stepAgent = activeSnapshot?.stepAgents?.[step.id];
                   const escalation = activeSnapshot?.stepEscalation?.[step.id];
-                  const humanPrompt =
-                    activeSnapshot?.humanPrompts?.[step.id]?.message ||
-                    step.verification?.find((v) => v.type === "human")?.message ||
-                    "Approve this step to continue?";
                   const isWaitingHuman = st === "waiting_human";
                   const isActiveStep = st === "running" || st === "blocked";
+                  const isSelected = selectedStepId === step.id;
 
                   return (
                     <View
@@ -1097,361 +1853,124 @@ export function WorkflowCanvasCore({
                         top: node.y,
                         width: node.w,
                         minHeight: node.h,
-                        zIndex: isWaitingHuman ? 30 : isActiveStep ? 20 : 10,
+                        zIndex: isWaitingHuman ? 30 : isActiveStep ? 20 : isSelected ? 15 : 10,
                         borderRadius: 10,
                         backgroundColor: theme.colors.surface1,
-                        borderWidth: st === "idle" ? 1.25 : 2,
-                        borderColor: meta.borderColor,
+                        borderWidth: isSelected || st !== "idle" ? 2 : 1.25,
+                        borderColor: isSelected ? theme.colors.accent : meta.borderColor,
                         padding: 10,
                         justifyContent: "space-between",
                         gap: 6,
                       }}
                     >
-                      {/* Header: Kicker + Status */}
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Select step ${step.name || step.id}`}
+                        onPress={() => setSelectedStepId(step.id)}
+                        style={{ gap: 6 }}
                       >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            flex: 1,
-                            fontSize: 9,
-                            fontWeight: "700",
-                            letterSpacing: 0.4,
-                            color: theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {stepKicker(step, index)}
-                        </Text>
+                        {/* Header: Kicker + Status */}
                         <View
                           style={{
-                            paddingHorizontal: 6,
-                            paddingVertical: 2,
-                            borderRadius: 99,
-                            backgroundColor: theme.colors.surface2,
-                            borderWidth: 1,
-                            borderColor: meta.borderColor,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
                           }}
                         >
-                          <Text
-                            style={{
-                              fontSize: 9,
-                              fontWeight: "700",
-                              color: meta.color,
-                            }}
-                          >
-                            {meta.label}
-                          </Text>
-                        </View>
-                      </View>
-
-                      {/* Title + Preview */}
-                      <View style={{ gap: 2 }}>
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            fontSize: 13,
-                            fontWeight: "700",
-                            color: theme.colors.foreground,
-                          }}
-                        >
-                          {step.name || step.id}
-                        </Text>
-                        <Text
-                          numberOfLines={2}
-                          style={{
-                            fontSize: 11,
-                            color: theme.colors.foregroundMuted,
-                            lineHeight: 14,
-                          }}
-                        >
-                          {stepPreviewText(step)}
-                        </Text>
-                      </View>
-
-                      {/* Executor & Escalation Meta */}
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            flex: 1,
-                            fontSize: 10,
-                            color: theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {stepAgentSummary(step, selectedProvider)}
-                        </Text>
-                        {escalation && (
                           <Text
                             numberOfLines={1}
                             style={{
+                              flex: 1,
                               fontSize: 9,
                               fontWeight: "700",
-                              color: theme.colors.statusWarning,
+                              letterSpacing: 0.4,
+                              color: theme.colors.foregroundMuted,
                             }}
                           >
-                            {`↑ ${escalation.model || escalation.effort || `try ${escalation.attempt ?? ""}`}`}
+                            {stepKicker(step, index)}
                           </Text>
-                        )}
-                      </View>
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: 99,
+                              backgroundColor: theme.colors.surface2,
+                              borderWidth: 1,
+                              borderColor: meta.borderColor,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 9,
+                                fontWeight: "700",
+                                color: meta.color,
+                              }}
+                            >
+                              {meta.label}
+                            </Text>
+                          </View>
+                        </View>
 
-                      {/* Human Gate Inline Controls */}
-                      {isWaitingHuman ? (
+                        {/* Title + Preview */}
+                        <View style={{ gap: 2 }}>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 13,
+                              fontWeight: "700",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {step.name || step.id}
+                          </Text>
+                          <Text
+                            numberOfLines={2}
+                            style={{
+                              fontSize: 11,
+                              color: theme.colors.foregroundMuted,
+                              lineHeight: 14,
+                            }}
+                          >
+                            {stepPreviewText(step)}
+                          </Text>
+                        </View>
+
+                        {/* Executor & Escalation Meta */}
                         <View
                           style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
                             gap: 6,
-                            paddingTop: 4,
-                            borderTopWidth: 1,
-                            borderTopColor: theme.colors.border,
                           }}
                         >
                           <Text
-                            style={{
-                              fontSize: 11,
-                              color: theme.colors.foreground,
-                            }}
-                          >
-                            {humanPrompt}
-                          </Text>
-                          <TextInput
-                            value={rejectComments[step.id] ?? ""}
-                            onChangeText={(text) =>
-                              setRejectComments((prev) => ({ ...prev, [step.id]: text }))
-                            }
-                            placeholder="Optional reject comment..."
-                            placeholderTextColor={theme.colors.foregroundMuted}
-                            style={{
-                              backgroundColor: theme.colors.surface2,
-                              borderWidth: 1,
-                              borderColor: theme.colors.border,
-                              borderRadius: 6,
-                              paddingHorizontal: 8,
-                              paddingVertical: 4,
-                              fontSize: 11,
-                              color: theme.colors.foreground,
-                            }}
-                          />
-                          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() =>
-                                humanDecisionMutation.mutate({
-                                  stepId: step.id,
-                                  decision: "approve",
-                                })
-                              }
-                              disabled={humanDecisionMutation.isPending}
-                              style={{
-                                flex: 1,
-                                paddingVertical: 5,
-                                paddingHorizontal: 8,
-                                borderRadius: 6,
-                                backgroundColor: theme.colors.statusSuccess,
-                                alignItems: "center",
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: "700",
-                                  color: theme.colors.accentForeground,
-                                }}
-                              >
-                                ✓ Approve
-                              </Text>
-                            </Pressable>
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() =>
-                                humanDecisionMutation.mutate({
-                                  stepId: step.id,
-                                  decision: "reject",
-                                  comment: rejectComments[step.id]?.trim() || undefined,
-                                })
-                              }
-                              disabled={humanDecisionMutation.isPending}
-                              style={{
-                                flex: 1,
-                                paddingVertical: 5,
-                                paddingHorizontal: 8,
-                                borderRadius: 6,
-                                backgroundColor: theme.colors.statusDanger,
-                                alignItems: "center",
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: "700",
-                                  color: theme.colors.accentForeground,
-                                }}
-                              >
-                                ✕ Reject
-                              </Text>
-                            </Pressable>
-                            {stepAgent?.agentId && (
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() => handleOpenAgent(stepAgent.agentId)}
-                                style={{
-                                  paddingVertical: 5,
-                                  paddingHorizontal: 8,
-                                  borderRadius: 6,
-                                  backgroundColor: theme.colors.surface2,
-                                  borderWidth: 1,
-                                  borderColor: theme.colors.border,
-                                  alignItems: "center",
-                                }}
-                              >
-                                <Text
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: "600",
-                                    color: theme.colors.accent,
-                                  }}
-                                >
-                                  ↗ Agent
-                                </Text>
-                              </Pressable>
-                            )}
-                          </View>
-                        </View>
-                      ) : isActiveStep ? (
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            gap: 6,
-                            paddingTop: 4,
-                            borderTopWidth: 1,
-                            borderTopColor: theme.colors.border,
-                          }}
-                        >
-                          {stepAgent?.agentId && (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => handleOpenAgent(stepAgent.agentId)}
-                              style={{
-                                flex: 1,
-                                paddingVertical: 4,
-                                paddingHorizontal: 8,
-                                borderRadius: 6,
-                                backgroundColor: theme.colors.surface2,
-                                borderWidth: 1,
-                                borderColor: theme.colors.accent,
-                                alignItems: "center",
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: "700",
-                                  color: theme.colors.accent,
-                                }}
-                              >
-                                ↗ Open Agent
-                              </Text>
-                            </Pressable>
-                          )}
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() =>
-                              markDoneMutation.mutate({ stepId: step.id, outcome: "passed" })
-                            }
-                            disabled={markDoneMutation.isPending}
-                            style={{
-                              paddingVertical: 4,
-                              paddingHorizontal: 9,
-                              borderRadius: 6,
-                              backgroundColor: theme.colors.statusSuccess,
-                              alignItems: "center",
-                            }}
-                          >
-                            <Text
-                              style={{
-                                fontSize: 11,
-                                fontWeight: "700",
-                                color: theme.colors.accentForeground,
-                              }}
-                            >
-                              ✓ Done
-                            </Text>
-                          </Pressable>
-                        </View>
-                      ) : (
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            gap: 6,
-                            paddingTop: 4,
-                            borderTopWidth: 1,
-                            borderTopColor: theme.colors.border,
-                          }}
-                        >
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => runMutation.mutate({ startStepId: step.id })}
-                            disabled={isRunning || runMutation.isPending}
+                            numberOfLines={1}
                             style={{
                               flex: 1,
-                              paddingVertical: 4,
-                              paddingHorizontal: 8,
-                              borderRadius: 6,
-                              backgroundColor: theme.colors.surface2,
-                              borderWidth: 1,
-                              borderColor: theme.colors.border,
-                              alignItems: "center",
-                              opacity: isRunning ? 0.5 : 1,
+                              fontSize: 10,
+                              color: theme.colors.foregroundMuted,
                             }}
                           >
+                            {stepAgentSummary(step, selectedProvider)}
+                          </Text>
+                          {escalation && (
                             <Text
+                              numberOfLines={1}
                               style={{
-                                fontSize: 11,
-                                fontWeight: "600",
-                                color: theme.colors.foreground,
+                                fontSize: 9,
+                                fontWeight: "700",
+                                color: theme.colors.statusWarning,
                               }}
                             >
-                              Run step ▷
+                              {`↑ ${escalation.model || escalation.effort || `try ${escalation.attempt ?? ""}`}`}
                             </Text>
-                          </Pressable>
-                          {stepAgent?.agentId && (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => handleOpenAgent(stepAgent.agentId)}
-                              style={{
-                                paddingVertical: 4,
-                                paddingHorizontal: 8,
-                                borderRadius: 6,
-                                backgroundColor: theme.colors.surface2,
-                                borderWidth: 1,
-                                borderColor: theme.colors.accent,
-                                alignItems: "center",
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: "700",
-                                  color: theme.colors.accent,
-                                }}
-                              >
-                                ↗ Agent
-                              </Text>
-                            </Pressable>
                           )}
                         </View>
-                      )}
+                      </Pressable>
+
+                      {renderStepActions(step, st)}
                     </View>
                   );
                 })}
