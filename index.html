@@ -1197,7 +1197,7 @@
         </div>
 
         <div class="flex items-center justify-between mx-auto w-full px-1 pt-0.5" style="max-width: 500px;">
-          <span class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--muted);">Steps</span>
+          <span class="text-[12px] font-medium" style="color: var(--muted);">Steps</span>
           <div class="flex items-center gap-1.5">
             <button id="btn-collapse-all-steps" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" title="Collapse all step cards">Collapse all</button>
             <button id="btn-expand-all-steps" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" title="Expand all step cards">Expand all</button>
@@ -11056,12 +11056,6 @@ steps:
 
       const parallelPeersMap = getParallelPeersMap(doc);
       const { labelByStep: vbStepLabels } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
-      const BRANCH_PALETTE = [
-        { rail: '#6366f1', soft: 'rgba(99, 102, 241, 0.12)', text: '#6366f1' },
-        { rail: '#10b981', soft: 'rgba(16, 185, 129, 0.12)', text: '#10b981' },
-        { rail: '#f59e0b', soft: 'rgba(245, 158, 11, 0.14)', text: '#d97706' },
-        { rail: '#ec4899', soft: 'rgba(236, 72, 153, 0.12)', text: '#db2777' },
-      ];
 
       const renderStepCardHtml = (step, idx, { compact = false } = {}) => {
         if (!step || typeof step !== 'object') return '';
@@ -11948,13 +11942,12 @@ steps:
           if (item.joinBanner) {
             const jb = item.joinBanner;
             html += `
-              <div class="flex flex-col items-center py-0.5">
-                <div class="w-px h-2.5" style="background-color: var(--line);"></div>
-                <div class="inline-flex flex-wrap items-center justify-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold" style="background-color: var(--action-soft); color: var(--action); border: 1px solid var(--line);">
-                  <span>⑃ Join (${escapeHtml(jb.joinMode)})</span>
-                  <span style="color: var(--ink-secondary); font-weight: 500;">${escapeHtml(jb.fromStepNames.join(' + '))}</span>
-                </div>
-                <div class="w-px h-2.5" style="background-color: var(--line);"></div>
+              <div class="flex items-center gap-2.5 pt-2 pb-1">
+                <div class="flex-1 h-px" style="background-color: var(--line);"></div>
+                <span class="text-[11.5px] font-medium whitespace-nowrap" style="color: var(--muted);">
+                  Join (${escapeHtml(jb.joinMode)}) · <span style="color: var(--ink-secondary);">${escapeHtml(jb.fromStepNames.join(', '))}</span>
+                </span>
+                <div class="flex-1 h-px" style="background-color: var(--line);"></div>
               </div>`;
           }
           html += renderStepCardHtml(step, item.stepIndex, { compact: false });
@@ -11979,28 +11972,18 @@ steps:
             activeFilter === 'all' ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
           const tabsHtml = [
-            `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="all" class="vb-fork-tab px-2 py-1 rounded-[7px] text-[11px] font-semibold cursor-pointer transition-colors" style="${
-              activeFilter === 'all'
-                ? 'background-color: var(--action); color: #ffffff;'
-                : 'background-color: var(--panel); color: var(--ink-secondary); border: 1px solid var(--line);'
-            }">All (${item.totalStepCount})</button>`,
+            `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="all" class="vb-fork-tab st-seg-btn ${activeFilter === 'all' ? 'is-active' : ''} px-2.5 py-0.5 text-[11.5px]">All (${item.totalStepCount})</button>`,
             ...item.branches.map((br) => {
-              const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
               const isSel = activeFilter === br.index;
-              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab inline-flex items-center gap-1.5 px-2 py-1 rounded-[7px] text-[11px] font-semibold cursor-pointer transition-colors" style="${
-                isSel
-                  ? `background-color: ${pal.rail}; color: #ffffff;`
-                  : `background-color: var(--panel); color: var(--ink-secondary); border: 1px solid var(--line);`
-              }"><span class="w-2 h-2 rounded-full shrink-0" style="background-color: ${isSel ? '#ffffff' : pal.rail};"></span><span class="truncate max-w-[140px]">${escapeHtml(br.label)}</span><span class="opacity-80">(${br.stepIds.length})</span></button>`;
+              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab st-seg-btn ${isSel ? 'is-active' : ''} px-2.5 py-0.5 text-[11.5px] max-w-[160px] truncate">${escapeHtml(br.label)} (${br.stepIds.length})</button>`;
             }),
           ].join('');
 
           const branchesHtml = visibleBranches
             .map((br) => {
-              const pal = BRANCH_PALETTE[br.index % BRANCH_PALETTE.length];
               let innerHtml = '';
               if (br.isDirectBypass) {
-                innerHtml = `<div class="px-2.5 py-2 rounded-[9px] text-[11.5px] font-medium" style="background-color: var(--panel); border: 1px dashed var(--line); color: var(--ink-secondary);">↳ Direct to <strong style="color: var(--ink);">${escapeHtml(br.exitTargetName)}</strong>${br.condition ? `<div class="font-mono text-[10.5px] mt-0.5" style="color: var(--muted);">when: ${escapeHtml(br.condition)}</div>` : ''}</div>`;
+                innerHtml = `<div class="py-2 text-[12px]" style="color: var(--ink-secondary);">Direct to <span class="font-medium" style="color: var(--ink);">${escapeHtml(br.exitTargetName)}</span>${br.condition ? ` <span class="font-mono text-[11px]" style="color: var(--muted);">(${escapeHtml(br.condition)})</span>` : ''}</div>`;
               } else {
                 br.stepIndices.forEach((sIdx, pos) => {
                   const st = steps[sIdx];
@@ -12015,34 +11998,40 @@ steps:
               }
 
               return `
-                <div class="rounded-[11px] p-2.5 space-y-1.5 min-w-0" style="background-color: var(--panel-subtle); border: 1px solid var(--line); border-left: 3.5px solid ${pal.rail};">
-                  <div class="flex items-center justify-between gap-1.5 px-0.5">
-                    <div class="flex items-center gap-1.5 min-w-0">
-                      <span class="px-1.5 py-0.5 rounded-[5px] text-[10px] font-bold uppercase tracking-wide shrink-0" style="background-color: ${pal.soft}; color: ${pal.text};">Branch ${br.index + 1}</span>
-                      <span class="text-[11.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(br.label)}</span>
+                <div class="space-y-1.5">
+                  <div class="flex items-baseline justify-between gap-2 pl-0.5">
+                    <div class="flex items-baseline gap-1.5 min-w-0">
+                      <span class="text-[11.5px] font-medium shrink-0" style="color: var(--muted);">Branch ${br.index + 1}</span>
+                      <span class="text-[11.5px]" style="color: var(--muted);">·</span>
+                      <span class="text-[12.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(br.label)}</span>
                     </div>
-                    ${br.condition ? `<span class="font-mono text-[10px] truncate max-w-[120px]" style="color: var(--muted);" title="${escapeHtml(br.condition)}">${escapeHtml(br.condition)}</span>` : ''}
+                    ${br.condition ? `<span class="font-mono text-[11px] truncate max-w-[180px]" style="color: var(--muted);" title="${escapeHtml(br.condition)}">${escapeHtml(br.condition)}</span>` : ''}
                   </div>
-                  <div class="space-y-1">${innerHtml}</div>
-                  <div class="flex items-center justify-end pt-0.5">
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium" style="background-color: var(--panel); color: var(--muted); border: 1px solid var(--line);">
-                      ${item.joinStepId ? `↳ Join: ${escapeHtml(item.joinStepName || item.joinStepId)}` : `↳ ${escapeHtml(br.exitTargetName || 'END')}`}
-                    </span>
+                  <div class="pl-3.5 space-y-1" style="border-left: 1px solid var(--line);">
+                    ${innerHtml}
+                    <div class="pt-0.5 text-[11px] font-mono" style="color: var(--muted);">
+                      ${item.joinStepId ? `→ ${escapeHtml(item.joinStepName || item.joinStepId)}` : `→ ${escapeHtml(br.exitTargetName || 'END')}`}
+                    </div>
                   </div>
                 </div>`;
             })
             .join('');
 
           html += `
-            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" class="rounded-[14px] p-3 space-y-2.5" style="background-color: var(--surface); border: 1.5px dashed var(--line);">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="px-2 py-0.5 rounded-full text-[11px] font-bold" style="background-color: var(--action-soft); color: var(--action);">${item.kind === 'parallel' ? '⑂ Parallel Fork' : '⑂ Conditional Fork'}</span>
-                  <span class="text-[11px] truncate" style="color: var(--muted);">from <strong style="color: var(--ink);">${escapeHtml(item.sourceStepName)}</strong> · ${item.branches.length} branches</span>
+            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" class="py-1.5 space-y-3">
+              <div class="space-y-2">
+                <div class="flex items-center gap-2.5">
+                  <div class="flex-1 h-px" style="background-color: var(--line);"></div>
+                  <span class="text-[11.5px] font-medium whitespace-nowrap" style="color: var(--muted);">
+                    ${item.kind === 'parallel' ? 'Parallel' : 'Conditional'} from <span style="color: var(--ink-secondary);">${escapeHtml(item.sourceStepName)}</span> · ${item.branches.length} branches
+                  </span>
+                  <div class="flex-1 h-px" style="background-color: var(--line);"></div>
+                </div>
+                <div class="flex items-center justify-center">
+                  <div role="tablist" aria-label="Branch filter" class="st-seg inline-flex flex-wrap">${tabsHtml}</div>
                 </div>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5">${tabsHtml}</div>
-              <div class="space-y-2.5">
+              <div class="space-y-4">
                 ${branchesHtml}
               </div>
             </div>`;
