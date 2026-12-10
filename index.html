@@ -1888,7 +1888,7 @@ steps:
         logs: [],
         varValues: {},
         abortRequested: false,
-        pendingHuman: null, // { stepId, gateId, message, resolve }
+        pendingHumans: new Map(), // stepId -> { stepId, gateId, message, resolve }
         pendingEscalation: null, // { stepId, edgeLabel, maxRetries, reason, resolve }
       },
       triggers: {
@@ -4410,7 +4410,7 @@ steps:
           const lastRes = state.runState.stepResults.get(step.id);
           const humanGateDef = verList.find((v) => v && v.type === 'human');
           const gateMsg =
-            (state.runState.pendingHuman?.stepId === step.id ? state.runState.pendingHuman?.message : '') ||
+            (state.runState.pendingHumans.get(step.id)?.message || '') ||
             lastRes?.waitingHuman?.message ||
             lastRes?.humanGate?.message ||
             humanGateDef?.message ||
@@ -11349,8 +11349,9 @@ steps:
         return;
       }
 
-      // 2. Check active Human Approval gate (either workflow pendingHuman or single-step waiting_human)
-      let waitingStepId = state.runState.pendingHuman?.stepId || null;
+      // 2. Check active Human Approval gate (either workflow pendingHumans or single-step waiting_human)
+      const firstPendingHuman = state.runState.pendingHumans.values().next().value || null;
+      let waitingStepId = firstPendingHuman?.stepId || null;
       if (!waitingStepId) {
         for (const [sid, st] of state.runState.stepStatus.entries()) {
           if (st === 'waiting_human') {
@@ -11370,8 +11371,9 @@ steps:
       const stepTitle = step?.name || waitingStepId;
       const lastRes = state.runState.stepResults.get(waitingStepId);
       const humanGateDef = (Array.isArray(step?.verification) ? step.verification : []).find((v) => v && v.type === 'human');
-      const gateId = state.runState.pendingHuman?.gateId || lastRes?.waitingHuman?.id || lastRes?.humanGate?.id || humanGateDef?.id || `${waitingStepId}_approval`;
-      const gateMsg = state.runState.pendingHuman?.message || lastRes?.waitingHuman?.message || lastRes?.humanGate?.message || humanGateDef?.message || 'Approve this step output?';
+      const pendingEntry = state.runState.pendingHumans.get(waitingStepId) || firstPendingHuman;
+      const gateId = pendingEntry?.gateId || lastRes?.waitingHuman?.id || lastRes?.humanGate?.id || humanGateDef?.id || `${waitingStepId}_approval`;
+      const gateMsg = pendingEntry?.message || lastRes?.waitingHuman?.message || lastRes?.humanGate?.message || humanGateDef?.message || 'Approve this step output?';
       const draftComment = state.runState.humanComments.get(waitingStepId) || '';
 
       const existingInput = banner.querySelector('#human-reject-comment-input');
@@ -11452,10 +11454,10 @@ steps:
 
     function resetWorkflowRun(silent = false) {
       state.runState.abortRequested = true;
-      if (state.runState.pendingHuman?.resolve) {
-        state.runState.pendingHuman.resolve({ outcome: 'abort' });
-        state.runState.pendingHuman = null;
+      for (const entry of state.runState.pendingHumans.values()) {
+        if (entry?.resolve) entry.resolve({ outcome: 'abort' });
       }
+      state.runState.pendingHumans.clear();
       if (state.runState.pendingEscalation?.resolve) {
         state.runState.pendingEscalation.resolve('abort');
         state.runState.pendingEscalation = null;
@@ -11760,8 +11762,9 @@ steps:
       const step = steps.find((s) => s && s.id === stepId);
       const lastRes = state.runState.stepResults.get(stepId);
       const humanGateDef = (Array.isArray(step?.verification) ? step.verification : []).find((v) => v && v.type === 'human');
+      const pendingEntry = state.runState.pendingHumans.get(stepId) || null;
       const gateId =
-        state.runState.pendingHuman?.gateId ||
+        pendingEntry?.gateId ||
         lastRes?.waitingHuman?.id ||
         lastRes?.humanGate?.id ||
         humanGateDef?.id ||
@@ -11794,14 +11797,14 @@ steps:
         }).catch(() => {});
       }
 
-      if (state.runState.pendingHuman && state.runState.pendingHuman.stepId === stepId) {
-        const resolver = state.runState.pendingHuman.resolve;
-        state.runState.pendingHuman = null;
-        state.runState.status = 'running';
+      if (pendingEntry) {
+        const resolver = pendingEntry.resolve;
+        state.runState.pendingHumans.delete(stepId);
+        state.runState.status = state.runState.pendingHumans.size > 0 ? 'paused' : 'running';
         refreshFlowCardsStatus();
         resolver({ outcome: passed ? 'passed' : 'failed', gateId, decision, comment });
       } else {
-        state.runState.status = 'done';
+        state.runState.status = state.runState.pendingHumans.size > 0 ? 'paused' : 'done';
         refreshFlowCardsStatus();
       }
     }
@@ -11814,7 +11817,7 @@ steps:
       const message = gateInfo?.message || humanGateDef?.message || 'Approve this step output?';
       state.runState.status = 'paused';
       return new Promise((resolve) => {
-        state.runState.pendingHuman = { stepId, gateId, message, resolve };
+        state.runState.pendingHumans.set(stepId, { stepId, gateId, message, resolve });
         refreshFlowCardsStatus();
       });
     }
@@ -11853,10 +11856,10 @@ steps:
     async function runFullWorkflow() {
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
         state.runState.abortRequested = true;
-        if (state.runState.pendingHuman?.resolve) {
-          state.runState.pendingHuman.resolve({ outcome: 'abort' });
-          state.runState.pendingHuman = null;
+        for (const entry of state.runState.pendingHumans.values()) {
+          if (entry?.resolve) entry.resolve({ outcome: 'abort' });
         }
+        state.runState.pendingHumans.clear();
         if (state.runState.pendingEscalation?.resolve) {
           state.runState.pendingEscalation.resolve('abort');
           state.runState.pendingEscalation = null;
@@ -11892,12 +11895,25 @@ steps:
         }
       };
 
-      const runBranch = async (startId, stopAtJoinIds = new Set()) => {
+      const runBranch = async (startId, stopAtJoinIds = new Set(), anyJoinFired = new Set()) => {
         let curId = startId;
+        let activeStopJoins = stopAtJoinIds;
         let safety = 0;
         while (curId && !TERMINAL_STATES.has(curId) && !state.runState.abortRequested && safety < 60) {
           safety += 1;
-          if (stopAtJoinIds.has(curId)) return curId;
+          if (activeStopJoins.has(curId)) {
+            const joinStep = stepMap.get(curId);
+            const joinMode = joinStep?.trigger?.join || 'all';
+            if (joinMode === 'any') {
+              if (anyJoinFired.has(curId)) return null;
+              anyJoinFired.add(curId);
+              appendRunLog('info', curId, `Parallel join (any) triggered at "${joinStep?.name || curId}"`);
+              activeStopJoins = new Set();
+            } else {
+              appendRunLog('info', curId, `Waiting for join (all) at "${joinStep?.name || curId}"…`);
+              return curId;
+            }
+          }
           const step = stepMap.get(curId);
           if (!step) break;
 
@@ -11956,14 +11972,25 @@ steps:
             if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
               const targets = edge.parallel.filter((id) => stepMap.has(id));
               appendRunLog('info', curId, `Forking parallel branches: ${targets.join(', ')}`);
+              const reachCounts = new Map();
+              targets.forEach((tid) => {
+                const reach = collectDownstreamSteps(state.currentWorkflow, tid);
+                reach.forEach((id) => reachCounts.set(id, (reachCounts.get(id) || 0) + 1));
+              });
               const joinCandidates = new Set(
-                steps
-                  .filter((s) => Array.isArray(s.trigger?.from) && s.trigger.from.length >= 2)
-                  .map((s) => s.id)
+                Array.from(reachCounts.entries())
+                  .filter(([, count]) => count >= 2)
+                  .map(([id]) => id)
               );
-              const branchEnds = await Promise.all(targets.map((tid) => runBranch(tid, joinCandidates)));
+              const localAnyFired = new Set();
+              const branchEnds = await Promise.all(targets.map((tid) => runBranch(tid, joinCandidates, localAnyFired)));
               if (state.runState.abortRequested) return null;
+              const failedEnd = branchEnds.find((id) => id === 'ABORT' || id === 'HUMAN_ESCALATION');
+              if (failedEnd) return failedEnd;
               const nextJoin = branchEnds.find((id) => id && stepMap.has(id));
+              if (nextJoin) {
+                appendRunLog('info', nextJoin, `Parallel join (all) converged → "${stepMap.get(nextJoin)?.name || nextJoin}"`);
+              }
               curId = nextJoin || null;
               continue;
             }
