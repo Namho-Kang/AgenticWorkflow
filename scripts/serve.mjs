@@ -11,6 +11,7 @@
  *   npm start
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -19,6 +20,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
 import { SPEC_VERSION } from './spec-version.mjs';
+import {
+  discoverTriggerableWorkflows,
+  executeWorkflowHeadless,
+  normalizeWebhookPath,
+  startTriggerScheduler,
+} from './workflow-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,12 +50,18 @@ function parseArgs(argv) {
     host: process.env.HOST || '0.0.0.0',
     port: parseInt(process.env.PORT || '9090', 10),
     detect: true,
+    scheduler: true,
+    workflowsDirs: [],
+    mode: process.env.AWF_TRIGGER_MODE === 'live' ? 'live' : 'dry-run',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--host' && argv[i + 1]) args.host = argv[++i];
     else if (a === '--port' && argv[i + 1]) args.port = parseInt(argv[++i], 10);
     else if (a === '--no-detect') args.detect = false;
+    else if (a === '--no-scheduler') args.scheduler = false;
+    else if (a === '--workflows-dir' && argv[i + 1]) args.workflowsDirs.push(path.resolve(argv[++i]));
+    else if (a === '--mode' && argv[i + 1]) args.mode = argv[++i] === 'live' ? 'live' : 'dry-run';
   }
   return args;
 }
@@ -210,8 +223,8 @@ async function handleRunStepApi(req, res) {
     const startedAt = Date.now();
     const logs = [];
 
-    const runId = String(body.runId || 'studio');
-    const workflowId = String(body.workflowMeta?.id || '');
+    const runId = String(payload.runId || 'studio');
+    const workflowId = String(payload.workflowMeta?.id || payload.workflowId || '');
     emitProtocolEvent({
       runId,
       workflowId,
@@ -220,7 +233,9 @@ async function handleRunStepApi(req, res) {
       payload: { mode, agent: step.executor?.agent || 'orchestrator', model: step.executor?.model || 'orchestrator' },
     });
 
-    const resolvedPrompt = substituteVars(step.instructions || '', vars);
+    const baseInstructions = substituteVars(step.instructions || '', vars);
+    const customInstructions = step.custom_instructions ? substituteVars(step.custom_instructions, vars) : '';
+    const resolvedPrompt = [baseInstructions, customInstructions].filter((s) => s && s.trim()).join('\n\n');
     const inputs = Array.isArray(step.inputs) ? step.inputs : [];
     const outputs = Array.isArray(step.outputs) ? step.outputs : [];
     const gates = Array.isArray(step.verification) ? step.verification : [];
@@ -235,7 +250,8 @@ async function handleRunStepApi(req, res) {
       .filter((i) => i && i.name && i.required !== false)
       .map((inp) => {
         const fname = substituteVars(inp.name, vars);
-        const target = inp.path ? path.resolve(substituteVars(inp.path, vars)) : path.join(inp.dir ? path.resolve(inp.dir) : cwd, fname);
+        const inpDir = inp.dir ? path.resolve(cwd, substituteVars(inp.dir, vars)) : cwd;
+        const target = inp.path ? path.resolve(cwd, substituteVars(inp.path, vars)) : path.join(inpDir, fname);
         const exists = fs.existsSync(target);
         logs.push(`  Input ${fname}: ${exists ? 'FOUND' : 'not on disk yet'} (${target})`);
         return { name: fname, path: target, exists };
@@ -248,16 +264,17 @@ async function handleRunStepApi(req, res) {
 
     // Stage 2 Herdr Live Bridge: if mode === 'live' and a Herdr server is running,
     // execute the step's real AI agent inside an isolated Herdr pane first!
-    if (mode === 'live' && body.useHerdr !== false) {
-      const hStatus = getHerdrStatus({ session: body.herdrSession || null });
+    if (mode === 'live' && payload.useHerdr !== false) {
+      const hStatus = getHerdrStatus({ session: payload.herdrSession || null });
       if (hStatus.running) {
         herdrResult = runStepInHerdr({
           step,
           cwd,
           resolvedPrompt,
-          runtimeId: body.runtimeId || 'portable',
-          session: body.herdrSession || null,
-          workspaceId: body.herdrWorkspaceId || null,
+          runtimeId: payload.runtimeId || 'portable',
+          workflowId,
+          session: payload.herdrSession || null,
+          workspaceId: payload.herdrWorkspaceId || null,
           onLog: (msg) => {
             logs.push(msg);
             emitProtocolEvent({ runId, workflowId, stepId: step.id, type: 'step.log', payload: { level: 'info', message: msg } });
@@ -277,18 +294,19 @@ async function handleRunStepApi(req, res) {
     for (const v of gates) {
       if (!v) continue;
       if (v.type === 'deterministic' && v.command) {
+        const cmd = substituteVars(v.command, vars);
+        const expected = v.expectExitCode !== undefined && v.expectExitCode !== null ? Number(v.expectExitCode) : 0;
         if (mode === 'live') {
-          logs.push(`  Running shell gate: $ ${v.command}`);
-          const run = spawnSync(v.command, { cwd, shell: true, encoding: 'utf8', timeout: 60000 });
-          const expected = v.expectExitCode ?? 0;
-          const ok = run.status === expected;
-          gateResults.push({ id: v.id, type: 'deterministic', ok, exitCode: run.status, stdout: (run.stdout || '').slice(0, 2000), stderr: (run.stderr || '').slice(0, 2000) });
+          logs.push(`  Running shell gate: $ ${cmd}`);
+          const run = spawnSync(cmd, { cwd, shell: true, encoding: 'utf8', timeout: 60000 });
+          const ok = !run.error && run.status === expected;
+          gateResults.push({ id: v.id, type: 'deterministic', ok, exitCode: run.status, expectedExitCode: expected, stdout: (run.stdout || '').slice(0, 2000), stderr: (run.stderr || '').slice(0, 2000) });
           logs.push(`  Exit code: ${run.status} (expected ${expected}) → ${ok ? 'PASS' : 'FAIL'}`);
           if (run.stderr && !ok) logs.push(`  stderr: ${run.stderr.trim().slice(0, 400)}`);
           if (!ok) gateFailed = true;
         } else {
-          logs.push(`  [Dry-run] Shell gate skipped: $ ${v.command} (expect exit ${v.expectExitCode ?? 0})`);
-          gateResults.push({ id: v.id, type: 'deterministic', ok: true, simulated: true });
+          logs.push(`  [Dry-run] Shell gate skipped: $ ${cmd} (expect exit ${expected})`);
+          gateResults.push({ id: v.id, type: 'deterministic', ok: true, expectedExitCode: expected, simulated: true });
         }
       } else if (v.type === 'judge') {
         logs.push(`  [${mode === 'live' ? 'Review' : 'Dry-run'}] AI Review gate: ${v.rubric || v.rule || 'criteria'}`);
@@ -304,7 +322,8 @@ async function handleRunStepApi(req, res) {
       .filter((o) => o && o.name)
       .map((out) => {
         const fname = substituteVars(out.name, vars);
-        const target = path.join(out.dir ? path.resolve(out.dir) : cwd, fname);
+        const outDir = out.dir ? path.resolve(cwd, substituteVars(out.dir, vars)) : cwd;
+        const target = out.path ? path.resolve(cwd, substituteVars(out.path, vars)) : path.join(outDir, fname);
         const exists = fs.existsSync(target);
         logs.push(`  Output ${fname}: ${exists ? 'EXISTS' : 'expected'} (${target})`);
         return { name: fname, path: target, exists };
@@ -493,6 +512,283 @@ async function handleRunDecisionApi(runId, rawUrl, req, res) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Triggers Scheduler, On-Demand Workflow Run & Dynamic Webhook Listener
+// ---------------------------------------------------------------------------
+
+const workflowScanDirs = [
+  ...new Set([
+    path.join(ROOT, '.agenticWorkflows'),
+    path.join(ROOT, 'local-workflows'),
+    ...args.workflowsDirs,
+  ]),
+];
+
+const recentRuns = [];
+
+function recordRecentRun(entry) {
+  recentRuns.unshift(entry);
+  if (recentRuns.length > 50) recentRuns.length = 50;
+}
+
+function forwardProtocolEvent(envelope) {
+  if (!envelope || !envelope.type) return;
+  emitProtocolEvent({
+    runId: envelope.runId || 'studio',
+    workflowId: envelope.workflowId || '',
+    stepId: envelope.stepId,
+    type: envelope.type,
+    payload: envelope.payload || {},
+  });
+}
+
+let triggerScheduler = null;
+if (args.scheduler) {
+  triggerScheduler = startTriggerScheduler({
+    dirs: workflowScanDirs,
+    mode: args.mode,
+    cwd: ROOT,
+    onEvent: forwardProtocolEvent,
+    onRunStart: (rec) => {
+      recordRecentRun(rec);
+      console.log(`[scheduler] Fired "${rec.workflowId}" (runId=${rec.runId}, cron="${rec.cron}"${rec.timezone ? `, tz=${rec.timezone}` : ''})`);
+    },
+  });
+}
+
+function resolveWorkflowById(id) {
+  const cleanId = String(id || '').replace(/^local:/, '').trim();
+  const discovered = discoverTriggerableWorkflows(workflowScanDirs);
+  let match = discovered.workflows.find((w) => w.id === cleanId || w.id === id);
+  if (match) return match;
+
+  // Fallback to examples/workflow.yaml if explicitly requested by its workflow ID
+  const exPath = path.join(ROOT, 'examples', 'workflow.yaml');
+  if (fs.existsSync(exPath)) {
+    const exDisc = discoverTriggerableWorkflows([exPath]);
+    match = exDisc.workflows.find((w) => w.id === cleanId || w.id === id);
+    if (match) return match;
+  }
+  return null;
+}
+
+function launchWorkflowAsync({
+  workflow,
+  triggerType,
+  mode,
+  variables = {},
+  payload = {},
+  runtimeId = null,
+  cwd = ROOT,
+  startStepId = null,
+  useHerdr = true,
+}) {
+  const runId = `${triggerType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const record = {
+    runId,
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    stepId: startStepId || workflow.doc?.steps?.[0]?.id || null,
+    trigger: triggerType,
+    mode,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    status: 'running',
+    ok: null,
+    error: null,
+  };
+  recordRecentRun(record);
+
+  executeWorkflowHeadless(workflow.filePath, {
+    mode,
+    variables,
+    payload,
+    runtimeId,
+    cwd,
+    useHerdr,
+    runId,
+    startStepId,
+    onEvent: forwardProtocolEvent,
+  })
+    .then((result) => {
+      record.finishedAt = new Date().toISOString();
+      record.status = result.status;
+      record.ok = result.ok;
+      record.error = result.error || null;
+      record.durationMs = result.durationMs;
+    })
+    .catch((err) => {
+      record.finishedAt = new Date().toISOString();
+      record.status = 'failed';
+      record.ok = false;
+      record.error = err.message;
+    });
+
+  return { runId, record };
+}
+
+function handleTriggersApi(res) {
+  const discovered = discoverTriggerableWorkflows(workflowScanDirs);
+  sendJson(res, 200, {
+    schedulerEnabled: Boolean(triggerScheduler),
+    mode: args.mode,
+    schedules: discovered.schedules,
+    webhooks: discovered.webhooks,
+    recentRuns: recentRuns.slice(0, 50),
+  });
+}
+
+async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+  const workflow = resolveWorkflowById(workflowIdParam);
+  if (!workflow) {
+    sendJson(res, 404, { ok: false, error: `Workflow not found: ${workflowIdParam}` });
+    return;
+  }
+  try {
+    const raw = await readRequestBody(req);
+    const body = raw ? JSON.parse(raw) : {};
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const requestedMode = body.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
+    const mode = requestedMode === 'live' ? 'live' : requestedMode === 'dry-run' ? 'dry-run' : args.mode;
+    const variables = body.variables && typeof body.variables === 'object' ? body.variables : {};
+    const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
+    const runtimeId = body.runtimeId || null;
+    const cwd = body.workingDir ? path.resolve(body.workingDir) : ROOT;
+
+    const { runId } = launchWorkflowAsync({
+      workflow,
+      triggerType: 'api',
+      mode,
+      variables,
+      payload,
+      runtimeId,
+      cwd,
+      startStepId: body.startStepId || null,
+      useHerdr: body.useHerdr !== false,
+    });
+
+    sendJson(res, 202, {
+      ok: true,
+      runId,
+      workflowId: workflow.id,
+      mode,
+    });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+}
+
+function matchesWebhookEvent(expectedEvent, reqHeaders, body) {
+  if (!expectedEvent) return { matched: true, incoming: null };
+
+  const headerEvent =
+    reqHeaders['x-workflow-event'] ||
+    reqHeaders['x-webhook-event'] ||
+    reqHeaders['x-event-type'] ||
+    reqHeaders['x-github-event'] ||
+    null;
+  const bodyEvent = typeof body?.event === 'string' ? body.event : null;
+  const incoming = String(bodyEvent || headerEvent || '').trim();
+
+  // If caller did not provide an explicit event header/field, allow match
+  if (!incoming) return { matched: true, incoming: null };
+
+  const exp = String(expectedEvent).trim().toLowerCase();
+  const inc = incoming.toLowerCase();
+  if (inc === exp) return { matched: true, incoming };
+
+  // Support GitHub style X-GitHub-Event + body.action (e.g. pull_request + opened -> github.pull_request.opened)
+  const action = typeof body?.action === 'string' ? body.action.trim().toLowerCase() : '';
+  if (action) {
+    if (`${inc}.${action}` === exp || `github.${inc}.${action}` === exp) {
+      return { matched: true, incoming: `${incoming}.${body.action}` };
+    }
+  }
+  if (`github.${inc}` === exp) return { matched: true, incoming };
+
+  return { matched: false, incoming };
+}
+
+async function handleWebhookRequest(candidates, rawUrl, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+
+  let body = {};
+  try {
+    const raw = await readRequestBody(req);
+    if (raw && raw.trim()) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = { raw };
+      }
+    }
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+    return;
+  }
+
+  // Pick candidate matching optional event header/body
+  let matchedHook = null;
+  let lastMismatch = null;
+  for (const hook of candidates) {
+    const check = matchesWebhookEvent(hook.event, req.headers, body);
+    if (check.matched) {
+      matchedHook = hook;
+      break;
+    }
+    lastMismatch = { expected: hook.event, received: check.incoming };
+  }
+
+  if (!matchedHook) {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'Webhook event mismatch',
+      expected: lastMismatch?.expected || null,
+      received: lastMismatch?.received || null,
+    });
+    return;
+  }
+
+  const workflow = resolveWorkflowById(matchedHook.workflowId);
+  if (!workflow) {
+    sendJson(res, 404, { ok: false, error: `Workflow not found for webhook: ${matchedHook.workflowId}` });
+    return;
+  }
+
+  const parsedUrl = new URL(rawUrl, 'http://localhost');
+  const requestedMode = body?.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
+  const mode = requestedMode === 'live' ? 'live' : requestedMode === 'dry-run' ? 'dry-run' : args.mode;
+  const variables = body?.variables && typeof body.variables === 'object' ? body.variables : {};
+
+  const { runId } = launchWorkflowAsync({
+    workflow,
+    triggerType: 'webhook',
+    mode,
+    variables,
+    payload: body,
+    runtimeId: body?.runtimeId || null,
+    cwd: ROOT,
+    startStepId: matchedHook.stepId || null,
+    useHerdr: body?.useHerdr !== false,
+  });
+
+  sendJson(res, 202, {
+    ok: true,
+    runId,
+    workflowId: workflow.id,
+    stepId: matchedHook.stepId || null,
+    trigger: 'webhook',
+    mode,
+  });
+}
+
 const server = http.createServer((req, res) => {
   const rawUrl = req.url || '/';
   const urlPath = decodeURIComponent(rawUrl.split('?')[0]);
@@ -501,6 +797,32 @@ const server = http.createServer((req, res) => {
     const parsed = new URL(rawUrl, 'http://localhost');
     const session = parsed.searchParams.get('session') || null;
     sendJson(res, 200, getHerdrStatus({ session }));
+    return;
+  }
+  if (urlPath === '/api/triggers') {
+    handleTriggersApi(res);
+    return;
+  }
+  const workflowRunMatch = urlPath.match(/^\/api\/workflows\/([^/]+)\/run$/);
+  if (workflowRunMatch) {
+    handleWorkflowRunApi(workflowRunMatch[1], rawUrl, req, res);
+    return;
+  }
+  const apiWebhookMatch = urlPath.match(/^\/api\/webhooks\/([^/]+)$/);
+  if (apiWebhookMatch) {
+    const wfId = apiWebhookMatch[1];
+    const discovered = discoverTriggerableWorkflows(workflowScanDirs);
+    const matchingHooks = discovered.webhooks.filter((w) => w.workflowId === wfId);
+    if (matchingHooks.length > 0) {
+      handleWebhookRequest(matchingHooks, rawUrl, req, res);
+      return;
+    }
+    const wf = resolveWorkflowById(wfId);
+    if (wf) {
+      handleWebhookRequest([{ workflowId: wf.id, stepId: wf.doc?.steps?.[0]?.id || null, event: null }], rawUrl, req, res);
+      return;
+    }
+    sendJson(res, 404, { ok: false, error: `Webhook workflow not found: ${wfId}` });
     return;
   }
   if (urlPath === '/api/events') {
@@ -528,6 +850,17 @@ const server = http.createServer((req, res) => {
   if (urlPath === '/api/run-step') {
     handleRunStepApi(req, res);
     return;
+  }
+
+  // Dynamic webhook listener: match POST against any discovered workflow trigger.path
+  if (req.method === 'POST') {
+    const normReqPath = normalizeWebhookPath(urlPath);
+    const discovered = discoverTriggerableWorkflows(workflowScanDirs);
+    const matchedHooks = discovered.webhooks.filter((w) => normalizeWebhookPath(w.path) === normReqPath);
+    if (matchedHooks.length > 0) {
+      handleWebhookRequest(matchedHooks, rawUrl, req, res);
+      return;
+    }
   }
 
   const relPath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
@@ -568,5 +901,23 @@ server.listen(args.port, args.host, () => {
   for (const ip of lanIps) {
     console.log(`  LAN   : http://${ip}:${args.port}`);
   }
+  if (triggerScheduler) {
+    const scheds = triggerScheduler.getSchedules();
+    const hooks = triggerScheduler.getWebhooks();
+    console.log(`  Triggers: scheduler=on (mode=${args.mode}), ${scheds.length} schedule(s), ${hooks.length} webhook(s)`);
+  } else {
+    console.log(`  Triggers: scheduler=off`);
+  }
   console.log(`\nReady for Nginx Proxy Manager (Forward Hostname/IP: ${lanIps[0] || '127.0.0.1'}, Port: ${args.port}).`);
 });
+
+server.on('close', () => {
+  if (triggerScheduler) triggerScheduler.stop();
+});
+
+const shutdownServer = () => {
+  if (triggerScheduler) triggerScheduler.stop();
+  server.close(() => process.exit(0));
+};
+process.on('SIGINT', shutdownServer);
+process.on('SIGTERM', shutdownServer);

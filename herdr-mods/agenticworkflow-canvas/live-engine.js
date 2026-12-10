@@ -1,0 +1,2015 @@
+/**
+ * AgenticWorkflow Live Execution Engine (Pure ESM, Zero Imports)
+ *
+ * Shared pure-JavaScript workflow execution primitives imported by BOTH:
+ *   - Herdr Desktop App GPUI JS engine (browser/embedded JS runtime, zero Node built-ins)
+ *   - Node.js CLI / headless runner (scripts/workflow-runner.mjs, scripts/test-live-engine.mjs)
+ *
+ * All filesystem / I/O operations are injected via callbacks:
+ *   readFile(absPath) -> Promise<string | null>
+ *   listMatches?(dir, pattern) -> Promise<string[]>
+ */
+
+const DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MAX_SNIPPET_CHARS = 2000;
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+function stripExtension(name) {
+  if (!name || typeof name !== "string") return "";
+  const base = getBaseName(name);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function getBaseName(p) {
+  if (!p || typeof p !== "string") return "";
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function getDirName(p) {
+  if (!p || typeof p !== "string") return ".";
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  if (idx < 0) return ".";
+  if (idx === 0) return "/";
+  return clean.slice(0, idx);
+}
+
+function truncateSnippet(text, maxChars = MAX_SNIPPET_CHARS) {
+  if (typeof text !== "string") return "";
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars)}\n... (truncated)`;
+}
+
+function stripAnsi(text) {
+  if (typeof text !== "string") return "";
+  // Strip CSI and OSC escape sequences from terminal buffers
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
+function normalizeHeadingKey(s) {
+  return String(s || "")
+    .replace(/^#+\s*/, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function slugifyId(s, fallback) {
+  const slug = String(s || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || fallback;
+}
+
+function buildEffectiveCtx(doc, varValues = {}, extraCtx = {}) {
+  const merged = { ...(extraCtx || {}) };
+  if (doc?.workspace) {
+    merged.workspace = { ...doc.workspace, ...(merged.workspace || {}) };
+  }
+  if (!merged.vars) {
+    merged.vars = { ...(varValues || {}) };
+  } else {
+    merged.vars = { ...(varValues || {}), ...merged.vars };
+  }
+  return merged;
+}
+
+function lookupRaw(container, key) {
+  if (container == null) return { found: false, value: undefined };
+  if (container instanceof Map) {
+    if (container.has(key)) return { found: true, value: container.get(key) };
+    return { found: false, value: undefined };
+  }
+  if (typeof container === "object" && Object.prototype.hasOwnProperty.call(container, key)) {
+    return { found: true, value: container[key] };
+  }
+  return { found: false, value: undefined };
+}
+
+function lookupStemInContainer(container, stem) {
+  if (container == null) return { found: false, value: undefined };
+  const keys = container instanceof Map
+    ? Array.from(container.keys())
+    : typeof container === "object"
+    ? Object.keys(container)
+    : [];
+
+  // Prefer .json match when multiple files share a stem
+  let fallbackKey = null;
+  for (const k of keys) {
+    if (stripExtension(k) === stem) {
+      if (k.toLowerCase().endsWith(".json")) {
+        const val = container instanceof Map ? container.get(k) : container[k];
+        return { found: true, value: val };
+      }
+      if (fallbackKey === null) fallbackKey = k;
+    }
+  }
+  if (fallbackKey !== null) {
+    const val = container instanceof Map ? container.get(fallbackKey) : container[fallbackKey];
+    return { found: true, value: val };
+  }
+  return { found: false, value: undefined };
+}
+
+function resolveDottedSegments(root, segments) {
+  let cur = root;
+  let i = 0;
+  while (i < segments.length) {
+    if (cur == null) return undefined;
+    const seg = segments[i];
+
+    // If current value is a raw string (e.g. markdown/text output), extract key:value fields
+    if (typeof cur === "string") {
+      const fields = extractTextFields(cur);
+      const exact = lookupRaw(fields, seg);
+      if (exact.found) {
+        cur = exact.value;
+        i += 1;
+        continue;
+      }
+      const lower = lookupRaw(fields, String(seg).toLowerCase());
+      if (lower.found) {
+        cur = lower.value;
+        i += 1;
+        continue;
+      }
+      return undefined;
+    }
+
+    // Try greedy multi-segment filename match first when next segment looks like an extension
+    // e.g. ["design_meta", "json"] -> key "design_meta.json"
+    if (i + 1 < segments.length) {
+      const joined2 = `${seg}.${segments[i + 1]}`;
+      const hit2 = lookupRaw(cur, joined2);
+      if (hit2.found) {
+        cur = hit2.value;
+        i += 2;
+        continue;
+      }
+    }
+
+    // Direct property / Map key lookup
+    const hit = lookupRaw(cur, seg);
+    if (hit.found) {
+      cur = hit.value;
+      i += 1;
+      continue;
+    }
+
+    // Support loadStepOutputsContext shape ({ byName, byStem, missingRequired })
+    if (typeof cur === "object" && !(cur instanceof Map) && (cur.byName || cur.byStem)) {
+      if (i + 1 < segments.length) {
+        const joined2 = `${seg}.${segments[i + 1]}`;
+        const hitName2 = lookupRaw(cur.byName, joined2);
+        if (hitName2.found) {
+          cur = hitName2.value;
+          i += 2;
+          continue;
+        }
+      }
+      const hitStem = lookupRaw(cur.byStem, seg);
+      if (hitStem.found) {
+        cur = hitStem.value;
+        i += 1;
+        continue;
+      }
+      const hitName = lookupRaw(cur.byName, seg);
+      if (hitName.found) {
+        cur = hitName.value;
+        i += 1;
+        continue;
+      }
+    }
+
+    // Stem fallback (e.g. outputs.design_meta -> outputs["design_meta.json"])
+    const stemHit = lookupStemInContainer(cur, seg);
+    if (stemHit.found) {
+      cur = stemHit.value;
+      i += 1;
+      continue;
+    }
+
+    // Case-insensitive fallback on plain objects
+    if (typeof cur === "object" && !(cur instanceof Map) && !Array.isArray(cur)) {
+      const lowerSeg = String(seg).toLowerCase();
+      const matchedKey = Object.keys(cur).find((k) => k.toLowerCase() === lowerSeg);
+      if (matchedKey !== undefined) {
+        cur = cur[matchedKey];
+        i += 1;
+        continue;
+      }
+    }
+
+    // Array numeric index
+    if (Array.isArray(cur) && /^\d+$/.test(String(seg))) {
+      cur = cur[Number(seg)];
+      i += 1;
+      continue;
+    }
+
+    return undefined;
+  }
+  return cur;
+}
+
+function parseScalarValue(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+  ) {
+    return s.slice(1, -1);
+  }
+  // Strip wrapping markdown bold/code markers
+  const cleaned = s.replace(/^\*\*(.*)\*\*$/, "$1").replace(/^`(.*)`$/, "$1").trim();
+  if (cleaned === "true") return true;
+  if (cleaned === "false") return false;
+  if (cleaned === "null") return null;
+  if (/^-?\d+(\.\d+)?$/.test(cleaned)) return Number(cleaned);
+  return cleaned;
+}
+
+/**
+ * Extracts simple `key: value` fields and `PASS`/`FAIL` status markers from
+ * Markdown or plain-text artifacts so condition expressions like
+ * `outputs.review_doc.status == 'PASS'` work seamlessly on non-JSON outputs.
+ */
+export function extractTextFields(text) {
+  const fields = {};
+  if (typeof text !== "string" || !text.trim()) return fields;
+
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Match markdown list / bold / heading / plain key: value
+    const kv = line.match(
+      /^(?:[-*+>]\s+)?(?:#+\s+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9 _-]{0,48})(?:\*\*|__)?\s*:\s*(.+)$/
+    );
+    if (kv) {
+      const rawKey = kv[1].trim();
+      const normKey = rawKey.toLowerCase().replace(/[\s-]+/g, "_");
+      const val = parseScalarValue(kv[2]);
+      if (normKey && val !== "") {
+        fields[normKey] = val;
+        if (rawKey !== normKey) fields[rawKey.toLowerCase()] = val;
+      }
+    }
+  }
+
+  // Mirror verdict -> status if status is absent
+  if (fields.status === undefined && fields.verdict !== undefined) {
+    fields.status = fields.verdict;
+  }
+
+  // Fallback scan for explicit PASS/FAIL verdict lines if status still absent
+  if (fields.status === undefined) {
+    const verdictMatch = text.match(/\b(?:VERDICT|STATUS|RESULT)\s*[:=-]\s*(?:\*\*)?(PASS|FAIL)(?:\*\*)?\b/i);
+    if (verdictMatch) {
+      fields.status = verdictMatch[1].toUpperCase();
+    } else {
+      const standalone = text.match(/^\s*(?:#+\s*)?(?:\*\*)?(PASS|FAIL)(?:\*\*)?\s*$/im);
+      if (standalone) {
+        fields.status = standalone[1].toUpperCase();
+      }
+    }
+  }
+
+  return fields;
+}
+
+// ---------------------------------------------------------------------------
+// 1. substituteVars
+// ---------------------------------------------------------------------------
+
+/**
+ * Replaces `{var}` placeholders from `varValues` and `${{ ... }}` template
+ * expressions (`workspace.artifactRoot`, `trigger.payload.<k>`, `run.id`,
+ * `steps.<id>.outputs.<name>`, etc.) from `extraCtx`. Runs up to 4 passes
+ * so nested expressions like `${{ workspace.artifactRoot }}/design.md` where
+ * `artifactRoot` contains `${{ run.id }}` resolve completely.
+ */
+export function substituteVars(str, varValues = {}, extraCtx = {}) {
+  if (str == null || typeof str !== "string") return "";
+  const vars = varValues && typeof varValues === "object" ? varValues : {};
+  const ctx = extraCtx && typeof extraCtx === "object" ? extraCtx : {};
+
+  let out = str;
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    const next = out.replace(/\$\{\{\s*([^}]+?)\s*\}\}|\{([a-zA-Z0-9_.-]+)\}/g, (full, exprPath, varKey) => {
+      if (exprPath !== undefined) {
+        const trimmed = exprPath.trim();
+        const segs = trimmed.split(".").filter(Boolean);
+        let val = resolveDottedSegments(ctx, segs);
+        if (val === undefined && ctx.doc) {
+          val = resolveDottedSegments(ctx.doc, segs);
+        }
+        if (val === undefined) {
+          val = resolveDottedSegments(vars, segs);
+        }
+        if (val !== undefined && val !== null) {
+          const replacement = typeof val === "object" ? JSON.stringify(val) : String(val);
+          if (replacement !== full) changed = true;
+          return replacement;
+        }
+        return full;
+      }
+
+      if (varKey !== undefined) {
+        let val = vars[varKey];
+        if ((val === undefined || val === "") && ctx.vars && typeof ctx.vars === "object") {
+          val = ctx.vars[varKey];
+        }
+        if (val === undefined && varKey.includes(".")) {
+          val = resolveDottedSegments(vars, varKey.split("."));
+        }
+        if (val !== undefined && val !== null && val !== "") {
+          const replacement = String(val);
+          if (replacement !== full) changed = true;
+          return replacement;
+        }
+        return full;
+      }
+      return full;
+    });
+    out = next;
+    if (!changed) break;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2. joinPath
+// ---------------------------------------------------------------------------
+
+function normalizePosixPath(raw) {
+  if (!raw || typeof raw !== "string") return ".";
+  const isAbs = raw.startsWith("/");
+  const parts = raw.split("/");
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push("..");
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  if (isAbs) {
+    return "/" + stack.join("/");
+  }
+  return stack.length > 0 ? stack.join("/") : ".";
+}
+
+/**
+ * Pure-JS POSIX path join (handles absolute paths, trailing slashes, `./`, `..`).
+ */
+export function joinPath(base, rel) {
+  const b = typeof base === "string" ? base.trim() : "";
+  const r = typeof rel === "string" ? rel.trim() : "";
+
+  if (!r) return b ? normalizePosixPath(b) : ".";
+  if (r.startsWith("/") || r.startsWith("~/") || /^[a-zA-Z]:[\\/]/.test(r)) {
+    return normalizePosixPath(r);
+  }
+  if (!b || b === "." || b === "./") {
+    return normalizePosixPath(r);
+  }
+  const combined = `${b.replace(/\/+$/, "")}/${r.replace(/^\/+/, "")}`;
+  return normalizePosixPath(combined);
+}
+
+// ---------------------------------------------------------------------------
+// 3. resolveArtifactPath
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolves an input or output artifact specification to a concrete path.
+ * Handles both string paths and `{ name, dir, path }` objects:
+ * - Uses substituted `artifact.path` when present.
+ * - Otherwise joins substituted `artifact.dir || cwd` with substituted `artifact.name`.
+ * - Never drops `name` when `path` is absent.
+ */
+export function resolveArtifactPath(artifact, cwd = ".", varValues = {}, extraCtx = {}) {
+  if (!artifact) return "";
+  if (typeof artifact === "string") {
+    const sub = substituteVars(artifact, varValues, extraCtx).trim();
+    return sub ? joinPath(cwd || ".", sub) : "";
+  }
+  if (typeof artifact !== "object") return "";
+
+  if (typeof artifact.path === "string" && artifact.path.trim() !== "") {
+    const subPath = substituteVars(artifact.path, varValues, extraCtx).trim();
+    return subPath ? joinPath(cwd || ".", subPath) : "";
+  }
+
+  const name = typeof artifact.name === "string"
+    ? substituteVars(artifact.name, varValues, extraCtx).trim()
+    : "";
+  const dirRaw = typeof artifact.dir === "string" && artifact.dir.trim() !== ""
+    ? substituteVars(artifact.dir, varValues, extraCtx).trim()
+    : "";
+
+  const baseDir = dirRaw ? joinPath(cwd || ".", dirRaw) : (cwd || ".");
+  if (!name) return baseDir;
+  return joinPath(baseDir, name);
+}
+
+// ---------------------------------------------------------------------------
+// 4. buildStepPrompt
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds the complete agent prompt for a workflow step, including:
+ * - Header (`[AgenticWorkflow: ... | Step: ...]` + optional `[Item i/n: ...]`)
+ * - Retry context (`attempt/max`, `fromStep`, `reason`, `humanComment`, `injectedFiles`, `step.retry_instruction`)
+ * - `step.instructions` and `step.custom_instructions` (substituted)
+ * - `inputs` via `resolveArtifactPath` (required vs optional)
+ * - `outputs` via `resolveArtifactPath` (noting `mode: "update"`)
+ * - `verification` criteria (`deterministic` commands + `expectExitCode`, `judge` `rule`/`rubric`)
+ */
+export function buildStepPrompt(
+  step,
+  doc,
+  varValues = {},
+  {
+    cwd = ".",
+    retryContext = null,
+    injectedFiles = [],
+    extraCtx = {},
+    forEachItem = null,
+  } = {}
+) {
+  const effCtx = buildEffectiveCtx(doc, varValues, extraCtx);
+  const sub = (s) => substituteVars(s, varValues, effCtx);
+  const wfName = doc?.metadata?.name || doc?.metadata?.id || "Workflow";
+  const stepLabel = step?.name || step?.id || "Step";
+
+  const lines = [
+    `[AgenticWorkflow: ${wfName} | Step: ${stepLabel} (${step?.id || ""})]`,
+  ];
+
+  if (forEachItem != null) {
+    if (typeof forEachItem === "string") {
+      lines.push(`[Item 1/1: ${forEachItem}]`);
+    } else {
+      const pos =
+        forEachItem.i != null
+          ? forEachItem.i
+          : forEachItem.position != null
+          ? forEachItem.position
+          : typeof forEachItem.index === "number"
+          ? forEachItem.index + 1
+          : 1;
+      const total = forEachItem.total ?? forEachItem.n ?? "?";
+      const label = forEachItem.label || forEachItem.id || JSON.stringify(forEachItem.raw ?? forEachItem);
+      lines.push(`[Item ${pos}/${total}: ${label}]`);
+    }
+  }
+  lines.push("");
+
+  // Optional for_each item detail block
+  if (forEachItem && typeof forEachItem === "object") {
+    const rawDetail = forEachItem.raw;
+    if (rawDetail !== undefined && rawDetail !== null) {
+      const detailStr =
+        typeof rawDetail === "string"
+          ? rawDetail.trim()
+          : JSON.stringify(rawDetail, null, 2);
+      if (detailStr && detailStr !== forEachItem.label) {
+        lines.push("Work Item:");
+        lines.push(sub(detailStr));
+        lines.push("");
+      }
+    }
+  }
+
+  // Retry context
+  if (retryContext) {
+    const attempt = retryContext.attempt ?? 1;
+    const max = retryContext.max ?? "?";
+    const fromStep = retryContext.fromStep || "previous verification";
+    lines.push(`Retry Attempt ${attempt}/${max} (triggered from ${fromStep}):`);
+    if (retryContext.reason) {
+      lines.push(`Failure detail: ${sub(String(retryContext.reason))}`);
+    }
+    if (retryContext.humanComment) {
+      lines.push(`Reviewer comment: ${sub(String(retryContext.humanComment))}`);
+    }
+    if (retryContext.inject) {
+      if (Array.isArray(retryContext.inject)) {
+        for (const l of retryContext.inject) {
+          if (l) lines.push(sub(String(l)));
+        }
+      } else {
+        lines.push(sub(String(retryContext.inject)));
+      }
+    }
+
+    const mergedInjected = [];
+    const seenSlots = new Set();
+    const allInjected = [
+      ...(Array.isArray(retryContext.injectedFiles) ? retryContext.injectedFiles : []),
+      ...(Array.isArray(injectedFiles) ? injectedFiles : []),
+    ];
+    for (const item of allInjected) {
+      if (!item) continue;
+      const key = `${item.slot || ""}::${item.path || ""}`;
+      if (seenSlots.has(key)) continue;
+      seenSlots.add(key);
+      mergedInjected.push(item);
+    }
+
+    if (mergedInjected.length > 0) {
+      lines.push("Injected Context:");
+      for (const f of mergedInjected) {
+        const header = f.path ? `- ${f.slot} (${f.path})` : `- ${f.slot}`;
+        lines.push(header);
+        if (f.snippet) {
+          const indented = String(f.snippet)
+            .split(/\r?\n/)
+            .map((l) => `  ${l}`)
+            .join("\n");
+          lines.push(indented);
+        }
+      }
+    }
+    lines.push("");
+  } else if (Array.isArray(injectedFiles) && injectedFiles.length > 0) {
+    lines.push("Injected Context:");
+    for (const f of injectedFiles) {
+      if (!f) continue;
+      const header = f.path ? `- ${f.slot} (${f.path})` : `- ${f.slot}`;
+      lines.push(header);
+      if (f.snippet) {
+        lines.push(
+          String(f.snippet)
+            .split(/\r?\n/)
+            .map((l) => `  ${l}`)
+            .join("\n")
+        );
+      }
+    }
+    lines.push("");
+  }
+
+  // Primary & custom instructions
+  if (step?.instructions) {
+    lines.push("Instructions:");
+    lines.push(sub(step.instructions).trim());
+    lines.push("");
+  } else {
+    lines.push(`Execute workflow step "${stepLabel}".`, "");
+  }
+
+  if (step?.custom_instructions && String(step.custom_instructions).trim()) {
+    lines.push("Additional Instructions:");
+    lines.push(sub(step.custom_instructions).trim());
+    lines.push("");
+  }
+
+  // Inputs
+  const inputs = Array.isArray(step?.inputs) ? step.inputs : [];
+  if (inputs.length > 0) {
+    const inputLines = [];
+    for (const inp of inputs) {
+      const p = resolveArtifactPath(inp, cwd, varValues, effCtx);
+      if (!p) continue;
+      const opt = inp && typeof inp === "object" && inp.required === false;
+      const srcNote =
+        inp && typeof inp === "object" && inp.source
+          ? ` [source: ${sub(inp.source)}]`
+          : "";
+      inputLines.push(
+        `- ${p}${opt ? " (optional — read if present, skip if missing)" : " (required)"}${srcNote}`
+      );
+    }
+    if (inputLines.length > 0) {
+      lines.push("Inputs:", ...inputLines, "");
+    }
+  }
+
+  // Outputs
+  const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
+  if (outputs.length > 0) {
+    const outputLines = [];
+    for (const out of outputs) {
+      const p = resolveArtifactPath(out, cwd, varValues, effCtx);
+      if (!p) continue;
+      const isUpdate = out && typeof out === "object" && out.mode === "update";
+      outputLines.push(
+        `- ${p}${isUpdate ? " (mode: update — modify existing file in place)" : ""}`
+      );
+    }
+    if (outputLines.length > 0) {
+      lines.push("Expected Outputs:", ...outputLines, "");
+    }
+  }
+
+  // Verification criteria
+  const checks = Array.isArray(step?.verification) ? step.verification : [];
+  const detChecks = checks.filter((v) => v?.type === "deterministic" && v.command);
+  const judgeChecks = checks.filter((v) => v?.type === "judge" && (v.rule || v.rubric));
+  if (detChecks.length > 0 || judgeChecks.length > 0) {
+    lines.push("Verification checks that will run after this step:");
+    for (const v of detChecks) {
+      const code = v.expectExitCode ?? 0;
+      lines.push(`- [deterministic:${v.id || "check"}] ${sub(v.command)} (expectExitCode: ${code})`);
+    }
+    for (const v of judgeChecks) {
+      const parts = [];
+      if (v.rule) parts.push(`rule: ${sub(v.rule)}`);
+      if (v.rubric) parts.push(`rubric: ${sub(v.rubric)}`);
+      lines.push(`- [judge:${v.id || "review"}] ${parts.join(" | ")}`);
+    }
+    lines.push("");
+  }
+
+  // Append retry_instruction on retry runs
+  if (retryContext && step?.retry_instruction && String(step.retry_instruction).trim()) {
+    lines.push("Retry Instruction:");
+    lines.push(sub(step.retry_instruction).trim());
+    lines.push("");
+  }
+
+  return lines.join("\n").trim();
+}
+
+// ---------------------------------------------------------------------------
+// 5. evaluateCondition (safe pure-JS tokenizer + recursive-descent parser)
+// ---------------------------------------------------------------------------
+
+function tokenizeCondition(expr) {
+  const tokens = [];
+  let i = 0;
+  const len = expr.length;
+
+  while (i < len) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // 3-char operators
+    const three = expr.slice(i, i + 3);
+    if (three === "===" || three === "!==") {
+      tokens.push({ type: "OP", value: three });
+      i += 3;
+      continue;
+    }
+
+    // 2-char operators
+    const two = expr.slice(i, i + 2);
+    if (two === "&&" || two === "||" || two === "==" || two === "!=" || two === ">=" || two === "<=") {
+      tokens.push({ type: "OP", value: two });
+      i += 2;
+      continue;
+    }
+
+    // 1-char punctuation / operators
+    if (ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "," || ch === ".") {
+      tokens.push({ type: "PUNCT", value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === "!" || ch === ">" || ch === "<") {
+      tokens.push({ type: "OP", value: ch });
+      i += 1;
+      continue;
+    }
+
+    // String literals '...' or "..."
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      let val = "";
+      let closed = false;
+      while (i < len) {
+        const c = expr[i];
+        if (c === "\\" && i + 1 < len) {
+          const next = expr[i + 1];
+          if (next === "n") val += "\n";
+          else if (next === "t") val += "\t";
+          else if (next === "r") val += "\r";
+          else val += next;
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          closed = true;
+          break;
+        }
+        val += c;
+        i += 1;
+      }
+      if (!closed) return null;
+      tokens.push({ type: "STR", value: val });
+      continue;
+    }
+
+    // Numbers (including negative numbers when at start or after operator/open-bracket/comma)
+    const prev = tokens[tokens.length - 1];
+    const allowNeg =
+      !prev ||
+      prev.type === "OP" ||
+      (prev.type === "PUNCT" && (prev.value === "(" || prev.value === "[" || prev.value === ","));
+    if (
+      /[0-9]/.test(ch) ||
+      (ch === "-" && allowNeg && i + 1 < len && /[0-9]/.test(expr[i + 1]))
+    ) {
+      let start = i;
+      if (ch === "-") i += 1;
+      while (i < len && /[0-9]/.test(expr[i])) i += 1;
+      if (i < len && expr[i] === "." && i + 1 < len && /[0-9]/.test(expr[i + 1])) {
+        i += 1;
+        while (i < len && /[0-9]/.test(expr[i])) i += 1;
+      }
+      tokens.push({ type: "NUM", value: Number(expr.slice(start, i)) });
+      continue;
+    }
+
+    // Identifiers & keywords (allow hyphens inside path segments after dot, or standard id chars)
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let start = i;
+      i += 1;
+      while (i < len && /[a-zA-Z0-9_$-]/.test(expr[i])) i += 1;
+      const word = expr.slice(start, i);
+      if (word === "true") tokens.push({ type: "BOOL", value: true });
+      else if (word === "false") tokens.push({ type: "BOOL", value: false });
+      else if (word === "null") tokens.push({ type: "NULL", value: null });
+      else if (word === "undefined") tokens.push({ type: "UNDEF", value: undefined });
+      else if (word === "contains" || word === "in") tokens.push({ type: "OP", value: word });
+      else if (word === "and") tokens.push({ type: "OP", value: "&&" });
+      else if (word === "or") tokens.push({ type: "OP", value: "||" });
+      else if (word === "not") tokens.push({ type: "OP", value: "!" });
+      else tokens.push({ type: "IDENT", value: word });
+      continue;
+    }
+
+    // Unrecognized character
+    return null;
+  }
+
+  return tokens;
+}
+
+function evalContains(left, right) {
+  if (left == null) return false;
+  if (Array.isArray(left)) return left.some((x) => x === right || x == right);
+  if (typeof left === "string") return left.includes(String(right ?? ""));
+  if (left instanceof Map) return left.has(right);
+  if (typeof left === "object") {
+    if (typeof left._raw === "string") return left._raw.includes(String(right ?? ""));
+    if (typeof left.text === "string") return left.text.includes(String(right ?? ""));
+    return Object.prototype.hasOwnProperty.call(left, String(right));
+  }
+  return false;
+}
+
+function evalIn(left, right) {
+  if (right == null) return false;
+  if (Array.isArray(right)) return right.some((x) => x === left || x == left);
+  if (typeof right === "string") return right.includes(String(left ?? ""));
+  if (right instanceof Map) return right.has(left);
+  if (typeof right === "object") {
+    return Object.prototype.hasOwnProperty.call(right, String(left));
+  }
+  return false;
+}
+
+function compareOrdered(left, right, op) {
+  if (left == null || right == null) return false;
+  const ln = typeof left === "number" ? left : Number(left);
+  const rn = typeof right === "number" ? right : Number(right);
+  const bothNum =
+    !Number.isNaN(ln) &&
+    !Number.isNaN(rn) &&
+    String(left).trim() !== "" &&
+    String(right).trim() !== "";
+  const a = bothNum ? ln : String(left);
+  const b = bothNum ? rn : String(right);
+  if (op === ">") return a > b;
+  if (op === "<") return a < b;
+  if (op === ">=") return a >= b;
+  if (op === "<=") return a <= b;
+  return false;
+}
+
+/**
+ * Evaluates a workflow condition expression (`when` or `judge.rule`) against `ctx`.
+ * Returns `true` / `false` for valid expressions, or `null` if `expr` is not
+ * a parseable deterministic expression (e.g. a natural-language judge rubric).
+ */
+export async function evaluateCondition(expr, ctx = {}) {
+  if (typeof expr !== "string" || !expr.trim()) return false;
+  const tokens = tokenizeCondition(expr.trim());
+  if (!tokens || tokens.length === 0) return null;
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  function parseOr() {
+    let left = parseAnd();
+    while (peek()?.type === "OP" && peek().value === "||") {
+      consume();
+      const right = parseAnd();
+      left = Boolean(left) || Boolean(right);
+    }
+    return left;
+  }
+
+  function parseAnd() {
+    let left = parseNot();
+    while (peek()?.type === "OP" && peek().value === "&&") {
+      consume();
+      const right = parseNot();
+      left = Boolean(left) && Boolean(right);
+    }
+    return left;
+  }
+
+  function parseNot() {
+    if (peek()?.type === "OP" && peek().value === "!") {
+      consume();
+      return !Boolean(parseNot());
+    }
+    return parseComparison();
+  }
+
+  function parseComparison() {
+    const left = parsePrimary();
+    const tok = peek();
+    if (!tok || tok.type !== "OP") return left;
+
+    const op = tok.value;
+    if (
+      op === "==" ||
+      op === "!=" ||
+      op === "===" ||
+      op === "!==" ||
+      op === ">" ||
+      op === "<" ||
+      op === ">=" ||
+      op === "<=" ||
+      op === "contains" ||
+      op === "in"
+    ) {
+      consume();
+      const right = parsePrimary();
+      if (op === "==") return left == right;
+      if (op === "!=") return left != right;
+      if (op === "===") return left === right;
+      if (op === "!==") return left !== right;
+      if (op === "contains") return evalContains(left, right);
+      if (op === "in") return evalIn(left, right);
+      return compareOrdered(left, right, op);
+    }
+    return left;
+  }
+
+  function parsePrimary() {
+    const tok = peek();
+    if (!tok) throw new Error("Unexpected end of expression");
+
+    if (tok.type === "PUNCT" && tok.value === "(") {
+      consume();
+      const val = parseOr();
+      if (peek()?.type !== "PUNCT" || peek().value !== ")") {
+        throw new Error("Missing closing parenthesis");
+      }
+      consume();
+      return val;
+    }
+
+    if (tok.type === "PUNCT" && tok.value === "[") {
+      consume();
+      const arr = [];
+      while (peek() && !(peek().type === "PUNCT" && peek().value === "]")) {
+        arr.push(parseOr());
+        if (peek()?.type === "PUNCT" && peek().value === ",") {
+          consume();
+        } else {
+          break;
+        }
+      }
+      if (peek()?.type !== "PUNCT" || peek().value !== "]") {
+        throw new Error("Missing closing bracket");
+      }
+      consume();
+      return arr;
+    }
+
+    if (tok.type === "STR" || tok.type === "NUM" || tok.type === "BOOL" || tok.type === "NULL" || tok.type === "UNDEF") {
+      consume();
+      return tok.value;
+    }
+
+    if (tok.type === "IDENT") {
+      const segs = [consume().value];
+      while (peek()) {
+        if (peek().type === "PUNCT" && peek().value === ".") {
+          consume();
+          const next = peek();
+          if (!next || (next.type !== "IDENT" && next.type !== "NUM" && next.type !== "OP")) {
+            throw new Error("Expected property name after '.'");
+          }
+          segs.push(String(consume().value));
+        } else if (peek().type === "PUNCT" && peek().value === "[") {
+          consume();
+          const keyVal = parseOr();
+          if (peek()?.type !== "PUNCT" || peek().value !== "]") {
+            throw new Error("Missing closing ']' in path index");
+          }
+          consume();
+          segs.push(String(keyVal));
+        } else {
+          break;
+        }
+      }
+      let resolved = resolveDottedSegments(ctx, segs);
+      if (resolved === undefined && ctx?.vars) {
+        resolved = resolveDottedSegments(ctx.vars, segs);
+      }
+      return resolved;
+    }
+
+    throw new Error(`Unexpected token: ${tok.value}`);
+  }
+
+  try {
+    const value = parseOr();
+    if (pos !== tokens.length) {
+      // Trailing unparsed tokens -> not a valid deterministic expression
+      return null;
+    }
+    return Boolean(value);
+  } catch (_) {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. loadStepOutputsContext
+// ---------------------------------------------------------------------------
+
+/**
+ * Reads each declared output of `step` via `readFile(resolvedPath)`, parses JSON
+ * if `.json` or valid JSON, otherwise keeps text + extracts `key: value` / `PASS|FAIL`
+ * fields, and returns `{ byName, byStem, missingRequired }`.
+ */
+export async function loadStepOutputsContext(step, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
+  const byName = {};
+  const byStem = {};
+  const missingRequired = [];
+
+  const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
+  if (outputs.length === 0 || typeof readFile !== "function") {
+    return { byName, byStem, missingRequired };
+  }
+
+  for (const out of outputs) {
+    const resolvedPath = resolveArtifactPath(out, cwd, varValues, extraCtx);
+    const rawName =
+      typeof out === "string"
+        ? getBaseName(resolvedPath)
+        : substituteVars(out.name || "", varValues, extraCtx).trim() || getBaseName(resolvedPath);
+    const stem = stripExtension(rawName);
+    const pathBase = getBaseName(resolvedPath);
+    const pathStem = stripExtension(pathBase);
+
+    let content = null;
+    try {
+      content = await readFile(resolvedPath);
+    } catch (_) {
+      content = null;
+    }
+
+    if (content === null || content === undefined) {
+      missingRequired.push({ name: rawName, path: resolvedPath });
+      continue;
+    }
+
+    const text = String(content);
+    let parsedValue = null;
+    const trimmed = text.trim();
+    const looksJson =
+      rawName.toLowerCase().endsWith(".json") ||
+      pathBase.toLowerCase().endsWith(".json") ||
+      trimmed.startsWith("{") ||
+      trimmed.startsWith("[");
+
+    if (looksJson && trimmed) {
+      try {
+        parsedValue = JSON.parse(trimmed);
+      } catch (_) {
+        parsedValue = null;
+      }
+    }
+
+    if (parsedValue === null) {
+      const fields = extractTextFields(text);
+      const record = { ...fields, text };
+      Object.defineProperty(record, "_raw", { value: text, enumerable: false });
+      Object.defineProperty(record, "toString", { value: () => text, enumerable: false });
+      parsedValue = record;
+    }
+
+    byName[rawName] = parsedValue;
+    if (stem) byStem[stem] = parsedValue;
+    if (pathBase && !Object.prototype.hasOwnProperty.call(byName, pathBase)) {
+      byName[pathBase] = parsedValue;
+    }
+    if (pathStem && !Object.prototype.hasOwnProperty.call(byStem, pathStem)) {
+      byStem[pathStem] = parsedValue;
+    }
+  }
+
+  return { byName, byStem, missingRequired };
+}
+
+// ---------------------------------------------------------------------------
+// 7 & 8. selectPassEdge / selectFailEdge
+// ---------------------------------------------------------------------------
+
+async function selectTransitionEdge(rawEdges, ctx = {}) {
+  if (!rawEdges) return { edge: null, matchedBy: "none" };
+  const edges = Array.isArray(rawEdges) ? rawEdges : [rawEdges];
+  if (edges.length === 0) return { edge: null, matchedBy: "none" };
+
+  // 1. Evaluate `when` edges in order
+  for (const edge of edges) {
+    if (edge && typeof edge.when === "string" && edge.when.trim()) {
+      const matched = await evaluateCondition(edge.when, ctx);
+      if (matched === true) {
+        return { edge, matchedBy: "when" };
+      }
+    }
+  }
+
+  // 2. Check explicit `default: true` edge
+  for (const edge of edges) {
+    if (edge && edge.default === true) {
+      return { edge, matchedBy: "default" };
+    }
+  }
+
+  // 3. Fallback to first unconditional edge (no `when`)
+  for (const edge of edges) {
+    if (edge && (!edge.when || !String(edge.when).trim())) {
+      return { edge, matchedBy: "unconditional" };
+    }
+  }
+
+  return { edge: null, matchedBy: "none" };
+}
+
+/**
+ * Selects the matching `transitions.on_pass` edge (supports `goto` and `parallel`).
+ */
+export async function selectPassEdge(step, ctx = {}) {
+  return selectTransitionEdge(step?.transitions?.on_pass, ctx);
+}
+
+/**
+ * Selects the matching `transitions.on_fail` edge.
+ */
+export async function selectFailEdge(step, ctx = {}) {
+  return selectTransitionEdge(step?.transitions?.on_fail, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// 9. resolveEscalatedExecutor
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns a new `executor` object applying `failEdge?.escalate`:
+ * - Overrides `model` if `escalate.model` is set.
+ * - Applies `escalate.effort`: if `"+1"`, bumps one step higher in
+ *   `runtimeProfile.efforts` (or `DEFAULT_EFFORTS`); otherwise sets explicit effort.
+ */
+export function resolveEscalatedExecutor(step, failEdge, runtimeProfile = {}) {
+  const next = { ...(step?.executor || {}) };
+  const esc = failEdge?.escalate;
+  if (!esc || typeof esc !== "object") return next;
+
+  if (typeof esc.model === "string" && esc.model.trim()) {
+    next.model = esc.model.trim();
+  }
+
+  if (typeof esc.effort === "string" && esc.effort.trim()) {
+    const requested = esc.effort.trim();
+    if (requested === "+1") {
+      const scale =
+        Array.isArray(runtimeProfile?.efforts) && runtimeProfile.efforts.length > 0
+          ? runtimeProfile.efforts
+          : DEFAULT_EFFORTS;
+      const curRaw = String(next.effort || "").trim().toLowerCase();
+      let idx = scale.indexOf(curRaw);
+
+      if (idx >= 0) {
+        next.effort = scale[Math.min(idx + 1, scale.length - 1)];
+      } else {
+        // Check if current effort is in DEFAULT_EFFORTS and find next higher level in `scale`
+        const stdIdx = DEFAULT_EFFORTS.indexOf(curRaw);
+        if (stdIdx >= 0) {
+          let bumped = null;
+          for (let j = stdIdx + 1; j < DEFAULT_EFFORTS.length; j++) {
+            if (scale.includes(DEFAULT_EFFORTS[j])) {
+              bumped = DEFAULT_EFFORTS[j];
+              break;
+            }
+          }
+          next.effort = bumped || scale[scale.length - 1];
+        } else {
+          // Unknown / orchestrator / auto -> step above defaultEffort or upper half
+          const defEff = String(runtimeProfile?.defaultEffort || "medium").toLowerCase();
+          const defIdx = scale.indexOf(defEff);
+          next.effort =
+            defIdx >= 0
+              ? scale[Math.min(defIdx + 1, scale.length - 1)]
+              : scale[Math.min(Math.floor(scale.length / 2) + 1, scale.length - 1)];
+        }
+      }
+    } else {
+      next.effort = requested;
+    }
+  }
+
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// 10. resolveInjectPayload
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolves `failEdge.inject` (`{ targetSlot: sourceExpr }`) into:
+ *   `{ lines: string[], injectedFiles: { slot, path, snippet }[] }`
+ * Supports `outputs.<file>`, `verification.<id>.stderr`,
+ * `verification.<id>.input.comment`, `steps.<id>.outputs.<file>`, etc.
+ */
+export async function resolveInjectPayload(
+  failEdge,
+  {
+    step = null,
+    cwd = ".",
+    varValues = {},
+    readFile = null,
+    verificationResults = {},
+    humanComment = "",
+    extraCtx = {},
+  } = {}
+) {
+  const lines = [];
+  const injectedFiles = [];
+  const injectMap = failEdge?.inject;
+  if (!injectMap || typeof injectMap !== "object") {
+    return { lines, injectedFiles };
+  }
+
+  const sub = (s) =>
+    substituteVars(s, varValues, {
+      ...extraCtx,
+      verification: verificationResults,
+      decision: { input: { comment: humanComment } },
+    });
+
+  for (const [slot, rawExpr] of Object.entries(injectMap)) {
+    const expr = typeof rawExpr === "string" ? rawExpr.trim() : "";
+    if (!expr) continue;
+
+    // 1. outputs.<file>
+    const outMatch = expr.match(/^outputs\.(.+)$/);
+    if (outMatch) {
+      const targetName = sub(outMatch[1]);
+      const targetStem = stripExtension(targetName);
+      const stepOutputs = Array.isArray(step?.outputs) ? step.outputs : [];
+      const matched = stepOutputs.find((o) => {
+        if (typeof o === "string") return getBaseName(o) === targetName || stripExtension(o) === targetStem;
+        const n = sub(o?.name || "");
+        return n === targetName || stripExtension(n) === targetStem;
+      });
+      const resolvedPath = matched
+        ? resolveArtifactPath(matched, cwd, varValues, extraCtx)
+        : resolveArtifactPath(targetName, cwd, varValues, extraCtx);
+
+      let content = null;
+      if (typeof readFile === "function") {
+        try {
+          content = await readFile(resolvedPath);
+        } catch (_) {
+          content = null;
+        }
+      }
+      const snippet = content != null ? truncateSnippet(String(content)) : "";
+      injectedFiles.push({ slot, path: resolvedPath, snippet });
+      lines.push(
+        snippet
+          ? `Injected ${slot} from ${resolvedPath}`
+          : `Injected ${slot} from ${resolvedPath} (not found on disk)`
+      );
+      continue;
+    }
+
+    // 2. verification.<gateId>.<field...>
+    const verMatch = expr.match(/^verification\.([a-zA-Z0-9_-]+)\.(.+)$/);
+    if (verMatch) {
+      const gateId = verMatch[1];
+      const fieldSegs = verMatch[2].split(".").filter(Boolean);
+      const gateRes = verificationResults?.[gateId];
+      let val = resolveDottedSegments(gateRes, fieldSegs);
+      if ((val === undefined || val === null || val === "") && fieldSegs[fieldSegs.length - 1] === "comment" && humanComment) {
+        val = humanComment;
+      }
+      const text = val != null ? truncateSnippet(typeof val === "object" ? JSON.stringify(val, null, 2) : String(val)) : "";
+      injectedFiles.push({ slot, path: null, snippet: text });
+      if (text) {
+        lines.push(`Injected ${slot} (${expr}): ${text}`);
+      } else {
+        lines.push(`Injected ${slot} (${expr}): (empty)`);
+      }
+      continue;
+    }
+
+    // 3. steps.<stepId>.outputs.<file>
+    const stepOutMatch = expr.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.(.+)$/);
+    if (stepOutMatch) {
+      const targetName = sub(stepOutMatch[2]);
+      const resolvedPath = resolveArtifactPath(targetName, cwd, varValues, extraCtx);
+      let content = null;
+      if (typeof readFile === "function") {
+        try {
+          content = await readFile(resolvedPath);
+        } catch (_) {
+          content = null;
+        }
+      }
+      const snippet = content != null ? truncateSnippet(String(content)) : "";
+      injectedFiles.push({ slot, path: resolvedPath, snippet });
+      lines.push(`Injected ${slot} from ${resolvedPath}`);
+      continue;
+    }
+
+    // 4. Generic template / literal / file path
+    const evaluated = sub(expr);
+    let snippet = evaluated;
+    let filePath = null;
+    if (typeof readFile === "function" && evaluated && !evaluated.includes("\n")) {
+      const candidate = resolveArtifactPath(evaluated, cwd, varValues, extraCtx);
+      try {
+        const content = await readFile(candidate);
+        if (content != null) {
+          filePath = candidate;
+          snippet = truncateSnippet(String(content));
+        }
+      } catch (_) {}
+    }
+    injectedFiles.push({ slot, path: filePath, snippet });
+    lines.push(filePath ? `Injected ${slot} from ${filePath}` : `Injected ${slot}: ${snippet}`);
+  }
+
+  return { lines, injectedFiles };
+}
+
+// ---------------------------------------------------------------------------
+// 11. parseForEachItems
+// ---------------------------------------------------------------------------
+
+function parseDependencyList(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x).trim()).filter((x) => x && !/^(none|n\/a|-)$/i.test(x));
+  }
+  const str = String(raw).trim().replace(/^\[/, "").replace(/\]$/, "");
+  if (!str || /^(none|n\/a|-)$/i.test(str)) return [];
+  return str
+    .split(/[,\s]+/)
+    .map((s) => s.trim().replace(/^['"`]|['"`]$/g, ""))
+    .filter((s) => s && !/^(none|n\/a|-)$/i.test(s));
+}
+
+function extractDepsFromText(text, depField) {
+  if (!text) return [];
+  const fieldPatterns = [];
+  if (depField) {
+    const escaped = depField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    fieldPatterns.push(escaped);
+    fieldPatterns.push(escaped.replace(/_/g, "[_\\s-]"));
+  } else {
+    fieldPatterns.push("depends[_\\s-]?on", "dependencies");
+  }
+  const pat = new RegExp(
+    `(?:${fieldPatterns.join("|")})(?:\\*\\*|__)?\\s*[:=]\\s*([^\\n)]+)`,
+    "i"
+  );
+  const m = text.match(pat);
+  if (!m) return [];
+  return parseDependencyList(m[1]);
+}
+
+function parseItemHeadingOrBullet(text, idx, depField, bodyText = "") {
+  const cleanTitle = text
+    .replace(/^#+\s*/, "")
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .trim();
+
+  // Extract ID prefix patterns like "UC-1: Login", "**UC-1**: Login", "[task-1] Build API"
+  let id = "";
+  const bracketMatch = cleanTitle.match(/^\[([A-Za-z0-9_.-]+)\]\s*(.*)$/);
+  const colonMatch = cleanTitle.match(/^(?:\*\*|__)?([A-Za-z0-9][A-Za-z0-9_.-]{0,40})(?:\*\*|__)?\s*[:–—-]\s+(.+)$/);
+  if (bracketMatch) {
+    id = bracketMatch[1];
+  } else if (colonMatch) {
+    id = colonMatch[1];
+  } else {
+    id = slugifyId(cleanTitle, `item-${idx + 1}`);
+  }
+
+  const fullRaw = bodyText ? `${cleanTitle}\n${bodyText}`.trim() : cleanTitle;
+  const dependsOn = extractDepsFromText(`${cleanTitle}\n${bodyText}`, depField);
+
+  return {
+    id,
+    label: cleanTitle,
+    raw: fullRaw,
+    dependsOn,
+  };
+}
+
+function parseMarkdownForEach(content, itemKey, depField) {
+  const lines = content.split(/\r?\n/);
+  let sectionLines = lines;
+  let sectionLevel = 0;
+
+  if (itemKey) {
+    const targetNorm = normalizeHeadingKey(itemKey);
+    let foundStart = -1;
+    let foundLevel = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const hm = lines[i].match(/^(#{1,6})\s+(.+)$/);
+      if (!hm) continue;
+      const lvl = hm[1].length;
+      const headingNorm = normalizeHeadingKey(hm[2]);
+      if (headingNorm === targetNorm || headingNorm.includes(targetNorm)) {
+        foundStart = i + 1;
+        foundLevel = lvl;
+        break;
+      }
+    }
+    if (foundStart >= 0) {
+      let foundEnd = lines.length;
+      for (let j = foundStart; j < lines.length; j++) {
+        const hm = lines[j].match(/^(#{1,6})\s+/);
+        if (hm && hm[1].length <= foundLevel) {
+          foundEnd = j;
+          break;
+        }
+      }
+      sectionLines = lines.slice(foundStart, foundEnd);
+      sectionLevel = foundLevel;
+    }
+  }
+
+  // 1. Try sub-headings inside the section (e.g., #### UC-1: ...)
+  const subHeadingIndices = [];
+  let minSubLevel = 7;
+  for (let i = 0; i < sectionLines.length; i++) {
+    const hm = sectionLines[i].match(/^(#{1,6})\s+(.+)$/);
+    if (hm && hm[1].length > sectionLevel) {
+      const lvl = hm[1].length;
+      if (lvl < minSubLevel) minSubLevel = lvl;
+      subHeadingIndices.push({ index: i, level: lvl, title: hm[2].trim() });
+    }
+  }
+  const topSubHeadings = subHeadingIndices.filter((h) => h.level === minSubLevel);
+  if (topSubHeadings.length > 0) {
+    return topSubHeadings.map((h, idx) => {
+      const nextIdx =
+        idx + 1 < topSubHeadings.length ? topSubHeadings[idx + 1].index : sectionLines.length;
+      const body = sectionLines
+        .slice(h.index + 1, nextIdx)
+        .join("\n")
+        .trim();
+      return parseItemHeadingOrBullet(h.title, idx, depField, body);
+    });
+  }
+
+  // 2. Try top-level bullets or numbered list items inside the section
+  const listItems = [];
+  for (let i = 0; i < sectionLines.length; i++) {
+    const line = sectionLines[i];
+    const bm = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$/);
+    if (bm && bm[1].length < 2) {
+      listItems.push({ title: bm[2].trim(), bodyLines: [] });
+    } else if (listItems.length > 0 && /^\s{2,}\S/.test(line)) {
+      listItems[listItems.length - 1].bodyLines.push(line.trim());
+    }
+  }
+  if (listItems.length > 0) {
+    return listItems.map((it, idx) =>
+      parseItemHeadingOrBullet(it.title, idx, depField, it.bodyLines.join("\n"))
+    );
+  }
+
+  // 3. Fallback to non-empty non-heading lines
+  const nonEmpty = sectionLines
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && !/^[-*_]{3,}$/.test(l));
+  return nonEmpty.map((line, idx) => parseItemHeadingOrBullet(line, idx, depField, ""));
+}
+
+/**
+ * Resolves `step.execution.items` (e.g. `steps.plan.outputs.use_cases.md` or file path),
+ * reads it via `readFile`, and extracts work items (`{ id, label, raw, dependsOn }`).
+ */
+export async function parseForEachItems(step, doc, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
+  const execCfg = step?.execution;
+  if (!execCfg || typeof execCfg.items !== "string" || !execCfg.items.trim()) {
+    return [];
+  }
+
+  const effCtx = buildEffectiveCtx(doc, varValues, extraCtx);
+  const itemsExpr = substituteVars(execCfg.items, varValues, effCtx).trim();
+  const itemKey = typeof execCfg.item_key === "string" ? execCfg.item_key.trim() : "";
+  const depField = typeof execCfg.dependency_field === "string" ? execCfg.dependency_field.trim() : "";
+
+  let resolvedPath = "";
+  const stepOutMatch = itemsExpr.match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.(.+)$/);
+  if (stepOutMatch) {
+    const upStepId = stepOutMatch[1];
+    const outName = stepOutMatch[2];
+    const outStem = stripExtension(outName);
+    const upStep = (doc?.steps || []).find((s) => s.id === upStepId);
+    const matchedOut = (upStep?.outputs || []).find((o) => {
+      if (typeof o === "string") return getBaseName(o) === outName || stripExtension(o) === outStem;
+      const n = substituteVars(o?.name || "", varValues, effCtx);
+      return n === outName || stripExtension(n) === outStem;
+    });
+    resolvedPath = matchedOut
+      ? resolveArtifactPath(matchedOut, cwd, varValues, effCtx)
+      : resolveArtifactPath(outName, cwd, varValues, effCtx);
+  } else if (itemsExpr.startsWith("outputs.")) {
+    const outName = itemsExpr.slice("outputs.".length);
+    const outStem = stripExtension(outName);
+    const matchedInp = (step?.inputs || []).find((inp) => {
+      if (typeof inp === "string") return getBaseName(inp) === outName || stripExtension(inp) === outStem;
+      const n = substituteVars(inp?.name || "", varValues, effCtx);
+      return n === outName || stripExtension(n) === outStem;
+    });
+    resolvedPath = matchedInp
+      ? resolveArtifactPath(matchedInp, cwd, varValues, effCtx)
+      : resolveArtifactPath(outName, cwd, varValues, effCtx);
+  } else {
+    resolvedPath = resolveArtifactPath(itemsExpr, cwd, varValues, effCtx);
+  }
+
+  let content = null;
+  if (typeof readFile === "function" && resolvedPath) {
+    try {
+      content = await readFile(resolvedPath);
+    } catch (_) {
+      content = null;
+    }
+  }
+
+  // Fallback to in-memory extraCtx (e.g. trigger.payload.items) when no file found
+  let parsedJson = null;
+  if (content === null || content === undefined) {
+    const inMem = resolveDottedSegments(effCtx, itemsExpr.split("."));
+    if (inMem !== undefined && inMem !== null) {
+      if (typeof inMem === "string") {
+        content = inMem;
+      } else {
+        parsedJson = inMem;
+      }
+    } else {
+      return [];
+    }
+  }
+
+  if (parsedJson === null && typeof content === "string") {
+    const trimmed = content.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        parsedJson = JSON.parse(trimmed);
+      } catch (_) {
+        parsedJson = null;
+      }
+    }
+  }
+
+  // JSON array or object
+  if (parsedJson !== null) {
+    let arr = null;
+    if (Array.isArray(parsedJson)) {
+      arr = parsedJson;
+    } else if (typeof parsedJson === "object") {
+      if (itemKey) {
+        const candidate = itemKey.includes(".")
+          ? resolveDottedSegments(parsedJson, itemKey.split("."))
+          : parsedJson[itemKey];
+        if (Array.isArray(candidate)) arr = candidate;
+      } else {
+        const firstArrKey = Object.keys(parsedJson).find((k) => Array.isArray(parsedJson[k]));
+        if (firstArrKey) arr = parsedJson[firstArrKey];
+      }
+    }
+    if (!Array.isArray(arr)) return [];
+
+    return arr.map((entry, idx) => {
+      if (entry == null || typeof entry !== "object") {
+        const s = String(entry ?? `item-${idx + 1}`);
+        return { id: s, label: s, raw: entry, dependsOn: [] };
+      }
+      const id = String(entry.id ?? entry.key ?? entry.slug ?? entry.name ?? entry.title ?? `item-${idx + 1}`);
+      const label = String(entry.label ?? entry.title ?? entry.name ?? entry.description ?? id);
+      const rawDeps = depField
+        ? entry[depField]
+        : entry.depends_on !== undefined
+        ? entry.depends_on
+        : entry.dependsOn;
+      return {
+        id,
+        label,
+        raw: entry,
+        dependsOn: parseDependencyList(rawDeps),
+      };
+    });
+  }
+
+  // Markdown / plain text
+  return parseMarkdownForEach(String(content), itemKey, depField);
+}
+
+// ---------------------------------------------------------------------------
+// 12. runWithConcurrencyAndDeps
+// ---------------------------------------------------------------------------
+
+/**
+ * Async DAG fan-out scheduler honoring `item.dependsOn` prerequisites and
+ * `maxConcurrency` limit. Returns `{ results, allPassed, failedItems }`.
+ */
+export async function runWithConcurrencyAndDeps(
+  items,
+  { maxConcurrency = 3, runItem, isAborted = () => false } = {}
+) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { results: [], allPassed: true, failedItems: [] };
+  }
+  if (typeof runItem !== "function") {
+    throw new Error("runWithConcurrencyAndDeps requires a runItem function");
+  }
+
+  const limit = Math.max(1, Number(maxConcurrency) || 3);
+  const total = items.length;
+  const knownIds = new Set(items.map((it, i) => String(it?.id ?? `item-${i + 1}`)));
+
+  const results = new Array(total);
+  const state = new Array(total).fill("pending"); // pending | running | passed | failed
+  const statusById = new Map();
+  let inFlight = 0;
+
+  return new Promise((resolve) => {
+    const finishIfDone = () => {
+      if (inFlight > 0) return;
+
+      // Check if any pending items remain (abort or cycle)
+      for (let i = 0; i < total; i++) {
+        if (state[i] === "pending") {
+          const item = items[i];
+          const id = String(item?.id ?? `item-${i + 1}`);
+          const aborted = Boolean(isAborted());
+          const reason = aborted ? "Aborted" : "Cyclic or unsatisfied dependency";
+          state[i] = "failed";
+          statusById.set(id, "failed");
+          results[i] = {
+            id,
+            label: item?.label ?? id,
+            item,
+            index: i,
+            ok: false,
+            skipped: true,
+            aborted,
+            reason,
+          };
+        }
+      }
+
+      const failedItems = results.filter((r) => !r || !r.ok);
+      resolve({
+        results,
+        allPassed: failedItems.length === 0 && !Boolean(isAborted()),
+        failedItems,
+      });
+    };
+
+    const schedule = () => {
+      // First propagate dependency failures to dependent pending items
+      let propagated = true;
+      while (propagated) {
+        propagated = false;
+        for (let i = 0; i < total; i++) {
+          if (state[i] !== "pending") continue;
+          const item = items[i];
+          const id = String(item?.id ?? `item-${i + 1}`);
+          const deps = Array.isArray(item?.dependsOn) ? item.dependsOn : [];
+          const failedDep = deps.find((d) => knownIds.has(d) && statusById.get(d) === "failed");
+          if (failedDep) {
+            state[i] = "failed";
+            statusById.set(id, "failed");
+            results[i] = {
+              id,
+              label: item?.label ?? id,
+              item,
+              index: i,
+              ok: false,
+              skipped: true,
+              reason: `Dependency failed: ${failedDep}`,
+            };
+            propagated = true;
+          }
+        }
+      }
+
+      if (isAborted()) {
+        if (inFlight === 0) finishIfDone();
+        return;
+      }
+
+      // Launch ready items up to `limit`
+      for (let i = 0; i < total && inFlight < limit; i++) {
+        if (state[i] !== "pending") continue;
+        const item = items[i];
+        const id = String(item?.id ?? `item-${i + 1}`);
+        const deps = Array.isArray(item?.dependsOn) ? item.dependsOn : [];
+        const ready = deps.every((d) => !knownIds.has(d) || statusById.get(d) === "passed");
+        if (!ready) continue;
+
+        state[i] = "running";
+        statusById.set(id, "running");
+        inFlight += 1;
+
+        Promise.resolve()
+          .then(() => runItem(item, i, total))
+          .then(
+            (val) => {
+              const failed =
+                val === false ||
+                (val &&
+                  typeof val === "object" &&
+                  (val.ok === false ||
+                    val.outcome === "failed" ||
+                    val.outcome === "fail" ||
+                    val.outcome === "abort" ||
+                    val.outcome === "error"));
+              const ok = !failed;
+              state[i] = ok ? "passed" : "failed";
+              statusById.set(id, state[i]);
+              results[i] = {
+                id,
+                label: item?.label ?? id,
+                item,
+                index: i,
+                ok,
+                value: val,
+                reason: !ok && val && typeof val === "object" ? val.reason || val.error || "Item failed" : undefined,
+              };
+            },
+            (err) => {
+              state[i] = "failed";
+              statusById.set(id, "failed");
+              results[i] = {
+                id,
+                label: item?.label ?? id,
+                item,
+                index: i,
+                ok: false,
+                error: err,
+                reason: err?.message || String(err),
+              };
+            }
+          )
+          .finally(() => {
+            inFlight -= 1;
+            schedule();
+          });
+      }
+
+      if (inFlight === 0) {
+        finishIfDone();
+      }
+    };
+
+    schedule();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 13. buildJudgePrompt & parseJudgeVerdict
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds an objective judge evaluation prompt from `gate.rubric` / `gate.rule`.
+ */
+export function buildJudgePrompt(gate, step, cwd = ".", varValues = {}, outputsSummary = "") {
+  const sub = (s) => substituteVars(s, varValues, {});
+  const stepLabel = step?.name || step?.id || "step";
+  const gateId = gate?.id || "judge";
+
+  const lines = [
+    `[AgenticWorkflow Judge Verification | Step: ${stepLabel} (${step?.id || ""}) | Gate: ${gateId}]`,
+    `Working directory: ${cwd}`,
+    "",
+    "You are an objective AI reviewer verifying whether the step outputs satisfy the required criteria.",
+    "",
+  ];
+
+  if (gate?.rule) {
+    lines.push("Rule:", sub(gate.rule).trim(), "");
+  }
+  if (gate?.rubric) {
+    lines.push("Rubric:", sub(gate.rubric).trim(), "");
+  }
+  if (gate?.prompt || gate?.message) {
+    lines.push("Review Guidance:", sub(gate.prompt || gate.message).trim(), "");
+  }
+
+  const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
+  if (outputs.length > 0) {
+    lines.push("Step Outputs to Inspect:");
+    for (const out of outputs) {
+      const p = resolveArtifactPath(out, cwd, varValues, {});
+      if (p) lines.push(`- ${p}`);
+    }
+    lines.push("");
+  }
+
+  if (outputsSummary) {
+    const summaryStr =
+      typeof outputsSummary === "string"
+        ? outputsSummary.trim()
+        : JSON.stringify(outputsSummary, null, 2);
+    if (summaryStr) {
+      lines.push("Outputs Summary:", truncateSnippet(summaryStr, 4000), "");
+    }
+  }
+
+  lines.push(
+    "Response Format (required):",
+    "Evaluate strictly against the rule and rubric above, then end your reply with two lines:",
+    "VERDICT: PASS  (or FAIL)",
+    "REASON: <concise one-line justification>"
+  );
+
+  return lines.join("\n").trim();
+}
+
+/**
+ * Parses `VERDICT: PASS` / `VERDICT: FAIL` + reason from judge model output
+ * (ANSI-safe, ignores echoed prompt template lines).
+ */
+export function parseJudgeVerdict(text) {
+  if (typeof text !== "string" || !text.trim()) {
+    return { verdict: "UNKNOWN", passed: false, reason: "Empty judge output" };
+  }
+
+  const clean = stripAnsi(text);
+  const lines = clean.split(/\r?\n/);
+
+  let verdict = "UNKNOWN";
+  let verdictLineIdx = -1;
+  let inlineReason = "";
+
+  const isTemplateEcho = (line) =>
+    /\(or\s+(?:VERDICT:\s*)?FAIL\)/i.test(line) ||
+    /PASS\s*[|/]\s*FAIL/i.test(line) ||
+    /<concise/i.test(line);
+
+  // Scan all lines and take the LAST real verdict match
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || isTemplateEcho(line)) continue;
+
+    const m = line.match(
+      /^(?:[-*#>\s]*)(?:\*\*|__)?(?:VERDICT|RESULT|STATUS)(?:\*\*|__)?\s*[:=-]\s*(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?(?:\s*[-–—:|]\s*(.+))?$/i
+    );
+    if (m) {
+      verdict = m[1].toUpperCase();
+      verdictLineIdx = i;
+      inlineReason = (m[2] || "").trim();
+    }
+  }
+
+  let reason = inlineReason;
+  // Look for REASON: line after (or anywhere if none after) the verdict line
+  for (let i = Math.max(0, verdictLineIdx); i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || isTemplateEcho(line)) continue;
+    const rm = line.match(/^(?:[-*#>\s]*)(?:\*\*|__)?REASON(?:\*\*|__)?\s*[:=-]\s*(.+)$/i);
+    if (rm) {
+      reason = rm[1].trim();
+    }
+  }
+
+  if (!reason && verdictLineIdx > 0) {
+    for (let i = 0; i < verdictLineIdx; i++) {
+      const line = lines[i].trim();
+      if (!line || isTemplateEcho(line)) continue;
+      const rm = line.match(/^(?:[-*#>\s]*)(?:\*\*|__)?REASON(?:\*\*|__)?\s*[:=-]\s*(.+)$/i);
+      if (rm) reason = rm[1].trim();
+    }
+  }
+
+  return {
+    verdict,
+    passed: verdict === "PASS",
+    reason: reason || (verdict === "UNKNOWN" ? "No VERDICT line found" : ""),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 14. checkStepArtifacts
+// ---------------------------------------------------------------------------
+
+async function artifactExists(resolvedPath, readFile, listMatches) {
+  if (!resolvedPath) return false;
+  if (resolvedPath.includes("*") && typeof listMatches === "function") {
+    try {
+      const matches = await listMatches(getDirName(resolvedPath), getBaseName(resolvedPath));
+      return Array.isArray(matches) && matches.length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+  if (typeof readFile !== "function") return false;
+  try {
+    const content = await readFile(resolvedPath);
+    return content !== null && content !== undefined;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Checks step `inputs` (`required !== false`) and `outputs` on disk via `readFile`
+ * (and optional `extraCtx.listMatches` for wildcard patterns).
+ * Returns `{ missingInputs, presentInputs, missingOutputs, presentOutputs }`.
+ */
+export async function checkStepArtifacts(step, cwd = ".", varValues = {}, readFile, extraCtx = {}) {
+  const missingInputs = [];
+  const presentInputs = [];
+  const missingOutputs = [];
+  const presentOutputs = [];
+  const listMatches = typeof extraCtx?.listMatches === "function" ? extraCtx.listMatches : null;
+
+  const inputs = Array.isArray(step?.inputs) ? step.inputs : [];
+  for (const inp of inputs) {
+    const resolvedPath = resolveArtifactPath(inp, cwd, varValues, extraCtx);
+    if (!resolvedPath) continue;
+    const name =
+      typeof inp === "string"
+        ? getBaseName(resolvedPath)
+        : substituteVars(inp.name || "", varValues, extraCtx).trim() || getBaseName(resolvedPath);
+    const required = !(inp && typeof inp === "object" && inp.required === false);
+    const exists = await artifactExists(resolvedPath, readFile, listMatches);
+    const entry = { name, path: resolvedPath, required };
+    if (exists) {
+      presentInputs.push(entry);
+    } else if (required) {
+      missingInputs.push(entry);
+    }
+  }
+
+  const outputs = Array.isArray(step?.outputs) ? step.outputs : [];
+  for (const out of outputs) {
+    const resolvedPath = resolveArtifactPath(out, cwd, varValues, extraCtx);
+    if (!resolvedPath) continue;
+    const name =
+      typeof out === "string"
+        ? getBaseName(resolvedPath)
+        : substituteVars(out.name || "", varValues, extraCtx).trim() || getBaseName(resolvedPath);
+    const mode = out && typeof out === "object" && out.mode ? out.mode : "create";
+    const exists = await artifactExists(resolvedPath, readFile, listMatches);
+    const entry = { name, path: resolvedPath, mode };
+    if (exists) {
+      presentOutputs.push(entry);
+    } else {
+      missingOutputs.push(entry);
+    }
+  }
+
+  return { missingInputs, presentInputs, missingOutputs, presentOutputs };
+}
+
+// ---------------------------------------------------------------------------
+// Bonus pure-JS helper: 5-field cron matcher (usable by Canvas & daemon)
+// ---------------------------------------------------------------------------
+
+function matchCronField(field, value, min, max, isDow = false) {
+  const parts = String(field).trim().split(",");
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const [rangePart, stepPart] = part.split("/");
+    const step = stepPart !== undefined ? Number(stepPart) : 1;
+    if (!Number.isInteger(step) || step <= 0) return false;
+
+    let start = min;
+    let end = max;
+    if (rangePart !== "*") {
+      if (rangePart.includes("-")) {
+        const [a, b] = rangePart.split("-").map(Number);
+        if (!Number.isInteger(a) || !Number.isInteger(b)) return false;
+        start = a;
+        end = b;
+      } else {
+        const n = Number(rangePart);
+        if (!Number.isInteger(n)) return false;
+        start = n;
+        end = stepPart !== undefined ? max : n;
+      }
+    }
+
+    for (let v = start; v <= end; v += step) {
+      const normalized = isDow && v === 7 ? 0 : v;
+      if (normalized === value) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure-JS 5-field cron matcher (`min hour dom mon dow`) with optional IANA timezone.
+ */
+export function matchesCron(cronExpr, date = new Date(), timezone = null) {
+  if (typeof cronExpr !== "string") return false;
+  const fields = cronExpr.trim().split(/\s+/);
+  if (fields.length !== 5) return false;
+
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return false;
+
+  let minute = d.getMinutes();
+  let hour = d.getHours();
+  let dom = d.getDate();
+  let month = d.getMonth() + 1;
+  let dow = d.getDay();
+
+  if (timezone) {
+    try {
+      const fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone: timezone,
+        hour12: false,
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        weekday: "short",
+      });
+      const map = {};
+      for (const p of fmt.formatToParts(d)) {
+        map[p.type] = p.value;
+      }
+      minute = Number(map.minute);
+      hour = Number(map.hour) % 24;
+      dom = Number(map.day);
+      month = Number(map.month);
+      const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+      dow = dowMap[map.weekday] ?? dow;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  return (
+    matchCronField(fields[0], minute, 0, 59, false) &&
+    matchCronField(fields[1], hour, 0, 23, false) &&
+    matchCronField(fields[2], dom, 1, 31, false) &&
+    matchCronField(fields[3], month, 1, 12, false) &&
+    matchCronField(fields[4], dow, 0, 7, true)
+  );
+}
