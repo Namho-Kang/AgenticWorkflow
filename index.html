@@ -1051,6 +1051,8 @@
         <option value="__new__">New Blank Workflow</option>
       </select>
 
+      <button id="btn-load-folder-top" type="button" title="Load workflows from a local folder (.agenticWorkflows)" class="st-btn st-btn--subtle hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 text-[12px] font-medium cursor-pointer shrink-0">Load Folder</button>
+
       <select id="runtime-select" aria-label="Target Runtime" title="Target runtime profile (controls Model and Effort options)" class="st-input px-2.5 sm:px-3 py-1.5 text-[12px] font-semibold cursor-pointer max-w-[106px] sm:max-w-[165px] truncate"></select>
 
       <button id="validation-badge" type="button" title="Workflow diagnostics" class="st-btn st-btn--subtle flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] cursor-pointer shrink-0">
@@ -1153,12 +1155,19 @@
 
         <div class="flex items-center gap-1.5 shrink-0">
           <button id="btn-new-workflow" type="button" title="Start a blank workflow from scratch" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px] font-semibold whitespace-nowrap">+ New</button>
+          <button id="btn-load-folder" type="button" title="Load workflows from a folder (.agenticWorkflows)" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px] font-medium whitespace-nowrap">Load Folder</button>
           <button id="btn-import-yaml" type="button" title="Import an existing workflow YAML file" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px] font-medium whitespace-nowrap">Import</button>
           <input id="import-yaml-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" class="hidden" />
+          <button id="btn-save-workflow" type="button" title="Save workflow YAML to disk (Cmd/Ctrl+S)" class="st-btn px-2.5 py-1 text-[11.5px] font-semibold whitespace-nowrap">Save</button>
           <button id="btn-format-yaml" type="button" class="st-btn st-btn--subtle hidden px-2 py-1 text-[11.5px] whitespace-nowrap">Format</button>
           <button id="btn-reset-preset" type="button" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px] whitespace-nowrap">Reset</button>
-          <button id="btn-download-yaml" type="button" title="Download workflow YAML" class="st-btn px-2.5 py-1 text-[11.5px] font-semibold whitespace-nowrap">YAML ↓</button>
+          <button id="btn-download-yaml" type="button" title="Download workflow YAML" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px] font-medium whitespace-nowrap">YAML ↓</button>
         </div>
+      </div>
+
+      <div id="active-file-path-bar" class="px-3 py-1 border-b flex items-center justify-between gap-2 text-[11px] font-mono shrink-0" style="background-color: var(--surface); border-color: var(--line); color: var(--muted);">
+        <span id="active-file-path-text" class="truncate" title="Unsaved draft">Unsaved draft</span>
+        <span id="active-file-dirty-badge" class="hidden shrink-0 font-sans text-[10.5px] font-medium" style="color: var(--action);">Unsaved changes</span>
       </div>
 
       <div id="yaml-parse-error" class="hidden px-3.5 py-2 border-b font-mono text-[11.5px] shrink-0" style="background-color: var(--danger-soft); border-color: var(--danger); color: var(--danger);"></div>
@@ -5918,6 +5927,7 @@ steps:
 `
     };
     const PRESETS = IS_GITHUB_PAGES ? { ...GITHUB_PAGES_PRESETS } : {};
+    const PRESET_FILES = {};
 
     const SNIPPETS = {
       step: `\n  - id: new_step\n    name: "New Workflow Step"\n    trigger:\n      type: after_step\n      from: [design]\n    inputs:\n      - name: design_doc.md\n        from: steps.design.outputs.design_doc.md\n        required: true\n    executor:\n      agent: orchestrator\n      model: orchestrator\n      effort: orchestrator\n    verification:\n      - id: check_output\n        type: deterministic\n        command: "npm test"\n        expectExitCode: 0\n    outputs:\n      - name: result.json\n    transitions:\n      on_pass:\n        goto: END\n`,
@@ -6083,6 +6093,9 @@ steps:
       selectedStepId: null,
       expandedBuilderSteps: new Set(),
       builderForkFilter: {},
+      currentFilePath: null,
+      loadedFolderPath: null,
+      isDirty: false,
       viewMode: 'english',
       diagramEngine: 'mermaid',
       diagramType: 'flow',
@@ -9779,13 +9792,39 @@ steps:
       });
     }
 
-    function syncBuilderToYAML(reRenderBuilder = false) {
+    function updateFilePathBar() {
+      const pathText = document.getElementById('active-file-path-text');
+      const dirtyBadge = document.getElementById('active-file-dirty-badge');
+      const saveBtn = document.getElementById('btn-save-workflow');
+      const displayPath = state.currentFilePath
+        ? state.currentFilePath
+        : state.loadedFolderPath
+        ? `${state.loadedFolderPath} (unsaved draft)`
+        : 'Unsaved draft';
+      if (pathText) {
+        pathText.textContent = displayPath;
+        pathText.title = displayPath;
+      }
+      if (dirtyBadge) {
+        dirtyBadge.classList.toggle('hidden', !state.isDirty);
+      }
+      if (saveBtn) {
+        saveBtn.textContent = state.isDirty ? 'Save •' : 'Save';
+        saveBtn.classList.toggle('st-btn--primary', Boolean(state.isDirty));
+      }
+    }
+
+    function syncBuilderToYAML(reRenderBuilder = false, markDirty = true) {
       if (!state.currentWorkflow) return;
       try {
         syncAutoStepInstructions(state.currentWorkflow);
         const dumped = jsyaml.dump(state.currentWorkflow, { indent: 2, lineWidth: 110, noRefs: true });
         el.yamlInput.value = dumped;
         updateLineNumbers();
+        if (markDirty) {
+          state.isDirty = true;
+          updateFilePathBar();
+        }
 
         const stepCount = Array.isArray(state.currentWorkflow.steps) ? state.currentWorkflow.steps.length : 0;
         el.editorStats.textContent = `${stepCount} step${stepCount === 1 ? '' : 's'}`;
@@ -11056,6 +11095,7 @@ steps:
 
       const parallelPeersMap = getParallelPeersMap(doc);
       const { labelByStep: vbStepLabels } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
+      const BRANCH_ACCENTS = ['#3b82f6', '#14b8a6', '#d97706', '#e11d48'];
 
       const renderStepCardHtml = (step, idx, { compact = false } = {}) => {
         if (!step || typeof step !== 'object') return '';
@@ -11974,13 +12014,15 @@ steps:
           const tabsHtml = [
             `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="all" class="vb-fork-tab st-seg-btn ${activeFilter === 'all' ? 'is-active' : ''} px-2.5 py-0.5 text-[11.5px]">All (${item.totalStepCount})</button>`,
             ...item.branches.map((br) => {
+              const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
               const isSel = activeFilter === br.index;
-              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab st-seg-btn ${isSel ? 'is-active' : ''} px-2.5 py-0.5 text-[11.5px] max-w-[160px] truncate">${escapeHtml(br.label)} (${br.stepIds.length})</button>`;
+              return `<button type="button" data-fork-id="${escapeHtml(item.id)}" data-branch-val="${br.index}" class="vb-fork-tab st-seg-btn ${isSel ? 'is-active' : ''} inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11.5px] max-w-[165px]"><span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${accent};"></span><span class="truncate">${escapeHtml(br.label)}</span><span class="opacity-70 shrink-0">(${br.stepIds.length})</span></button>`;
             }),
           ].join('');
 
           const branchesHtml = visibleBranches
             .map((br) => {
+              const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
               let innerHtml = '';
               if (br.isDirectBypass) {
                 innerHtml = `<div class="py-2 text-[12px]" style="color: var(--ink-secondary);">Direct to <span class="font-medium" style="color: var(--ink);">${escapeHtml(br.exitTargetName)}</span>${br.condition ? ` <span class="font-mono text-[11px]" style="color: var(--muted);">(${escapeHtml(br.condition)})</span>` : ''}</div>`;
@@ -11998,40 +12040,35 @@ steps:
               }
 
               return `
-                <div class="space-y-1.5">
-                  <div class="flex items-baseline justify-between gap-2 pl-0.5">
-                    <div class="flex items-baseline gap-1.5 min-w-0">
+                <div class="rounded-[10px] p-2.5 space-y-2 min-w-0" style="background-color: var(--panel-subtle); border: 1px solid var(--line); border-left: 2px solid ${accent};">
+                  <div class="flex items-baseline justify-between gap-2 px-0.5">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${accent};"></span>
                       <span class="text-[11.5px] font-medium shrink-0" style="color: var(--muted);">Branch ${br.index + 1}</span>
                       <span class="text-[11.5px]" style="color: var(--muted);">·</span>
                       <span class="text-[12.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(br.label)}</span>
                     </div>
-                    ${br.condition ? `<span class="font-mono text-[11px] truncate max-w-[180px]" style="color: var(--muted);" title="${escapeHtml(br.condition)}">${escapeHtml(br.condition)}</span>` : ''}
+                    ${br.condition ? `<span class="font-mono text-[11px] truncate max-w-[160px]" style="color: var(--muted);" title="${escapeHtml(br.condition)}">${escapeHtml(br.condition)}</span>` : ''}
                   </div>
-                  <div class="pl-3.5 space-y-1" style="border-left: 1px solid var(--line);">
-                    ${innerHtml}
-                    <div class="pt-0.5 text-[11px] font-mono" style="color: var(--muted);">
+                  <div class="space-y-1">${innerHtml}</div>
+                  <div class="flex items-center justify-end px-0.5 pt-0.5">
+                    <span class="text-[11px] font-mono" style="color: var(--muted);">
                       ${item.joinStepId ? `→ ${escapeHtml(item.joinStepName || item.joinStepId)}` : `→ ${escapeHtml(br.exitTargetName || 'END')}`}
-                    </div>
+                    </span>
                   </div>
                 </div>`;
             })
             .join('');
 
           html += `
-            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" class="py-1.5 space-y-3">
-              <div class="space-y-2">
-                <div class="flex items-center gap-2.5">
-                  <div class="flex-1 h-px" style="background-color: var(--line);"></div>
-                  <span class="text-[11.5px] font-medium whitespace-nowrap" style="color: var(--muted);">
-                    ${item.kind === 'parallel' ? 'Parallel' : 'Conditional'} from <span style="color: var(--ink-secondary);">${escapeHtml(item.sourceStepName)}</span> · ${item.branches.length} branches
-                  </span>
-                  <div class="flex-1 h-px" style="background-color: var(--line);"></div>
-                </div>
-                <div class="flex items-center justify-center">
-                  <div role="tablist" aria-label="Branch filter" class="st-seg inline-flex flex-wrap">${tabsHtml}</div>
-                </div>
+            <div data-vb-fork-id="${escapeHtml(item.id)}" data-vb-fork-source="${escapeHtml(item.sourceStepId)}" class="rounded-[12px] p-3 space-y-2.5" style="background-color: var(--surface); border: 1px solid var(--line);">
+              <div class="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <span class="text-[12px] font-medium" style="color: var(--muted);">
+                  ${item.kind === 'parallel' ? 'Parallel' : 'Conditional'} from <span class="font-semibold" style="color: var(--ink);">${escapeHtml(item.sourceStepName)}</span> · ${item.branches.length} branches
+                </span>
               </div>
-              <div class="space-y-4">
+              <div role="tablist" aria-label="Branch filter" class="st-seg inline-flex flex-wrap">${tabsHtml}</div>
+              <div class="space-y-2.5">
                 ${branchesHtml}
               </div>
             </div>`;
@@ -13517,12 +13554,18 @@ steps:
       state.customAgentSteps.clear();
       state.customModelSteps.clear();
       state.promptSnapshots.clear();
+      const meta = PRESET_FILES[presetKey] || null;
+      state.currentFilePath = meta?.filePath || null;
+      if (meta?.folder) state.loadedFolderPath = meta.folder;
+      state.isDirty = false;
       processYAML();
       maybeCheckWorkflowCheckpoint(true);
       if (state.targetRuntime !== 'portable' && state.currentWorkflow) {
         const changed = syncWorkflowStepsToRuntime(state.currentWorkflow, getActiveRuntimeProfile());
-        if (changed > 0) syncBuilderToYAML(true);
+        if (changed > 0) syncBuilderToYAML(true, false);
       }
+      state.isDirty = false;
+      updateFilePathBar();
     }
 
     let toastTimer = null;
@@ -13557,6 +13600,8 @@ steps:
     let debounceTimer = null;
     el.yamlInput.addEventListener('input', () => {
       updateLineNumbers();
+      state.isDirty = true;
+      updateFilePathBar();
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(processYAML, 240);
     });
@@ -13929,7 +13974,10 @@ steps:
       state.customAgentSteps.clear();
       state.customModelSteps.clear();
       state.promptSnapshots.clear();
-      syncBuilderToYAML(true);
+      state.currentFilePath = null;
+      state.isDirty = false;
+      syncBuilderToYAML(true, false);
+      updateFilePathBar();
       if (focusName && el.vbWfName) {
         el.vbWfName.focus();
         el.vbWfName.select();
@@ -13968,6 +14016,152 @@ steps:
       startBlankWorkflow();
     });
 
+    function registerWorkflowInSelectors(wf, labelPrefix = '') {
+      PRESETS[wf.id] = wf.yaml;
+      PRESET_FILES[wf.id] = {
+        filePath: wf.filePath || null,
+        folder: wf.folder || null,
+        file: wf.file || null,
+        name: wf.name || wf.file || wf.id,
+      };
+      [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
+        if (!sel) return;
+        let opt = sel.querySelector(`option[value="${CSS.escape(wf.id)}"]`);
+        if (!opt) {
+          opt = document.createElement('option');
+          opt.value = wf.id;
+          const newOpt = sel.querySelector('option[value="__new__"]');
+          if (newOpt) sel.insertBefore(opt, newOpt);
+          else sel.appendChild(opt);
+        }
+        opt.textContent = labelPrefix ? `${labelPrefix}${wf.name}` : wf.name;
+      });
+    }
+
+    async function loadWorkflowsFromFolder(dir) {
+      if (!dir) return;
+      try {
+        const res = await fetch(`./api/workflows/list?dir=${encodeURIComponent(dir)}`, { cache: 'no-store' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          showToast(data?.error || 'Could not load folder (requires local server)', true);
+          return;
+        }
+        state.loadedFolderPath = data.folder || dir;
+        const list = Array.isArray(data.workflows) ? data.workflows : [];
+        // Replace previous folder-loaded options (keep built-ins on GitHub Pages + __new__)
+        [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
+          if (!sel) return;
+          Array.from(sel.options).forEach((opt) => {
+            if (opt.value.startsWith('file:') || opt.value.startsWith('local:')) {
+              opt.remove();
+            }
+          });
+        });
+        list.forEach((wf) => registerWorkflowInSelectors(wf, ''));
+        if (list.length > 0) {
+          const first = list[0];
+          el.presetSelect.value = first.id;
+          const mSel = document.getElementById('mobile-preset-select');
+          if (mSel) mSel.value = first.id;
+          loadPreset(first.id);
+          showToast(`Loaded ${list.length} workflow${list.length === 1 ? '' : 's'} from ${data.folder}`);
+        } else {
+          if (state.currentWorkflow) {
+            state.currentWorkflow.workspace = { ...(state.currentWorkflow.workspace || {}), dir };
+            syncBuilderToYAML(true, false);
+          }
+          updateFilePathBar();
+          showToast(`No workflows in ${data.folder} yet — click Save to create one here`);
+        }
+      } catch (err) {
+        showToast(`Failed to load folder: ${err.message}`, true);
+      }
+    }
+
+    function openLoadFolderDialog() {
+      openFsPicker({
+        mode: 'dir',
+        title: 'Load workflows from folder',
+        subtitle: 'Loads .yaml workflows from <folder>/.agenticWorkflows (or the folder directly)',
+        initialPath: state.loadedFolderPath || state.currentWorkflow?.workspace?.dir || '',
+        onSelect: ({ dir }) => {
+          if (dir) loadWorkflowsFromFolder(dir);
+        },
+      });
+    }
+
+    async function persistWorkflowToDisk({ filePath = null, dir = null } = {}) {
+      const yamlText = el.yamlInput.value;
+      const wfId = state.currentWorkflow?.metadata?.id || 'workflow';
+      const workingDir = state.currentWorkflow?.workspace?.dir || '';
+      const res = await fetch('./api/workflows/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filePath: filePath || undefined,
+          dir: dir || undefined,
+          workingDir: workingDir || undefined,
+          workflowId: wfId,
+          yaml: yamlText,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `Save failed (${res.status})`);
+      }
+      state.currentFilePath = data.filePath;
+      state.loadedFolderPath = data.folder;
+      state.isDirty = false;
+      registerWorkflowInSelectors({ ...data, yaml: yamlText }, '');
+      el.presetSelect.value = data.id;
+      const mSel = document.getElementById('mobile-preset-select');
+      if (mSel) mSel.value = data.id;
+      updateFilePathBar();
+      showToast(`Saved ${data.filePath}`);
+    }
+
+    async function saveCurrentWorkflow() {
+      if (IS_GITHUB_PAGES || window.location.protocol === 'file:') {
+        document.getElementById('btn-download-yaml')?.click();
+        return;
+      }
+      const targetFile = state.currentFilePath;
+      const targetDir = state.currentWorkflow?.workspace?.dir || state.loadedFolderPath || '';
+      if (!targetFile && !targetDir) {
+        openFsPicker({
+          mode: 'dir',
+          title: 'Save workflow into folder',
+          subtitle: 'Saves into <folder>/.agenticWorkflows/<workflow-id>.yaml',
+          initialPath: '',
+          onSelect: async ({ dir }) => {
+            if (!dir) return;
+            try {
+              await persistWorkflowToDisk({ dir });
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          },
+        });
+        return;
+      }
+      try {
+        await persistWorkflowToDisk({ filePath: targetFile, dir: targetFile ? null : targetDir });
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    document.getElementById('btn-load-folder')?.addEventListener('click', openLoadFolderDialog);
+    document.getElementById('btn-load-folder-top')?.addEventListener('click', openLoadFolderDialog);
+    document.getElementById('btn-save-workflow')?.addEventListener('click', saveCurrentWorkflow);
+    window.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveCurrentWorkflow();
+      }
+    });
+
     const importYamlInput = document.getElementById('import-yaml-input');
     document.getElementById('btn-import-yaml')?.addEventListener('click', () => {
       if (importYamlInput) {
@@ -14004,8 +14198,11 @@ steps:
           state.selectedStepId = null;
           state.customAgentSteps.clear();
           state.customModelSteps.clear();
-      state.promptSnapshots.clear();
+          state.promptSnapshots.clear();
+          state.currentFilePath = null;
+          state.isDirty = true;
           processYAML();
+          updateFilePathBar();
           if (state.currentWorkflow?.steps?.[0]?.id) {
             state.expandedBuilderSteps = new Set([state.currentWorkflow.steps[0].id]);
             renderVisualBuilder();
@@ -17652,18 +17849,7 @@ steps:
             const data = await res.json();
             const list = Array.isArray(data?.workflows) ? data.workflows : [];
             if (list.length > 0) {
-              list.forEach((wf) => {
-                PRESETS[wf.id] = wf.yaml;
-                [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
-                  if (!sel || sel.querySelector(`option[value="${CSS.escape(wf.id)}"]`)) return;
-                  const opt = document.createElement('option');
-                  opt.value = wf.id;
-                  opt.textContent = `Local: ${wf.name}`;
-                  const newOpt = sel.querySelector('option[value="__new__"]');
-                  if (newOpt) sel.insertBefore(opt, newOpt);
-                  else sel.appendChild(opt);
-                });
-              });
+              list.forEach((wf) => registerWorkflowInSelectors(wf, ''));
               const firstLocal = list[0];
               el.presetSelect.value = firstLocal.id;
               const mSel = document.getElementById('mobile-preset-select');

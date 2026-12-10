@@ -156,31 +156,164 @@ function handleFsApi(reqUrl, res) {
   }
 }
 
+function expandUserPath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) return path.join(os.homedir(), s.slice(2));
+  return s;
+}
+
+function readWorkflowEntryFromFile(fullPath, idPrefix = 'file:') {
+  const content = fs.readFileSync(fullPath, 'utf8');
+  const file = path.basename(fullPath);
+  const stem = file.replace(/\.v\d+\.\d+\.ya?ml$|\.ya?ml$/i, '');
+  const nameMatch = content.match(/^\s*name:\s*['"]?([^'"\n]+)['"]?\s*$/m);
+  return {
+    id: `${idPrefix}${fullPath}`,
+    file,
+    filePath: fullPath,
+    folder: path.dirname(fullPath),
+    name: nameMatch ? nameMatch[1].trim() : stem,
+    yaml: content,
+  };
+}
+
 function handleLocalWorkflowsApi(res) {
-  const dir = path.join(ROOT, 'local-workflows');
-  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-    sendJson(res, 200, { workflows: [] });
+  const candidates = [
+    path.join(ROOT, '.agenticWorkflows'),
+    path.join(ROOT, 'local-workflows'),
+  ];
+  const workflows = [];
+  const seen = new Set();
+  try {
+    for (const dir of candidates) {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => /\.ya?ml$/i.test(f))
+        .sort();
+      for (const file of files) {
+        const fullPath = path.join(dir, file);
+        if (seen.has(fullPath)) continue;
+        seen.add(fullPath);
+        const entry = readWorkflowEntryFromFile(fullPath, 'local:');
+        workflows.push(entry);
+      }
+    }
+    sendJson(res, 200, { workflows, cwd: ROOT });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message, workflows: [] });
+  }
+}
+
+function handleWorkflowsListApi(rawUrl, res) {
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const rawDir = expandUserPath(parsed.searchParams.get('dir') || '');
+    const baseDir = rawDir ? path.resolve(rawDir) : ROOT;
+    if (!fs.existsSync(baseDir) || !fs.statSync(baseDir).isDirectory()) {
+      sendJson(res, 404, { ok: false, error: `Directory not found: ${baseDir}`, workflows: [] });
+      return;
+    }
+
+    const baseName = path.basename(baseDir);
+    let scanDir = baseDir;
+    let strictCheck = false;
+    if (baseName !== '.agenticWorkflows' && baseName !== 'local-workflows') {
+      const awfDir = path.join(baseDir, '.agenticWorkflows');
+      if (fs.existsSync(awfDir) && fs.statSync(awfDir).isDirectory()) {
+        scanDir = awfDir;
+      } else {
+        strictCheck = true;
+      }
+    }
+
+    const workflows = [];
+    const files = fs
+      .readdirSync(scanDir)
+      .filter((f) => /\.ya?ml$/i.test(f))
+      .sort();
+    for (const file of files) {
+      const fullPath = path.join(scanDir, file);
+      try {
+        if (!fs.statSync(fullPath).isFile()) continue;
+        const entry = readWorkflowEntryFromFile(fullPath, 'file:');
+        if (strictCheck && !/kind\s*:\s*["']?AgenticWorkflow["']?/i.test(entry.yaml)) continue;
+        workflows.push(entry);
+      } catch {
+        // skip unreadable file
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      baseDir,
+      folder: scanDir,
+      workflows,
+    });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message, workflows: [] });
+  }
+}
+
+async function handleWorkflowSaveApi(req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' });
     return;
   }
   try {
-    const files = fs
-      .readdirSync(dir)
-      .filter((f) => /\.ya?ml$/i.test(f))
-      .sort();
-    const workflows = files.map((file) => {
-      const content = fs.readFileSync(path.join(dir, file), 'utf8');
-      const id = file.replace(/\.v0\.4\.ya?ml$|\.ya?ml$/i, '');
-      const nameMatch = content.match(/^\s*name:\s*['"]?([^'"\n]+)['"]?\s*$/m);
-      return {
-        id: `local:${id}`,
-        file,
-        name: nameMatch ? nameMatch[1].trim() : id,
-        yaml: content,
-      };
+    const raw = await readRequestBody(req);
+    const body = raw ? JSON.parse(raw) : {};
+    const yamlText = typeof body.yaml === 'string' ? body.yaml : '';
+    if (!yamlText.trim()) {
+      sendJson(res, 400, { ok: false, error: 'Missing workflow YAML content' });
+      return;
+    }
+
+    let targetPath = '';
+    if (body.filePath && String(body.filePath).trim()) {
+      targetPath = path.resolve(expandUserPath(body.filePath));
+      if (!/\.ya?ml$/i.test(targetPath)) targetPath = `${targetPath}.yaml`;
+    } else {
+      const rawBase = expandUserPath(body.dir || body.workingDir || '');
+      if (!rawBase) {
+        sendJson(res, 400, { ok: false, error: 'Missing target directory (dir or workingDir)' });
+        return;
+      }
+      const baseDir = path.resolve(rawBase);
+      const baseName = path.basename(baseDir);
+      const targetFolder =
+        baseName === '.agenticWorkflows' || baseName === 'local-workflows'
+          ? baseDir
+          : path.join(baseDir, '.agenticWorkflows');
+      const slug =
+        String(body.workflowId || 'workflow')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'workflow';
+      targetPath = path.join(targetFolder, `${slug}.yaml`);
+    }
+
+    const folder = path.dirname(targetPath);
+    fs.mkdirSync(folder, { recursive: true });
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const normalizedYaml = yamlText.endsWith('\n') ? yamlText : `${yamlText}\n`;
+    fs.writeFileSync(tmpPath, normalizedYaml, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+
+    if (!workflowScanDirs.includes(folder)) {
+      workflowScanDirs.push(folder);
+    }
+
+    const entry = readWorkflowEntryFromFile(targetPath, 'file:');
+    sendJson(res, 200, {
+      ok: true,
+      ...entry,
     });
-    sendJson(res, 200, { workflows });
   } catch (err) {
-    sendJson(res, 500, { error: err.message, workflows: [] });
+    sendJson(res, 500, { ok: false, error: err.message });
   }
 }
 
@@ -1247,6 +1380,14 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath === '/api/local-workflows') {
     handleLocalWorkflowsApi(res);
+    return;
+  }
+  if (urlPath === '/api/workflows/list') {
+    handleWorkflowsListApi(rawUrl, res);
+    return;
+  }
+  if (urlPath === '/api/workflows/save') {
+    handleWorkflowSaveApi(req, res);
     return;
   }
   if (urlPath === '/api/run-step') {

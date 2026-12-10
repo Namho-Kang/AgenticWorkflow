@@ -2634,7 +2634,8 @@ export default class AgenticWorkflowBuilder extends View {
                     return outRows;
                   }
 
-                  // Fork Section (neutral 1px structural hairlines, zero nested boxes, zero rainbow rails)
+                  // Fork Card + per-Branch Cards with restrained branch colors (no violet, no dashed borders)
+                  const BRANCH_ACCENTS = ["#3b82f6", "#14b8a6", "#d97706", "#e11d48"];
                   const rawFilter = this.forkFilter[item.id];
                   const activeFilter =
                     typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
@@ -2644,6 +2645,7 @@ export default class AgenticWorkflowBuilder extends View {
                     activeFilter === "all" ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
                   const renderBranchSection = (br) => {
+                    const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
                     const branchCards = [];
                     if (br.isDirectBypass) {
                       branchCards.push(
@@ -2674,41 +2676,40 @@ export default class AgenticWorkflowBuilder extends View {
                       });
                     }
 
-                    return v_flex().id(`b-br-${item.id}-${br.index}`).w_full().gap(6)
+                    return h_flex().id(`b-br-${item.id}-${br.index}`).w_full().rounded(10).bg("#14171e").border_1().border_color(t.border).items_stretch().overflow_hidden()
+                      .child(div().w(2).flex_none().bg(accent))
                       .child(
-                        h_flex().items_center().justify_between().gap(6).px(2)
+                        v_flex().flex_1().min_w(0).p(9).gap(7)
                           .child(
-                            h_flex().items_center().gap(6).min_w(0).flex_1()
-                              .child(div().text_size(11).text_color("#848c99").flex_none().child(`Branch ${br.index + 1} ·`))
-                              .child(div().text_size(11.5).text_color("#e5e7eb").truncate().child(br.label))
-                          )
-                          .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color("#848c99").truncate().child(br.condition)))
-                      )
-                      .child(
-                        h_flex().w_full().items_stretch()
-                          .child(div().w(1).flex_none().bg("#262b35"))
-                          .child(
-                            v_flex().flex_1().min_w(0).pl(12).gap(4)
-                              .children(branchCards)
+                            h_flex().items_center().justify_between().gap(6).px(2)
                               .child(
-                                div().pt(2).text_size(10.5).text_color("#848c99")
+                                h_flex().items_center().gap(6).min_w(0).flex_1()
+                                  .child(div().size(6).rounded_full().bg(accent).flex_none())
+                                  .child(div().text_size(11).text_color("#848c99").flex_none().child(`Branch ${br.index + 1} ·`))
+                                  .child(div().text_size(11.5).text_color("#e5e7eb").truncate().child(br.label))
+                              )
+                              .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color("#848c99").truncate().child(br.condition)))
+                          )
+                          .child(v_flex().w_full().gap(4).children(branchCards))
+                          .child(
+                            h_flex().justify_end().px(2)
+                              .child(
+                                div().text_size(10.5).text_color("#848c99")
                                   .child(item.joinStepId ? `→ ${item.joinStepName || item.joinStepId}` : `→ ${br.exitTargetName || "END"}`)
                               )
                           )
                       );
                   };
 
-                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(500).py(6).gap(12)
+                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(524).rounded(12).bg("#0f1117").border_1().border_color(t.border).p(11).gap(10).my(4)
                     .child(
-                      v_flex().gap(8)
+                      v_flex().gap(7)
                         .child(
-                          h_flex().w_full().items_center().gap(8)
-                            .child(div().flex_1().h(1).bg("#242832"))
-                            .child(div().text_size(11).text_color("#94a3b8").child(`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`))
-                            .child(div().flex_1().h(1).bg("#242832"))
+                          div().px(2).text_size(11.5).text_color("#94a3b8")
+                            .child(`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`)
                         )
                         .child(
-                          h_flex().w_full().justify_center().items_center().gap(5).flex_wrap()
+                          h_flex().w_full().items_center().gap(5).flex_wrap()
                             .child(
                               this.pill(`ftab-${item.id}-all`, `All (${item.totalStepCount})`, activeFilter === "all", (_, cx) => {
                                 this.forkFilter[item.id] = "all";
@@ -2716,17 +2717,24 @@ export default class AgenticWorkflowBuilder extends View {
                               }, true)
                             )
                             .children(
-                              item.branches.map((br) =>
-                                this.pill(`ftab-${item.id}-${br.index}`, `${br.label} (${br.stepIds.length})`, activeFilter === br.index, (_, cx) => {
-                                  this.forkFilter[item.id] = br.index;
-                                  cx.notify();
-                                }, true)
-                              )
+                              item.branches.map((br) => {
+                                const accent = BRANCH_ACCENTS[br.index % BRANCH_ACCENTS.length];
+                                const isSelTab = activeFilter === br.index;
+                                return h_flex().id(`ftab-${item.id}-${br.index}`).items_center().gap(5).px(8).py(3).rounded(6).cursor_pointer()
+                                  .bg(isSelTab ? "#1d222c" : "#14171e")
+                                  .border_1().border_color(isSelTab ? "#475569" : t.border)
+                                  .on_click((_, cx) => {
+                                    this.forkFilter[item.id] = br.index;
+                                    cx.notify();
+                                  })
+                                  .child(div().size(6).rounded_full().bg(accent))
+                                  .child(div().text_size(10.5).text_color(isSelTab ? "#f3f4f6" : "#94a3b8").child(`${br.label} (${br.stepIds.length})`));
+                              })
                             )
                         )
                     )
                     .child(
-                      v_flex().id(`b-frows-${item.id}`).w_full().gap(14).children(visibleBranches.map(renderBranchSection))
+                      v_flex().id(`b-frows-${item.id}`).w_full().gap(10).children(visibleBranches.map(renderBranchSection))
                     );
 
                   return [forkBox];

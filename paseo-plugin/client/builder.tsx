@@ -625,6 +625,20 @@ export function WorkflowBuilderCore({
   // Precompute true-bypass skips, retry loops, lane routing, parallel peers, and incoming edges via shared core
   const gutterInfo = useMemo(() => computeBuilderGraph(doc?.steps ?? []), [doc?.steps]);
   const renderTree = useMemo(() => buildBuilderRenderTree(doc), [doc]);
+  const branchAccents = useMemo(
+    () => [
+      theme.colors.accent,
+      theme.colors.statusSuccess,
+      theme.colors.statusWarning,
+      theme.colors.statusDanger,
+    ],
+    [
+      theme.colors.accent,
+      theme.colors.statusSuccess,
+      theme.colors.statusWarning,
+      theme.colors.statusDanger,
+    ],
+  );
 
   const currentProviderObj = providers.find((p) => p.id === selectedProvider);
   const providerAgents = currentProviderObj?.agents ?? [];
@@ -4219,7 +4233,7 @@ export function WorkflowBuilderCore({
                 );
               }
 
-              // Fork Section (neutral 1px structural hairlines, zero nested boxes, zero rainbow rails)
+              // Fork Card + per-Branch Cards with restrained branch accents (theme tokens only)
               const rawFilter = forkFilter[item.id];
               const activeFilter: "all" | number =
                 typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
@@ -4231,25 +4245,32 @@ export function WorkflowBuilderCore({
                   : [item.branches[activeFilter]].filter(Boolean);
 
               return (
-                <View key={`tree-fork-${item.id}`} style={{ paddingVertical: 6, gap: 12 }}>
+                <View
+                  key={`tree-fork-${item.id}`}
+                  style={{
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    padding: compact ? 10 : 12,
+                    gap: 10,
+                  }}
+                >
                   {/* Fork Header + Segmented Branch Filter */}
                   <View style={{ gap: 8 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                      <View style={{ flex: 1, height: 1, backgroundColor: theme.colors.border }} />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: "500",
-                          color: theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`}
-                      </Text>
-                      <View style={{ flex: 1, height: 1, backgroundColor: theme.colors.border }} />
-                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "500",
+                        color: theme.colors.foregroundMuted,
+                        paddingHorizontal: 2,
+                      }}
+                    >
+                      {`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`}
+                    </Text>
 
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => setForkFilter((prev) => ({ ...prev, [item.id]: "all" }))}
@@ -4261,7 +4282,7 @@ export function WorkflowBuilderCore({
                           borderColor:
                             activeFilter === "all" ? theme.colors.foreground : theme.colors.border,
                           backgroundColor:
-                            activeFilter === "all" ? theme.colors.surface2 : theme.colors.surface0,
+                            activeFilter === "all" ? theme.colors.surface2 : theme.colors.surface1,
                         }}
                       >
                         <Text
@@ -4278,6 +4299,7 @@ export function WorkflowBuilderCore({
                         </Text>
                       </Pressable>
                       {item.branches.map((br) => {
+                        const accent = branchAccents[br.index % branchAccents.length];
                         const isSelTab = activeFilter === br.index;
                         return (
                           <Pressable
@@ -4287,14 +4309,25 @@ export function WorkflowBuilderCore({
                               setForkFilter((prev) => ({ ...prev, [item.id]: br.index }))
                             }
                             style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 6,
                               paddingHorizontal: 10,
                               paddingVertical: 5,
                               borderRadius: 7,
                               borderWidth: 1,
                               borderColor: isSelTab ? theme.colors.foreground : theme.colors.border,
-                              backgroundColor: isSelTab ? theme.colors.surface2 : theme.colors.surface0,
+                              backgroundColor: isSelTab ? theme.colors.surface2 : theme.colors.surface1,
                             }}
                           >
+                            <View
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: 3,
+                                backgroundColor: accent,
+                              }}
+                            />
                             <Text
                               numberOfLines={1}
                               style={{
@@ -4313,76 +4346,90 @@ export function WorkflowBuilderCore({
                     </View>
                   </View>
 
-                  {/* Branch Sections (neutral 1px left tree rail, flush right edge) */}
-                  <View style={{ gap: 16 }}>
-                    {visibleBranches.map((br) => (
-                      <View key={`fcol-${item.id}-${br.index}`} style={{ gap: 6 }}>
-                        {/* Branch Header */}
+                  {/* Per-Branch Cards (clean 1px card + subtle 2px left branch color) */}
+                  <View style={{ gap: 10 }}>
+                    {visibleBranches.map((br) => {
+                      const accent = branchAccents[br.index % branchAccents.length];
+                      return (
                         <View
+                          key={`fcol-${item.id}-${br.index}`}
                           style={{
-                            flexDirection: "row",
-                            alignItems: "baseline",
-                            justifyContent: "space-between",
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            borderLeftWidth: 2,
+                            borderLeftColor: accent,
+                            backgroundColor: theme.colors.surface1,
+                            padding: 10,
                             gap: 8,
-                            paddingLeft: 2,
                           }}
                         >
+                          {/* Branch Header */}
                           <View
                             style={{
                               flexDirection: "row",
-                              alignItems: "baseline",
-                              gap: 6,
-                              flex: 1,
-                              minWidth: 0,
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              paddingHorizontal: 2,
                             }}
                           >
-                            <Text
+                            <View
                               style={{
-                                fontSize: 11.5,
-                                fontWeight: "500",
-                                color: theme.colors.foregroundMuted,
-                              }}
-                            >
-                              {`Branch ${br.index + 1} ·`}
-                            </Text>
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                fontSize: 12.5,
-                                fontWeight: "600",
-                                color: theme.colors.foreground,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
                                 flex: 1,
+                                minWidth: 0,
                               }}
                             >
-                              {br.label}
-                            </Text>
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  backgroundColor: accent,
+                                }}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "500",
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {`Branch ${br.index + 1} ·`}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                  flex: 1,
+                                }}
+                              >
+                                {br.label}
+                              </Text>
+                            </View>
+                            {br.condition ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  fontSize: 11,
+                                  color: theme.colors.foregroundMuted,
+                                  fontFamily: "monospace",
+                                  maxWidth: 140,
+                                }}
+                              >
+                                {br.condition}
+                              </Text>
+                            ) : null}
                           </View>
-                          {br.condition ? (
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                fontSize: 11,
-                                color: theme.colors.foregroundMuted,
-                                fontFamily: "monospace",
-                                maxWidth: 140,
-                              }}
-                            >
-                              {br.condition}
-                            </Text>
-                          ) : null}
-                        </View>
 
-                        {/* Branch Rail + Steps */}
-                        <View
-                          style={{
-                            borderLeftWidth: 1,
-                            borderLeftColor: theme.colors.border,
-                            paddingLeft: 12,
-                            gap: 4,
-                          }}
-                        >
+                          {/* Branch Steps */}
                           {br.isDirectBypass ? (
-                            <View style={{ paddingVertical: 6, gap: 2 }}>
+                            <View style={{ paddingVertical: 4, gap: 2 }}>
                               <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
                                 {`Direct to ${br.exitTargetName}`}
                               </Text>
@@ -4477,21 +4524,22 @@ export function WorkflowBuilderCore({
                           )}
 
                           {/* Quiet Branch Exit Line */}
-                          <Text
-                            style={{
-                              paddingTop: 4,
-                              fontSize: 11,
-                              color: theme.colors.foregroundMuted,
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            {item.joinStepId
-                              ? `→ ${item.joinStepName || item.joinStepId}`
-                              : `→ ${br.exitTargetName || "END"}`}
-                          </Text>
+                          <View style={{ alignItems: "flex-end", paddingHorizontal: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                                fontFamily: "monospace",
+                              }}
+                            >
+                              {item.joinStepId
+                                ? `→ ${item.joinStepName || item.joinStepId}`
+                                : `→ ${br.exitTargetName || "END"}`}
+                            </Text>
+                          </View>
                         </View>
-                      </View>
-                    ))}
+                      );
+                    })}
                   </View>
                 </View>
               );
