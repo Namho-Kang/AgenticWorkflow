@@ -2341,7 +2341,7 @@ export default class AgenticWorkflowCanvas extends View {
       ? chosenPort
         ? [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`, "--port", String(chosenPort)]
         : [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`]
-      : [NODE_BIN, `${REPO_ROOT}/scripts/workflow-runner.mjs`, "--daemon", "--mode", st.mode || "live"];
+      : [NODE_BIN, `${REPO_ROOT}/scripts/workflow-runner.mjs`, "--daemon", "--herdr", "--mode", st.mode || "live"];
 
     appendLog("", `[Trigger] Launching ${tabName}${chosenPort ? ` on port ${chosenPort}` : ""} in new tab…`, "info");
     cx.notify();

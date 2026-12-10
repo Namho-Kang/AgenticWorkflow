@@ -262,9 +262,8 @@ async function handleRunStepApi(req, res) {
     const gateResults = [];
     let herdrResult = null;
 
-    // Stage 2 Herdr Live Bridge: if mode === 'live' and a Herdr server is running,
-    // execute the step's real AI agent inside an isolated Herdr pane first!
-    if (mode === 'live' && payload.useHerdr !== false) {
+    // Optional Herdr bridge: only when caller explicitly opts in with useHerdr === true
+    if (mode === 'live' && payload.useHerdr === true) {
       const hStatus = getHerdrStatus({ session: payload.herdrSession || null });
       if (hStatus.running) {
         herdrResult = runStepInHerdr({
@@ -789,7 +788,7 @@ function launchWorkflowAsync({
   runtimeId = null,
   cwd = ROOT,
   startStepId = null,
-  useHerdr = true,
+  useHerdr = false,
   resume = false,
   checkpoint = null,
   waitForHumanGate = false,
@@ -998,7 +997,7 @@ async function handleInlineWorkflowRunApi(rawUrl, req, res) {
       runtimeId,
       cwd,
       startStepId: body.startStepId || null,
-      useHerdr: body.useHerdr !== false,
+      useHerdr: body.useHerdr === true,
       resume: Boolean(body.resume),
       checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
       waitForHumanGate: body.autoApproveHuman !== true,
@@ -1053,7 +1052,7 @@ async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
       runtimeId,
       cwd,
       startStepId: body.startStepId || null,
-      useHerdr: body.useHerdr !== false,
+      useHerdr: body.useHerdr === true,
       resume: Boolean(body.resume),
       checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
       waitForHumanGate: body.autoApproveHuman !== true,
@@ -1166,7 +1165,7 @@ async function handleWebhookRequest(candidates, rawUrl, req, res) {
     runtimeId: body?.runtimeId || null,
     cwd: ROOT,
     startStepId: matchedHook.stepId || null,
-    useHerdr: body?.useHerdr !== false,
+    useHerdr: body?.useHerdr === true,
   });
 
   sendJson(res, 202, {

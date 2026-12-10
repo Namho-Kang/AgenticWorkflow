@@ -523,7 +523,77 @@ function resolveProviderRuntime(runtimeId, step, catalog) {
   };
 }
 
-function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { headlessDirect = false } = {}) {
+const CLAUDE_BUILTIN_AGENTS = new Set([
+  'claude',
+  'claude-code-guide',
+  'explore',
+  'general-purpose',
+  'plan',
+  'statusline-setup',
+  'web-fetch',
+]);
+
+function scanAgentNamesInDir(dirPath, outSet) {
+  try {
+    if (!dirPath || !fs.existsSync(dirPath)) return;
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!/\.(md|markdown|yaml|yml|json)$/i.test(ent.name)) continue;
+      const stem = ent.name.replace(/\.(md|markdown|yaml|yml|json)$/i, '').trim().toLowerCase();
+      if (stem) outSet.add(stem);
+      if (/\.(md|markdown)$/i.test(ent.name)) {
+        try {
+          const head = fs.readFileSync(path.join(dirPath, ent.name), 'utf8').slice(0, 600);
+          const fmMatch = head.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+          if (fmMatch) {
+            const nameMatch = fmMatch[1].match(/^\s*name\s*:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
+            if (nameMatch?.[1]) outSet.add(nameMatch[1].trim().toLowerCase());
+          }
+        } catch {
+          // ignore unreadable frontmatter
+        }
+      }
+    }
+  } catch {
+    // ignore missing or inaccessible agent dir
+  }
+}
+
+function isAgentInstalledForCli(kind, agentName, cwd) {
+  const norm = String(agentName || '').trim().toLowerCase();
+  if (!norm) return false;
+  const home = os.homedir();
+  const baseCwd = cwd ? path.resolve(cwd) : process.cwd();
+  const found = new Set();
+
+  if (kind === 'claude') {
+    if (CLAUDE_BUILTIN_AGENTS.has(norm)) return true;
+    scanAgentNamesInDir(path.join(baseCwd, '.claude', 'agents'), found);
+    scanAgentNamesInDir(path.join(home, '.claude', 'agents'), found);
+    return found.has(norm);
+  }
+  if (kind === 'agy') {
+    scanAgentNamesInDir(path.join(baseCwd, '.agents'), found);
+    scanAgentNamesInDir(path.join(baseCwd, '.agents', 'agents'), found);
+    scanAgentNamesInDir(path.join(home, '.gemini', 'config', 'agents'), found);
+    scanAgentNamesInDir(path.join(home, '.gemini', 'agents'), found);
+    return found.has(norm);
+  }
+  if (kind === 'opencode') {
+    scanAgentNamesInDir(path.join(baseCwd, '.opencode', 'agents'), found);
+    scanAgentNamesInDir(path.join(home, '.config', 'opencode', 'agents'), found);
+    return found.has(norm);
+  }
+  if (kind === 'kiro') {
+    scanAgentNamesInDir(path.join(baseCwd, '.kiro', 'agents'), found);
+    scanAgentNamesInDir(path.join(home, '.kiro', 'agents'), found);
+    return found.has(norm);
+  }
+  return true;
+}
+
+function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { headlessDirect = false, cwd = null } = {}) {
   const binLower = String(binary || '').toLowerCase();
   const kind =
     runtimeId === 'claude-code' || binLower.endsWith('/claude') || binLower === 'claude'
@@ -569,7 +639,10 @@ function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { hea
   const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : '';
 
   const rawAgent = String(step?.executor?.agent || '').trim();
-  const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : '';
+  const requestedAgent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : '';
+  const agentInstalled = requestedAgent ? isAgentInstalledForCli(kind, requestedAgent, cwd) : false;
+  const agent = agentInstalled ? requestedAgent : '';
+  const skippedAgent = requestedAgent && !agentInstalled ? requestedAgent : '';
 
   const argv = [binary];
   let postLaunchPrompt = null;
@@ -626,7 +699,7 @@ function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { hea
     argv.push(prompt);
   }
 
-  return { argv, postLaunchPrompt, kind, model, effort, agent };
+  return { argv, postLaunchPrompt, kind, model, effort, agent, skippedAgent };
 }
 
 // ---------------------------------------------------------------------------
@@ -701,9 +774,20 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
   const safeStep = String(step.id || 'step').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20).toLowerCase();
   const safeWf = String(workflowId || 'workflow').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20);
   const termName = `${safeStep}_${String(Date.now()).slice(-4)}_${crypto.randomBytes(1).toString('hex')}`.slice(0, 31);
-  const { argv, postLaunchPrompt, kind, model, effort } = buildProviderInvocation(runtimeId, binary, step, prompt, profile, {
-    headlessDirect: false,
-  });
+  const { argv, postLaunchPrompt, kind, model, effort, skippedAgent } = buildProviderInvocation(
+    runtimeId,
+    binary,
+    step,
+    prompt,
+    profile,
+    {
+      headlessDirect: false,
+      cwd,
+    }
+  );
+  if (skippedAgent) {
+    onLog(`[Herdr Core] Agent "${skippedAgent}" not found locally — omitting --agent and using step prompt role.`);
+  }
 
   onLog(`[Herdr Core] Launching persistent session "${termName}" (${kind}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''})`);
 
@@ -801,20 +885,22 @@ async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, 
 
   const readRes = runHcCmd(['read', termAddr], { timeout: 15000 });
   const transcript = typeof readRes.data === 'string' ? readRes.data : readRes.stdout || '';
+  const detailSnippet = transcript.trim().slice(-600);
+  const fullError = !ok && error && detailSnippet ? `${error} — ${detailSnippet}` : error;
 
-  onLog(`[Herdr Core] Session "${termAddr}" ${ok ? 'completed' : `failed: ${error}`}`);
+  onLog(`[Herdr Core] Session "${termAddr}" ${ok ? 'completed' : `failed: ${fullError}`}`);
 
   return {
     ok,
     backend: 'hc',
     terminal: termAddr,
     stdout: transcript,
-    stderr: error || '',
-    error,
+    stderr: fullError || '',
+    error: fullError,
   };
 }
 
-async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, catalog, useHerdr, timeoutSec, onLog }) {
+async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, catalog, useHerdr = false, timeoutSec, onLog }) {
   const resolved = resolveProviderRuntime(runtimeId, step, catalog);
   if (!resolved.binary) {
     return {
@@ -826,7 +912,7 @@ async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, ca
     };
   }
 
-  if (useHerdr !== false) {
+  if (useHerdr === true) {
     const hStatus = getHerdrStatus();
     if (hStatus.hc?.running) {
       return runAgentViaHerdrCore({
@@ -843,15 +929,18 @@ async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, ca
     }
   }
 
-  const { argv, kind, model, effort } = buildProviderInvocation(
+  const { argv, kind, model, effort, skippedAgent } = buildProviderInvocation(
     resolved.runtimeId,
     resolved.binary,
     step,
     prompt,
     resolved.profile,
-    { headlessDirect: true }
+    { headlessDirect: true, cwd }
   );
 
+  if (skippedAgent) {
+    onLog(`[CLI] Agent "${skippedAgent}" not found locally — omitting --agent and using step prompt role.`);
+  }
   onLog(`[CLI] Running ${kind} (${argv[0]}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''}) timeout=${timeoutSec}s`);
   const res = await spawnAsync(argv[0], argv.slice(1), {
     cwd,
@@ -860,13 +949,20 @@ async function executeAgentPrompt({ step, workflowId, cwd, prompt, runtimeId, ca
   });
 
   const ok = res.exitCode === 0 && !res.timedOut && !res.error;
+  const detail = (res.stderr || res.stdout || '').trim().slice(-800);
+  const errorMsg = ok
+    ? null
+    : res.error || (detail ? `CLI exited with code ${res.exitCode}: ${detail}` : `CLI exited with code ${res.exitCode}`);
+  if (ok) {
+    onLog(`[CLI] ${kind} completed (exit 0)`);
+  }
   return {
     ok,
     backend: 'cli',
     exitCode: res.exitCode,
     stdout: res.stdout,
     stderr: res.stderr,
-    error: ok ? null : res.error || res.stderr.trim() || `CLI exited with code ${res.exitCode}`,
+    error: errorMsg,
   };
 }
 
@@ -1016,7 +1112,7 @@ export async function executeWorkflowHeadless(
     runtimeId = null,
     cwd = null,
     onEvent = null,
-    useHerdr = true,
+    useHerdr = false,
     depth = 0,
     runId: providedRunId = null,
     startStepId = null,
@@ -1730,7 +1826,7 @@ export function startTriggerScheduler({
   onEvent = null,
   onRunStart = null,
   tickMs = 20000,
-  useHerdr = true,
+  useHerdr = false,
 } = {}) {
   const firedBuckets = new Map(); // dedupKey -> timestampMs
   const history = [];
@@ -1873,7 +1969,7 @@ function parseCliArgs(argv) {
     runtime: null,
     cwd: null,
     vars: {},
-    useHerdr: true,
+    useHerdr: false,
     json: false,
     help: false,
   };
@@ -1888,6 +1984,7 @@ function parseCliArgs(argv) {
     else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i];
     else if (a === '--runtime' && argv[i + 1]) opts.runtime = argv[++i];
     else if (a === '--cwd' && argv[i + 1]) opts.cwd = argv[++i];
+    else if (a === '--herdr') opts.useHerdr = true;
     else if (a === '--no-herdr') opts.useHerdr = false;
     else if (a === '--json') opts.json = true;
     else if (a === '--var' && argv[i + 1]) {
@@ -1921,7 +2018,8 @@ Options:
   --var <k=v>         Set workspace variable (may be repeated)
   --runtime <id>      Provider runtime ID (e.g. claude-code, codex, antigravity)
   --cwd <dir>         Override working directory
-  --no-herdr          Skip Herdr Core and invoke provider CLI directly
+  --herdr             Run agent sessions via Herdr Core (for Herdr plugin daemons)
+  --no-herdr          Invoke provider CLI directly (default)
   --json              Emit NDJSON events (with --once) or JSON (with --list-triggers)
   -h, --help          Show this help message
 `);
