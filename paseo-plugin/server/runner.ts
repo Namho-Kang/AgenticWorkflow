@@ -111,44 +111,149 @@ function extractEffortsFromModels(models: ProviderModelOption[]): string[] {
   return ordered;
 }
 
-function detectProviderAgents(providerId: string, cwd?: string): string[] {
-  const pid = String(providerId || "").toLowerCase();
-  const home = os.homedir();
-  const dirs: string[] = [];
-  if (pid.includes("claude")) {
-    dirs.push(path.join(home, ".claude", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".claude", "agents"));
-  } else if (pid.includes("codex")) {
-    dirs.push(path.join(home, ".codex", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".codex", "agents"));
-  } else if (pid.includes("gemini") || pid.includes("antigravity") || pid === "agy") {
-    dirs.push(path.join(home, ".gemini", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".gemini", "agents"), path.join(cwd, ".agents"));
-  } else if (pid.includes("opencode")) {
-    dirs.push(path.join(home, ".config", "opencode", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".opencode", "agents"));
-  } else if (pid.includes("kiro")) {
-    dirs.push(path.join(home, ".kiro", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".kiro", "agents"));
-  } else if (pid.includes("hermes")) {
-    dirs.push(path.join(home, ".hermes", "agents"));
-    if (cwd) dirs.push(path.join(cwd, ".hermes", "agents"));
+function isReadableAgentFile(dir: string, entry: fs.Dirent): boolean {
+  if (entry.isFile()) return true;
+  if (entry.isSymbolicLink()) {
+    try {
+      return fs.statSync(path.join(dir, entry.name)).isFile();
+    } catch {
+      return false;
+    }
   }
-  const found = new Set<string>();
+  return false;
+}
+
+function parseMarkdownFrontmatterField(text: string, field: string): string | null {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return null;
+  const re = new RegExp(`^\\s*${field}\\s*:\\s*["']?([^"'\\r\\n#]+)["']?`, "m");
+  const hit = m[1].match(re);
+  return hit?.[1]?.trim() || null;
+}
+
+function scanProviderAgentFiles(dirs: string[]): { agents: string[]; models: string[] } {
+  const agents = new Set<string>();
+  const models = new Set<string>();
   for (const dir of dirs) {
     try {
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        if (!/\.(md|ya?ml|json|toml)$/i.test(entry.name)) continue;
-        const name = entry.name.replace(/\.(md|ya?ml|json|toml)$/i, "").trim();
-        if (name && name.toLowerCase() !== "readme") found.add(name);
+        if (!isReadableAgentFile(dir, entry)) continue;
+        const lower = entry.name.toLowerCase();
+        if (!/\.(md|ya?ml|json|toml)$/i.test(lower)) continue;
+        if (/^readme\.(md|ya?ml|json|toml)$/i.test(lower)) continue;
+        const fullPath = path.join(dir, entry.name);
+        let parsedName = "";
+        let parsedModel = "";
+        try {
+          const text = fs.readFileSync(fullPath, "utf8");
+          if (lower.endsWith(".json")) {
+            const data = JSON.parse(text) as { name?: unknown; model?: unknown };
+            if (typeof data?.name === "string" && data.name.trim()) parsedName = data.name.trim();
+            if (typeof data?.model === "string" && data.model.trim()) parsedModel = data.model.trim();
+          } else if (lower.endsWith(".md")) {
+            parsedName = parseMarkdownFrontmatterField(text, "name") || "";
+            parsedModel = parseMarkdownFrontmatterField(text, "model") || "";
+          } else {
+            const nm = text.match(/^\s*name\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
+            const mm = text.match(/^\s*model\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
+            if (nm?.[1]) parsedName = nm[1].trim();
+            if (mm?.[1]) parsedModel = mm[1].trim();
+          }
+        } catch {
+          // fallback to filename stem
+        }
+        const fallbackName = entry.name.replace(/\.(md|ya?ml|json|toml)$/i, "").trim();
+        const finalName = parsedName || fallbackName;
+        if (finalName && finalName.toLowerCase() !== "readme") agents.add(finalName);
+        if (parsedModel) models.add(parsedModel);
       }
     } catch {
       // ignore unreadable dirs
     }
   }
-  return Array.from(found).sort((a, b) => a.localeCompare(b));
+  return {
+    agents: Array.from(agents).sort((a, b) => a.localeCompare(b)),
+    models: Array.from(models),
+  };
+}
+
+function getProviderAgentDirs(providerId: string, cwd?: string): string[] {
+  const pid = String(providerId || "").toLowerCase();
+  const home = os.homedir();
+  const projectDirs: string[] = [];
+  if (cwd) {
+    const resolved = path.resolve(cwd);
+    const base = path.basename(resolved);
+    if (base === ".agenticWorkflows" || base === "local-workflows") {
+      projectDirs.push(path.dirname(resolved), resolved);
+    } else {
+      projectDirs.push(resolved);
+    }
+  }
+  const dirs: string[] = [];
+  if (pid.includes("claude")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".claude", "agents"));
+    dirs.push(path.join(home, ".claude", "agents"));
+  } else if (pid.includes("codex")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".codex", "agents"));
+    dirs.push(path.join(home, ".codex", "agents"));
+  } else if (pid.includes("gemini") || pid.includes("antigravity") || pid === "agy") {
+    for (const p of projectDirs) {
+      dirs.push(path.join(p, ".gemini", "agents"), path.join(p, ".agents"));
+    }
+    dirs.push(path.join(home, ".gemini", "agents"));
+  } else if (pid.includes("opencode")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".opencode", "agents"));
+    dirs.push(path.join(home, ".config", "opencode", "agents"));
+  } else if (pid.includes("kiro")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".kiro", "agents"));
+    dirs.push(path.join(home, ".kiro", "agents"));
+  } else if (pid.includes("hermes")) {
+    for (const p of projectDirs) dirs.push(path.join(p, ".hermes", "agents"));
+    dirs.push(path.join(home, ".hermes", "agents"));
+  }
+  return dirs;
+}
+
+function detectProviderAgents(providerId: string, cwd?: string): string[] {
+  return scanProviderAgentFiles(getProviderAgentDirs(providerId, cwd)).agents;
+}
+
+function appendLocalKiroProviderIfPresent(results: ProviderSummary[], cwd?: string): void {
+  if (results.some((p) => p.id.toLowerCase().includes("kiro"))) return;
+  const home = os.homedir();
+  const dirs = getProviderAgentDirs("kiro", cwd);
+  const scan = scanProviderAgentFiles(dirs);
+  const cliCfgPath = path.join(home, ".kiro", "settings", "cli.json");
+  let cliDefaultModel: string | null = null;
+  try {
+    if (fs.existsSync(cliCfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cliCfgPath, "utf8")) as { model?: unknown };
+      if (typeof cfg?.model === "string" && cfg.model.trim()) {
+        cliDefaultModel = cfg.model.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const hasKiroDir =
+    fs.existsSync(path.join(home, ".kiro")) ||
+    dirs.some((d) => fs.existsSync(d)) ||
+    scan.agents.length > 0;
+  if (!hasKiroDir) return;
+  const models = Array.from(
+    new Set([...(cliDefaultModel ? [cliDefaultModel] : []), ...scan.models]),
+  );
+  results.push({
+    id: "kiro",
+    name: "Kiro",
+    available: false,
+    models,
+    efforts: ["low", "medium", "high"],
+    agents: scan.agents,
+    defaultModel: cliDefaultModel ?? models[0] ?? null,
+  });
 }
 
 export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<ProviderSummary[]> {
@@ -196,11 +301,12 @@ export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<Prov
         available,
         models: modelIds,
         efforts,
-        agents: available ? detectProviderAgents(entry.provider, cwd) : [],
+        agents: detectProviderAgents(entry.provider, cwd),
         defaultModel,
       });
     }
 
+    appendLocalKiroProviderIfPresent(results, cwd);
     return results;
   } catch {
     // Fallback to listAvailable + listModels if snapshot is unavailable
@@ -231,10 +337,11 @@ export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<Prov
           available: p.available,
           models: modelIds,
           efforts: extractEffortsFromModels(selectable),
-          agents: p.available ? detectProviderAgents(p.provider, cwd) : [],
+          agents: detectProviderAgents(p.provider, cwd),
           defaultModel,
         });
       }
+      appendLocalKiroProviderIfPresent(results, cwd);
       return results;
     } catch {
       return [];

@@ -133,8 +133,15 @@ export default function contribute(server: PluginServerContext) {
     return { yaml: stringifyYaml(input.doc) };
   });
 
-  server.handle(workflowProvidersRpc, async (_input, ctx) => {
-    const providers = await listProviders(ctx.paseo);
+  server.handle(workflowProvidersRpc, async (input, ctx) => {
+    const cwd =
+      input?.workspaceId || input?.cwd
+        ? await resolveWorkspaceCwd(ctx.paseo, {
+            workspaceId: input.workspaceId,
+            cwd: input.cwd,
+          })
+        : undefined;
+    const providers = await listProviders(ctx.paseo, cwd);
     return { providers };
   });
 

@@ -417,7 +417,10 @@ export const workflowStringifyRpc = defineRpc({
 
 export const workflowProvidersRpc = defineRpc({
   name: "workflow.providers",
-  input: z.object({}),
+  input: z.object({
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+  }),
   output: z.object({
     providers: z.array(ProviderSummarySchema),
   }),

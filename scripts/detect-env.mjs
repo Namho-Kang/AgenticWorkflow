@@ -32,6 +32,7 @@ function parseArgs(argv) {
     out: path.resolve(process.cwd(), 'env-profile.json'),
     config: null,
     stdout: false,
+    agentsOnly: false,
     noOllama: false,
     help: false,
   };
@@ -41,6 +42,7 @@ function parseArgs(argv) {
     else if (a === '--out' && argv[i + 1]) args.out = path.resolve(argv[++i]);
     else if (a === '--config' && argv[i + 1]) args.config = path.resolve(argv[++i]);
     else if (a === '--stdout') args.stdout = true;
+    else if (a === '--agents-only') args.agentsOnly = true;
     else if (a === '--no-ollama') args.noOllama = true;
     else if (a === '--help' || a === '-h') args.help = true;
   }
@@ -114,6 +116,8 @@ function findBinary(candidates) {
       : [
           path.join(home, '.local/agy/bin'),
           path.join(home, '.local/bin'),
+          path.join(home, '.kiro/bin'),
+          '/Applications/Kiro.app/Contents/Resources/app/bin',
           '/opt/homebrew/bin',
           '/usr/local/bin',
           path.join(home, '.npm-global/bin'),
@@ -498,19 +502,91 @@ function parseSimpleTomlModels(tomlText) {
   return { models: uniqueStrings(models), defaultModel, effort };
 }
 
-function scanMarkdownAgents(dirs) {
+function isReadableAgentFile(dir, entry) {
+  if (entry.isFile()) return true;
+  if (entry.isSymbolicLink()) {
+    try {
+      return fs.statSync(path.join(dir, entry.name)).isFile();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function scanAgentDirs(dirs) {
   const agents = [];
   const models = [];
   for (const dir of dirs) {
     for (const entry of listDirSafe(dir)) {
-      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
-      const fm = parseFrontmatter(readTextSafe(path.join(dir, entry.name)));
-      const agentName = fm.name || entry.name.replace(/\.md$/i, '');
-      if (agentName) agents.push(agentName);
-      if (fm.model) models.push(fm.model);
+      if (!isReadableAgentFile(dir, entry)) continue;
+      const lower = entry.name.toLowerCase();
+      if (lower === 'readme.md' || lower === 'readme.json' || lower === 'readme.txt') continue;
+      const fullPath = path.join(dir, entry.name);
+      if (lower.endsWith('.json')) {
+        const data = readJsonSafe(fullPath);
+        const agentName =
+          (typeof data?.name === 'string' && data.name.trim()) ||
+          entry.name.replace(/\.json$/i, '').trim();
+        if (agentName) agents.push(agentName);
+        if (typeof data?.model === 'string' && data.model.trim()) models.push(data.model.trim());
+      } else if (lower.endsWith('.md')) {
+        const fm = parseFrontmatter(readTextSafe(fullPath));
+        const agentName =
+          (typeof fm.name === 'string' && fm.name.trim()) ||
+          entry.name.replace(/\.md$/i, '').trim();
+        if (agentName) agents.push(agentName);
+        if (typeof fm.model === 'string' && fm.model.trim()) models.push(fm.model.trim());
+      } else if (/\.(ya?ml|toml)$/i.test(lower)) {
+        const raw = readTextSafe(fullPath) || '';
+        const nameMatch = raw.match(/^\s*name\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
+        const modelMatch = raw.match(/^\s*model\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
+        const agentName = (nameMatch?.[1] || entry.name.replace(/\.(ya?ml|toml)$/i, '')).trim();
+        if (agentName) agents.push(agentName);
+        if (modelMatch?.[1]?.trim()) models.push(modelMatch[1].trim());
+      }
     }
   }
   return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
+}
+
+function scanMarkdownAgents(dirs) {
+  return scanAgentDirs(dirs);
+}
+
+export function scanAllRuntimeAgents(projectDir, home = os.homedir()) {
+  const rawProject = projectDir ? path.resolve(projectDir) : process.cwd();
+  const baseName = path.basename(rawProject);
+  const projectDirs =
+    baseName === '.agenticWorkflows' || baseName === 'local-workflows'
+      ? [path.dirname(rawProject), rawProject]
+      : [rawProject];
+
+  const expand = (subParts, globalDirs) => [
+    ...projectDirs.map((p) => path.join(p, ...subParts)),
+    ...globalDirs,
+  ];
+
+  const specs = {
+    'claude-code': expand(['.claude', 'agents'], [path.join(home, '.claude', 'agents')]),
+    codex: expand(['.codex', 'agents'], [path.join(home, '.codex', 'agents')]),
+    antigravity: [
+      ...projectDirs.flatMap((p) => [path.join(p, '.gemini', 'agents'), path.join(p, '.agents')]),
+      path.join(home, '.gemini', 'agents'),
+    ],
+    opencode: expand(['.opencode', 'agents'], [path.join(home, '.config', 'opencode', 'agents')]),
+    hermes: expand(['.hermes', 'agents'], [path.join(home, '.hermes', 'agents')]),
+    kiro: expand(['.kiro', 'agents'], [path.join(home, '.kiro', 'agents')]),
+  };
+  const runtimes = {};
+  for (const [rtId, dirs] of Object.entries(specs)) {
+    const scanned = scanAgentDirs(dirs);
+    runtimes[rtId] = {
+      agents: scanned.agents,
+      models: scanned.models,
+    };
+  }
+  return { projectDir: projectDirs[0], runtimes };
 }
 
 function scanSkillDirs(dirs) {
@@ -558,7 +634,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     antigravity: ['agy', 'antigravity'],
     opencode: ['opencode'],
     hermes: ['hermes'],
-    kiro: ['kiro', 'kiro-cli'],
+    kiro: ['kiro-cli', 'kiro'],
     openbot: ['openbot'],
     grokbot: ['grokbot', 'grok'],
   };
@@ -785,37 +861,37 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     };
   }
 
-  // 6. Kiro
+  // 6. Kiro (supports both .md frontmatter and .json agents in project & global ~/.kiro/agents)
   {
     const base = baseRegistry.runtimes?.kiro || {};
     const binInfo = findBinary(cliSpecs.kiro);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
-    const kiroAgents = [];
-    const kiroModels = [];
-    for (const dir of [path.join(projectDir, '.kiro', 'agents'), path.join(home, '.kiro', 'agents')]) {
-      for (const entry of listDirSafe(dir)) {
-        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-        const data = readJsonSafe(path.join(dir, entry.name));
-        kiroAgents.push(data?.name || entry.name.replace(/\.json$/i, ''));
-        if (data?.model) kiroModels.push(data.model);
-      }
-    }
+    const kiroScan = scanAgentDirs([
+      path.join(projectDir, '.kiro', 'agents'),
+      path.join(home, '.kiro', 'agents'),
+    ]);
+    const kiroAgents = [...kiroScan.agents];
+    const kiroModels = [...kiroScan.models];
     const kiroCliCfg = readJsonSafe(path.join(home, '.kiro', 'settings', 'cli.json'));
     const kiroDefaultModel = typeof kiroCliCfg?.model === 'string' && kiroCliCfg.model.trim() ? kiroCliCfg.model.trim() : null;
     if (kiroDefaultModel) kiroModels.unshift(kiroDefaultModel);
-    const detected = Boolean(resolvedPath);
+    const hasKiroDir =
+      fs.existsSync(path.join(home, '.kiro')) ||
+      fs.existsSync(path.join(projectDir, '.kiro', 'agents')) ||
+      kiroAgents.length > 0;
+    const detected = Boolean(resolvedPath || hasKiroDir);
     if (detected) detectedRuntimes.push('kiro');
     runtimes.kiro = {
       detected,
-      ready: detected,
+      ready: Boolean(resolvedPath),
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: detected ? kiroDefaultModel || kiroModels[0] || null : null,
-      models: detected ? uniqueStrings(kiroModels) : [],
-      agents: detected ? uniqueStrings(kiroAgents) : [],
+      defaultModel: kiroDefaultModel || kiroModels[0] || null,
+      models: uniqueStrings(kiroModels),
+      agents: uniqueStrings(kiroAgents),
     };
   }
 
@@ -911,6 +987,12 @@ function main() {
     process.exit(0);
   }
 
+  if (args.agentsOnly) {
+    const result = scanAllRuntimeAgents(args.project);
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    return;
+  }
+
   const profile = detectEnvironment({
     projectDir: args.project,
     configPath: args.config,
@@ -942,4 +1024,7 @@ function main() {
   console.log(`\nServe this directory with any static web server (Nginx, Caddy, Docker, or python3 -m http.server 9090).`);
 }
 
-main();
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMain) {
+  main();
+}

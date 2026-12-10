@@ -628,8 +628,8 @@ export function WorkflowCanvasCore({
   });
 
   const providersQuery = useQuery({
-    queryKey: ["agenticworkflow", "providers"],
-    queryFn: () => fetchProviders({}),
+    queryKey: ["agenticworkflow", "providers", workspaceId ?? "", effectiveCwd ?? ""],
+    queryFn: () => fetchProviders({ workspaceId, cwd: effectiveCwd }),
   });
 
   const triggersQuery = useQuery({

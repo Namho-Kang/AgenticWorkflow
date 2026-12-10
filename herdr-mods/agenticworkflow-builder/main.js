@@ -484,6 +484,49 @@ export default class AgenticWorkflowBuilder extends View {
           this.defaultModel = active.defaultModel || active.models?.[0] || "";
         }
         cx.notify();
+        const scanDir = curSt.doc?.workspace?.dir || curSt.loadedFolder || "";
+        if (scanDir) this.refreshProjectAgents(scanDir, cx);
+      } catch (_) {}
+    });
+  }
+
+  refreshProjectAgents(rawDir, cx) {
+    if (checking()) return;
+    const dir = String(rawDir || "").trim();
+    if (!dir) return;
+    const seq = (this.agentScanSeq = (this.agentScanSeq || 0) + 1);
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/detect-env.mjs`, "--agents-only", "--project", dir]);
+        if (seq !== this.agentScanSeq || res.code !== 0 || !res.stdout) return;
+        const parsed = JSON.parse(res.stdout);
+        const rtMap = parsed?.runtimes || {};
+        let changed = false;
+        Object.entries(rtMap).forEach(([rtId, info]) => {
+          const prof = this.runtimeProfiles?.[rtId];
+          if (!prof || !info) return;
+          const nextAgents = [...new Set(Array.isArray(info.agents) ? info.agents : [])];
+          if (JSON.stringify(prof.agents || []) !== JSON.stringify(nextAgents)) {
+            prof.agents = nextAgents;
+            changed = true;
+          }
+          if (Array.isArray(info.models) && info.models.length > 0) {
+            const mergedModels = [...new Set([...(prof.models || []), ...info.models])];
+            if (mergedModels.length !== (prof.models || []).length) {
+              prof.models = mergedModels;
+              changed = true;
+            }
+          }
+        });
+        if (changed) {
+          const activeId = getState().selectedRuntime || this.runtimeOrder?.[0];
+          const active = this.runtimeProfiles?.[activeId];
+          if (active) {
+            this.installedAgents = active.agents || [];
+            this.detectedModels = active.models || [];
+          }
+          cx.notify();
+        }
       } catch (_) {}
     });
   }
@@ -599,6 +642,7 @@ export default class AgenticWorkflowBuilder extends View {
         logs: [],
       });
       cx.notify();
+      this.refreshProjectAgents(parsed?.workspace?.dir || (scanned ? scanned.folder : parentDir), cx);
     } catch (err) {
       notify({ title: "Open failed", body: String(err) });
     }
@@ -619,6 +663,7 @@ export default class AgenticWorkflowBuilder extends View {
     const scanned = await this.scanFolderIntoState(folder);
     if (scanned.files.length === 0) {
       setState({ loadedFolder: scanned.folder, folderFiles: [] });
+      this.refreshProjectAgents(folder, cx);
       notify({ title: "AgenticWorkflow", body: `No .yaml workflows found in ${scanned.folder}` });
       cx.notify();
       return;
@@ -707,6 +752,7 @@ export default class AgenticWorkflowBuilder extends View {
       doc.workspace = doc.workspace || { dir: "", variables: [] };
       doc.workspace.dir = folder;
     }, cx);
+    this.refreshProjectAgents(folder, cx);
   }
 
   async browseArtifactDir(stepIdx, listKey, itemIdx, cx) {

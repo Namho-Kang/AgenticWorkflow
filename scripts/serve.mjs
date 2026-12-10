@@ -19,6 +19,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
+import { scanAllRuntimeAgents } from './detect-env.mjs';
 import { SPEC_VERSION } from './spec-version.mjs';
 import {
   discoverTriggerableWorkflows,
@@ -254,6 +255,18 @@ function handleWorkflowsListApi(rawUrl, res) {
     });
   } catch (err) {
     sendJson(res, 500, { ok: false, error: err.message, workflows: [] });
+  }
+}
+
+function handleAgentsApi(reqUrl, res) {
+  try {
+    const parsed = new URL(reqUrl, 'http://localhost');
+    const rawDir = parsed.searchParams.get('dir') || '';
+    const targetDir = rawDir.trim() ? path.resolve(expandUserPath(rawDir)) : ROOT;
+    const scanned = scanAllRuntimeAgents(targetDir);
+    sendJson(res, 200, { ok: true, ...scanned });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message, runtimes: {} });
   }
 }
 
@@ -1430,6 +1443,10 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath === '/api/fs') {
     handleFsApi(rawUrl, res);
+    return;
+  }
+  if (urlPath === '/api/agents') {
+    handleAgentsApi(rawUrl, res);
     return;
   }
   if (urlPath === '/api/local-workflows') {

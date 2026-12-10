@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { parseYaml } from "./install-workflow.mjs";
 import { syncCore } from "./sync-core.mjs";
+import { scanAllRuntimeAgents } from "./detect-env.mjs";
 import { listMatches as runnerListMatches } from "./workflow-runner.mjs";
 import {
   buildBuilderRenderTree,
@@ -1975,6 +1976,55 @@ test("workspace.assignees roster and step.assignee helpers & diagnostics work co
     diags.some((d) => d.path === "steps.plan.assignee"),
     false,
   );
+});
+
+test("scanAllRuntimeAgents detects Kiro .md frontmatter and .json agents from project root or .agenticWorkflows", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "awf-kiro-agents-"));
+  const fakeHome = path.join(tmpRoot, "home");
+  const projDir = path.join(tmpRoot, "my-repo");
+  try {
+    fs.mkdirSync(path.join(projDir, ".kiro", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".agenticWorkflows"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".kiro", "agents"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projDir, ".kiro", "agents", "backend-dev.md"),
+      "---\nname: backend-dev\nmodel: claude-sonnet-4.6\n---\nBackend specialist\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(projDir, ".kiro", "agents", "qa.json"),
+      JSON.stringify({ name: "qa-tester", model: "claude-haiku-4.5" }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".kiro", "agents", "global-arch.md"),
+      "---\nname: global-architect\n---\nGlobal architect\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(projDir, ".kiro", "agents", "README.md"), "# ignore\n", "utf8");
+
+    const fromRoot = scanAllRuntimeAgents(projDir, fakeHome);
+    assert.deepEqual(fromRoot.runtimes.kiro.agents.sort(), [
+      "backend-dev",
+      "global-architect",
+      "qa-tester",
+    ]);
+    assert.deepEqual(fromRoot.runtimes.kiro.models.sort(), [
+      "claude-haiku-4.5",
+      "claude-sonnet-4.6",
+    ]);
+
+    // Scanning from <project>/.agenticWorkflows must still discover <project>/.kiro/agents
+    const fromSub = scanAllRuntimeAgents(path.join(projDir, ".agenticWorkflows"), fakeHome);
+    assert.deepEqual(fromSub.runtimes.kiro.agents.sort(), [
+      "backend-dev",
+      "global-architect",
+      "qa-tester",
+    ]);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

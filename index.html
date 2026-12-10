@@ -14014,6 +14014,7 @@ steps:
       if (meta?.folder) state.loadedFolderPath = meta.folder;
       state.isDirty = false;
       processYAML();
+      refreshProjectAgents(state.currentWorkflow?.workspace?.dir || state.loadedFolderPath);
       maybeCheckWorkflowCheckpoint(true);
       if (state.targetRuntime !== 'portable' && state.currentWorkflow) {
         const changed = syncWorkflowStepsToRuntime(state.currentWorkflow, getActiveRuntimeProfile());
@@ -14131,6 +14132,42 @@ steps:
       syncBuilderToYAML(false);
     });
 
+    let agentScanSeq = 0;
+    async function refreshProjectAgents(rawDir) {
+      if (window.location.protocol === 'file:') return;
+      const dir = String(rawDir || state.currentWorkflow?.workspace?.dir || state.loadedFolderPath || '').trim();
+      const seq = ++agentScanSeq;
+      try {
+        const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+        const res = await fetch(`./api/agents${qs}`, { cache: 'no-store' });
+        if (!res.ok || seq !== agentScanSeq) return;
+        const data = await res.json().catch(() => null);
+        if (!data?.ok || !data.runtimes || seq !== agentScanSeq) return;
+        let changed = false;
+        Object.entries(data.runtimes).forEach(([rtId, info]) => {
+          const rt = runtimeRegistry.runtimes?.[rtId];
+          if (!rt || !info) return;
+          const nextAgents = uniqueStringList(Array.isArray(info.agents) ? info.agents : []);
+          const prevKey = JSON.stringify(rt.agents || []);
+          const nextKey = JSON.stringify(nextAgents);
+          if (prevKey !== nextKey) {
+            rt.agents = nextAgents;
+            changed = true;
+          }
+          if (Array.isArray(info.models) && info.models.length > 0) {
+            const mergedModels = uniqueStringList([...(rt.models || []), ...info.models]);
+            if (mergedModels.length !== (rt.models || []).length) {
+              rt.models = mergedModels;
+              changed = true;
+            }
+          }
+        });
+        if (changed) {
+          renderVisualBuilder();
+        }
+      } catch (_) {}
+    }
+
     el.vbWfDir?.addEventListener('change', () => {
       if (!state.currentWorkflow) return;
       const val = el.vbWfDir.value.trim();
@@ -14142,6 +14179,7 @@ steps:
         if (Object.keys(state.currentWorkflow.workspace).length === 0) delete state.currentWorkflow.workspace;
       }
       syncBuilderToYAML(true);
+      refreshProjectAgents(val);
     });
 
     el.btnBrowseWfDir?.addEventListener('click', () => {
@@ -14161,6 +14199,7 @@ steps:
             delete state.currentWorkflow.workspace.dir;
           }
           syncBuilderToYAML(true);
+          refreshProjectAgents(dir);
         },
       });
     });
@@ -14527,6 +14566,7 @@ steps:
           return;
         }
         state.loadedFolderPath = data.folder || dir;
+        refreshProjectAgents(dir);
         const list = Array.isArray(data.workflows) ? data.workflows : [];
         // Replace previous folder-loaded options (keep built-ins on GitHub Pages + __new__)
         [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
@@ -18337,6 +18377,7 @@ steps:
       if (loadedEnv) {
         applyEnvironmentProfile(loadedEnv, loadedSource);
       }
+      refreshProjectAgents();
 
       const savedPrefs = loadStudioPrefs();
       if (savedPrefs.diagramType && ['flow', 'kanban', 'sequence'].includes(savedPrefs.diagramType)) {
