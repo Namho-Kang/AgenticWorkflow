@@ -28,6 +28,7 @@ import {
   type WorkflowInputArtifact,
   type WorkflowOutputArtifact,
   type WorkflowStep,
+  type WorkflowTrigger,
   workflowListRpc,
   workflowLoadRpc,
   workflowParseRpc,
@@ -124,62 +125,26 @@ function createStarterWorkflow(): WorkflowDoc {
     kind: "AgenticWorkflow",
     orchestration: "orchestrator",
     metadata: {
-      id: "new_workflow",
-      name: "New Workflow",
+      id: "new-workflow",
+      name: "Untitled Workflow",
       version: "0.1.0",
     },
     workspace: {
-      dir: ".",
-      variables: ["feature"],
+      dir: "",
+      variables: [],
     },
     steps: [
       {
-        id: "plan",
-        name: "Plan",
+        id: "step_1",
+        name: "Step 1",
         trigger: { type: "manual" },
         inputs: [],
         executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
-        instructions: "Draft a concise plan for {feature} and write plan_{feature}.md.",
-        verification: [
-          {
-            id: "approve_plan",
-            type: "human",
-            message: "Review plan_{feature}.md before implementation?",
-            decisions: {
-              approve: { outcome: "pass" },
-              reject: { outcome: "fail" },
-            },
-          },
-        ],
-        outputs: [{ name: "plan_{feature}.md", mode: "create" }],
-        transitions: {
-          on_pass: { goto: "implement" },
-          on_fail: { goto: "plan", bounds: { max: 2 } },
-        },
-      },
-      {
-        id: "implement",
-        name: "Implement",
-        trigger: { type: "after_step", from: ["plan"], join: "all" },
-        inputs: [{ name: "plan_{feature}.md", from: "plan", required: true }],
-        executor: { agent: "orchestrator", model: "orchestrator", effort: "high" },
-        instructions: "Implement the changes specified in plan_{feature}.md and verify tests pass.",
-        verification: [
-          {
-            id: "tests",
-            type: "deterministic",
-            command: "npm test",
-            expectExitCode: 0,
-          },
-        ],
+        instructions: "",
+        verification: [],
         outputs: [],
         transitions: {
           on_pass: { goto: "END" },
-          on_fail: {
-            goto: "implement",
-            bounds: { max: 2 },
-            onExhausted: { goto: "HUMAN_ESCALATION" },
-          },
         },
       },
     ],
@@ -400,6 +365,12 @@ export function WorkflowBuilderCore({
   const [importError, setImportError] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportYamlText, setExportYamlText] = useState("");
+  const [selectModal, setSelectModal] = useState<{
+    title: string;
+    currentValue: string;
+    options: Array<{ value: string; label: string; disabled?: boolean }>;
+    onSelect: (value: string) => void;
+  } | null>(null);
   const [extPickerTarget, setExtPickerTarget] = useState<{
     kind: "inputs" | "outputs";
     stepIdx: number;
@@ -748,21 +719,27 @@ export function WorkflowBuilderCore({
     }
   }, [doc?.steps, allExpanded]);
 
-  // Precompute true-bypass skips, retry loops, lane routing, and incoming edges
+  // Precompute true-bypass skips, retry loops, lane routing, parallel peers, and incoming edges
   const gutterInfo = useMemo(() => {
     const steps = doc?.steps ?? [];
     const idxById = new Map<string, number>();
     steps.forEach((s, i) => idxById.set(s.id, i));
     const bypassByStep = new Map<string, string[]>();
     const retryByStep = new Map<string, string[]>();
-    const incomingByStep = new Map<string, string[]>();
+    const incomingByStep = new Map<
+      string,
+      Array<{ stepId: string; stepName: string; kind: "pass" | "fail" }>
+    >();
+    const parallelPeersByStep = new Map<string, Set<string>>();
     const retryTargetIds = new Set<string>();
     const skipLanes: Array<{ srcIdx: number; dstIdx: number }> = [];
     const retryLanes: Array<{ srcIdx: number; dstIdx: number; max: number }> = [];
     for (const s of steps) {
       incomingByStep.set(s.id, []);
+      parallelPeersByStep.set(s.id, new Set());
     }
     steps.forEach((s, srcIdx) => {
+      const srcName = s.name || s.id;
       const skips: string[] = [];
       for (const pe of asArray(s.transitions?.on_pass)) {
         if (pe.goto && isTrueBypass(steps, s.id, pe.goto)) {
@@ -773,12 +750,17 @@ export function WorkflowBuilderCore({
           }
         }
         if (pe.goto && pe.goto !== s.id && incomingByStep.has(pe.goto)) {
-          incomingByStep.get(pe.goto)!.push(s.id);
+          incomingByStep.get(pe.goto)!.push({ stepId: s.id, stepName: srcName, kind: "pass" });
         }
         if (Array.isArray(pe.parallel)) {
           for (const target of pe.parallel) {
             if (target && target !== s.id && incomingByStep.has(target)) {
-              incomingByStep.get(target)!.push(s.id);
+              incomingByStep.get(target)!.push({ stepId: s.id, stepName: srcName, kind: "pass" });
+            }
+            if (target && parallelPeersByStep.has(target)) {
+              for (const peer of pe.parallel) {
+                if (peer && peer !== target) parallelPeersByStep.get(target)!.add(peer);
+              }
             }
           }
         }
@@ -795,7 +777,7 @@ export function WorkflowBuilderCore({
             retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
           }
           if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
-            incomingByStep.get(fe.goto)!.push(s.id);
+            incomingByStep.get(fe.goto)!.push({ stepId: s.id, stepName: srcName, kind: "fail" });
           }
         }
       }
@@ -803,7 +785,15 @@ export function WorkflowBuilderCore({
     });
     skipLanes.sort((a, b) => (a.dstIdx - a.srcIdx) - (b.dstIdx - b.srcIdx));
     retryLanes.sort((a, b) => (a.srcIdx - a.dstIdx) - (b.srcIdx - b.dstIdx));
-    return { bypassByStep, retryByStep, incomingByStep, retryTargetIds, skipLanes, retryLanes };
+    return {
+      bypassByStep,
+      retryByStep,
+      incomingByStep,
+      parallelPeersByStep,
+      retryTargetIds,
+      skipLanes,
+      retryLanes,
+    };
   }, [doc?.steps]);
 
   const currentProviderObj = providers.find((p) => p.id === selectedProvider);
@@ -1403,24 +1393,53 @@ export function WorkflowBuilderCore({
                 />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={labelStyle}>Orchestration</Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  {(["orchestrator", "dashboard"] as const).map((orch) => {
-                    const active = (doc.orchestration ?? "orchestrator") === orch;
-                    return (
-                      <Pressable
-                        key={orch}
-                        accessibilityRole="button"
-                        onPress={() =>
-                          updateDoc((prev) => ({ ...prev, orchestration: orch }))
-                        }
-                        style={[btnStyle({ active }), { flex: 1, justifyContent: "center" }]}
+                <Text style={labelStyle}>Run mode (Orchestration)</Text>
+                {(() => {
+                  const curOrch = doc.orchestration ?? "orchestrator";
+                  const orchOpts = [
+                    { value: "orchestrator", label: "Orchestrator Agent" },
+                    { value: "dashboard", label: "Dashboard / Human" },
+                  ];
+                  const curLabel =
+                    orchOpts.find((o) => o.value === curOrch)?.label ?? curOrch;
+                  return (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() =>
+                        setSelectModal({
+                          title: "Run mode",
+                          currentValue: curOrch,
+                          options: orchOpts,
+                          onSelect: (val) =>
+                            updateDoc((prev) => ({
+                              ...prev,
+                              orchestration: val as "orchestrator" | "dashboard",
+                            })),
+                        })
+                      }
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{ flex: 1, fontSize: 12, color: theme.colors.foreground }}
                       >
-                        <Text style={btnTextStyle({ active })}>{orch}</Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                        {curLabel}
+                      </Text>
+                      <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  );
+                })()}
               </View>
             </View>
 
@@ -1505,6 +1524,64 @@ export function WorkflowBuilderCore({
             const retryNotes = gutterInfo.retryByStep.get(step.id) ?? [];
             const passEdges = asArray(step.transitions?.on_pass);
             const failEdges = asArray(step.transitions?.on_fail);
+            const parallelPeers = gutterInfo.parallelPeersByStep.get(step.id) ?? new Set<string>();
+            const upstreamSteps = doc.steps.filter(
+              (s, sIdx) => sIdx < idx && !parallelPeers.has(s.id),
+            );
+            const prevSteps = doc.steps.filter(
+              (s, sIdx) => sIdx <= idx && !parallelPeers.has(s.id),
+            );
+            const forwardSteps = doc.steps.filter(
+              (s, sIdx) => sIdx > idx && !parallelPeers.has(s.id),
+            );
+            const incomingEdges = gutterInfo.incomingByStep.get(step.id) ?? [];
+            const incomingPassCount = incomingEdges.filter((x) => x.kind === "pass").length;
+
+            const renderDropdown = (
+              title: string,
+              currentValue: string,
+              options: Array<{ value: string; label: string; disabled?: boolean }>,
+              onSelect: (value: string) => void,
+              placeholder = "Select…",
+            ) => {
+              const matched = options.find((o) => o.value === currentValue);
+              const display = matched?.label || currentValue || placeholder;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    setSelectModal({ title, currentValue, options, onSelect })
+                  }
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      fontSize: 12,
+                      color:
+                        matched || currentValue
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {display}
+                  </Text>
+                  <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              );
+            };
 
             return (
               <View
@@ -1794,266 +1871,248 @@ export function WorkflowBuilderCore({
 
                         {/* Trigger Section */}
                         {(() => {
-                          const incomingSources = gutterInfo.incomingByStep.get(step.id) ?? [];
-                          const hasIncomingTrigger = incomingSources.length > 0;
+                          const hasIncomingTrigger = incomingEdges.length > 0;
                           const currentTrigType =
                             step.trigger?.type ?? (idx === 0 ? "manual" : "after_step");
+                          const triggerOptions = [
+                            { value: "manual", label: "Manual start (Human trigger)" },
+                            {
+                              value: "after_step",
+                              label: hasIncomingTrigger
+                                ? "After previous step completes"
+                                : "After previous step completes (no incoming step)",
+                              disabled: !hasIncomingTrigger && currentTrigType !== "after_step",
+                            },
+                            { value: "webhook", label: "Webhook event" },
+                            { value: "schedule", label: "Scheduled (Cron)" },
+                          ];
+                          const joinOptions = [
+                            { value: "all", label: "Wait for all (join: all)" },
+                            { value: "any", label: "Start on first (join: any)" },
+                          ];
+                          const curOrAfter = step.trigger?.or_after_step?.[0] ?? "";
+                          const orAfterOptions = [
+                            { value: "", label: "None" },
+                            ...upstreamSteps.map((us) => ({
+                              value: us.id,
+                              label: `${us.name || us.id} (${us.id})`,
+                            })),
+                          ];
                           return (
                             <View style={{ gap: 6 }}>
-                              <Text style={labelStyle}>Trigger</Text>
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                                {TRIGGER_TYPES.map((tType) => {
-                                  const active = currentTrigType === tType;
-                                  const disabled =
-                                    tType === "after_step" && !hasIncomingTrigger && !active;
-                                  return (
-                                    <Pressable
-                                      key={tType}
-                                      accessibilityRole="button"
-                                      disabled={disabled}
-                                      onPress={() => {
-                                        if (disabled) return;
+                              <Text style={labelStyle}>1. Start trigger</Text>
+                              {renderDropdown(
+                                "Start trigger",
+                                currentTrigType,
+                                triggerOptions,
+                                (val) =>
+                                  updateStep(idx, (s) => ({
+                                    ...s,
+                                    trigger: {
+                                      ...(s.trigger ?? { type: val as WorkflowTrigger["type"] }),
+                                      type: val as WorkflowTrigger["type"],
+                                    },
+                                  })),
+                              )}
+
+                              {currentTrigType === "after_step" && (
+                                <View style={{ gap: 6 }}>
+                                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                    {incomingEdges.length > 0 ? (
+                                      incomingEdges.map((inc, ii) => (
+                                        <View
+                                          key={`inc-${inc.stepId}-${ii}`}
+                                          style={{
+                                            paddingHorizontal: 7,
+                                            paddingVertical: 3,
+                                            borderRadius: 5,
+                                            backgroundColor: theme.colors.surface2,
+                                            borderWidth: 1,
+                                            borderColor:
+                                              inc.kind === "fail"
+                                                ? theme.colors.statusDanger
+                                                : theme.colors.accent,
+                                          }}
+                                        >
+                                          <Text
+                                            style={{
+                                              fontSize: 10,
+                                              fontWeight: "600",
+                                              color:
+                                                inc.kind === "fail"
+                                                  ? theme.colors.statusDanger
+                                                  : theme.colors.accent,
+                                            }}
+                                          >
+                                            {`← ${inc.stepName} (${inc.kind === "fail" ? "retry" : "pass"})`}
+                                          </Text>
+                                        </View>
+                                      ))
+                                    ) : (
+                                      <Text
+                                        style={{
+                                          fontSize: 11,
+                                          color: theme.colors.foregroundMuted,
+                                        }}
+                                      >
+                                        No step transitions here yet
+                                      </Text>
+                                    )}
+                                  </View>
+
+                                  {incomingPassCount >= 2 && (
+                                    <View style={{ gap: 4 }}>
+                                      <Text style={labelStyle}>Join branches</Text>
+                                      {renderDropdown(
+                                        "Join branches",
+                                        step.trigger?.join ?? "all",
+                                        joinOptions,
+                                        (val) =>
+                                          updateStep(idx, (s) => ({
+                                            ...s,
+                                            trigger: {
+                                              ...(s.trigger ?? { type: "after_step" }),
+                                              join: val as "all" | "any",
+                                            },
+                                          })),
+                                      )}
+                                    </View>
+                                  )}
+                                </View>
+                              )}
+
+                              {currentTrigType === "schedule" && (
+                                <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={labelStyle}>Cron</Text>
+                                    <TextInput
+                                      value={step.trigger?.cron ?? ""}
+                                      onChangeText={(text) =>
                                         updateStep(idx, (s) => ({
                                           ...s,
-                                          trigger: { ...(s.trigger ?? { type: tType }), type: tType },
-                                        }));
-                                      }}
-                                      style={{
-                                        ...btnStyle({ active }),
-                                        opacity: disabled ? 0.45 : 1,
-                                      }}
-                                    >
-                                      <Text style={btnTextStyle({ active })}>
-                                        {disabled ? `${tType} (no incoming)` : tType}
-                                      </Text>
-                                    </Pressable>
-                                  );
-                                })}
-                              </View>
+                                          trigger: {
+                                            ...(s.trigger ?? { type: "schedule" }),
+                                            cron: text,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="0 9 * * 1-5"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={inputStyle}
+                                    />
+                                  </View>
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={labelStyle}>Timezone</Text>
+                                    <TextInput
+                                      value={step.trigger?.timezone ?? ""}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => ({
+                                          ...s,
+                                          trigger: {
+                                            ...(s.trigger ?? { type: "schedule" }),
+                                            timezone: text || undefined,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="UTC"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={inputStyle}
+                                    />
+                                  </View>
+                                </View>
+                              )}
+
+                              {currentTrigType === "webhook" && (
+                                <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={labelStyle}>Webhook Path</Text>
+                                    <TextInput
+                                      value={step.trigger?.path ?? ""}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => ({
+                                          ...s,
+                                          trigger: {
+                                            ...(s.trigger ?? { type: "webhook" }),
+                                            path: text,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="/hooks/pr-opened"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={inputStyle}
+                                    />
+                                  </View>
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={labelStyle}>Event</Text>
+                                    <TextInput
+                                      value={step.trigger?.event ?? ""}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => ({
+                                          ...s,
+                                          trigger: {
+                                            ...(s.trigger ?? { type: "webhook" }),
+                                            event: text || undefined,
+                                          },
+                                        }))
+                                      }
+                                      placeholder="pull_request.opened"
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={inputStyle}
+                                    />
+                                  </View>
+                                </View>
+                              )}
+
+                              {upstreamSteps.length > 0 && currentTrigType !== "after_step" && (
+                                <View style={{ gap: 4 }}>
+                                  <Text style={labelStyle}>
+                                    Or after previous step (optional fallback)
+                                  </Text>
+                                  {renderDropdown(
+                                    "Or after previous step",
+                                    curOrAfter,
+                                    orAfterOptions,
+                                    (val) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        trigger: {
+                                          ...(s.trigger ?? { type: currentTrigType }),
+                                          or_after_step: val ? [val] : undefined,
+                                        },
+                                      })),
+                                    "None",
+                                  )}
+                                </View>
+                              )}
                             </View>
                           );
                         })()}
 
-                        <View style={{ gap: 6 }}>
-                          {(step.trigger?.type ?? (idx === 0 ? "manual" : "after_step")) ===
-                            "after_step" && (
-                            <View style={{ gap: 6 }}>
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                                  Join:
-                                </Text>
-                                {(["all", "any"] as const).map((j) => {
-                                  const active = (step.trigger?.join ?? "all") === j;
-                                  return (
-                                    <Pressable
-                                      key={j}
-                                      accessibilityRole="button"
-                                      onPress={() =>
-                                        updateStep(idx, (s) => ({
-                                          ...s,
-                                          trigger: {
-                                            ...(s.trigger ?? { type: "after_step" }),
-                                            join: j,
-                                          },
-                                        }))
-                                      }
-                                      style={btnStyle({ active })}
-                                    >
-                                      <Text style={btnTextStyle({ active })}>{j}</Text>
-                                    </Pressable>
-                                  );
-                                })}
-                              </View>
-                              {stepIds.filter((sid) => sid !== step.id).length > 0 && (
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                                  {stepIds
-                                    .filter((sid) => sid !== step.id)
-                                    .map((sid) => {
-                                      const fromList = step.trigger?.from ?? [];
-                                      const active = fromList.includes(sid);
-                                      return (
-                                        <Pressable
-                                          key={sid}
-                                          accessibilityRole="button"
-                                          onPress={() =>
-                                            updateStep(idx, (s) => {
-                                              const cur = s.trigger?.from ?? [];
-                                              const next = cur.includes(sid)
-                                                ? cur.filter((x) => x !== sid)
-                                                : [...cur, sid];
-                                              return {
-                                                ...s,
-                                                trigger: {
-                                                  ...(s.trigger ?? { type: "after_step" }),
-                                                  from: next,
-                                                },
-                                              };
-                                            })
-                                          }
-                                          style={btnStyle({ active })}
-                                        >
-                                          <Text style={btnTextStyle({ active })}>
-                                            {active ? `✓ ${sid}` : sid}
-                                          </Text>
-                                        </Pressable>
-                                      );
-                                    })}
-                                </View>
-                              )}
-                            </View>
-                          )}
-
-                          {step.trigger?.type === "schedule" && (
-                            <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
-                              <View style={{ flex: 1 }}>
-                                <Text style={labelStyle}>Cron</Text>
-                                <TextInput
-                                  value={step.trigger.cron ?? ""}
-                                  onChangeText={(text) =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      trigger: { ...(s.trigger ?? { type: "schedule" }), cron: text },
-                                    }))
-                                  }
-                                  placeholder="0 9 * * 1-5"
-                                  placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={inputStyle}
-                                />
-                              </View>
-                              <View style={{ flex: 1 }}>
-                                <Text style={labelStyle}>Timezone</Text>
-                                <TextInput
-                                  value={step.trigger.timezone ?? ""}
-                                  onChangeText={(text) =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      trigger: {
-                                        ...(s.trigger ?? { type: "schedule" }),
-                                        timezone: text || undefined,
-                                      },
-                                    }))
-                                  }
-                                  placeholder="UTC"
-                                  placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={inputStyle}
-                                />
-                              </View>
-                            </View>
-                          )}
-
-                          {step.trigger?.type === "webhook" && (
-                            <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
-                              <View style={{ flex: 1 }}>
-                                <Text style={labelStyle}>Webhook Path</Text>
-                                <TextInput
-                                  value={step.trigger.path ?? ""}
-                                  onChangeText={(text) =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      trigger: { ...(s.trigger ?? { type: "webhook" }), path: text },
-                                    }))
-                                  }
-                                  placeholder="/hooks/pr-opened"
-                                  placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={inputStyle}
-                                />
-                              </View>
-                              <View style={{ flex: 1 }}>
-                                <Text style={labelStyle}>Event</Text>
-                                <TextInput
-                                  value={step.trigger.event ?? ""}
-                                  onChangeText={(text) =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      trigger: {
-                                        ...(s.trigger ?? { type: "webhook" }),
-                                        event: text || undefined,
-                                      },
-                                    }))
-                                  }
-                                  placeholder="pull_request.opened"
-                                  placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={inputStyle}
-                                />
-                              </View>
-                            </View>
-                          )}
-
-                          {stepIds.filter((sid) => sid !== step.id).length > 0 && (
-                            <View style={{ gap: 4 }}>
-                              <Text style={labelStyle}>Or After Step (optional fallback trigger)</Text>
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                {stepIds
-                                  .filter((sid) => sid !== step.id)
-                                  .map((sid) => {
-                                    const curList = step.trigger?.or_after_step ?? [];
-                                    const active = curList.includes(sid);
-                                    return (
-                                      <Pressable
-                                        key={sid}
-                                        accessibilityRole="button"
-                                        onPress={() =>
-                                          updateStep(idx, (s) => {
-                                            const prev = s.trigger?.or_after_step ?? [];
-                                            const next = prev.includes(sid)
-                                              ? prev.filter((x) => x !== sid)
-                                              : [...prev, sid];
-                                            return {
-                                              ...s,
-                                              trigger: {
-                                                ...(s.trigger ?? {
-                                                  type: idx === 0 ? "manual" : "after_step",
-                                                }),
-                                                or_after_step: next.length > 0 ? next : undefined,
-                                              },
-                                            };
-                                          })
-                                        }
-                                        style={btnStyle({ active })}
-                                      >
-                                        <Text style={btnTextStyle({ active })}>
-                                          {active ? `✓ ${sid}` : sid}
-                                        </Text>
-                                      </Pressable>
-                                    );
-                                  })}
-                              </View>
-                            </View>
-                          )}
-                        </View>
-
                         {/* Execution Mode (single | for_each) */}
                         <View style={{ gap: 6 }}>
                           <Text style={labelStyle}>Execution Mode</Text>
-                          <View style={{ flexDirection: "row", gap: 6 }}>
-                            {(["single", "for_each"] as const).map((mode) => {
-                              const active = (step.execution?.mode ?? "single") === mode;
-                              return (
-                                <Pressable
-                                  key={mode}
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      execution:
-                                        mode === "single"
-                                          ? undefined
-                                          : {
-                                              mode: "for_each",
-                                              items: s.execution?.items ?? "",
-                                              item_key: s.execution?.item_key ?? "items",
-                                              dependency_field: s.execution?.dependency_field,
-                                              max_concurrency: s.execution?.max_concurrency ?? 3,
-                                            },
-                                    }))
-                                  }
-                                  style={btnStyle({ active })}
-                                >
-                                  <Text style={btnTextStyle({ active })}>{mode}</Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
+                          {renderDropdown(
+                            "Execution Mode",
+                            step.execution?.mode ?? "single",
+                            [
+                              { value: "single", label: "Single run" },
+                              { value: "for_each", label: "Multiple parallel runs (for_each)" },
+                            ],
+                            (mode) =>
+                              updateStep(idx, (s) => ({
+                                ...s,
+                                execution:
+                                  mode === "single"
+                                    ? undefined
+                                    : {
+                                        mode: "for_each",
+                                        items: s.execution?.items ?? "",
+                                        item_key: s.execution?.item_key ?? "items",
+                                        dependency_field: s.execution?.dependency_field,
+                                        max_concurrency: s.execution?.max_concurrency ?? 3,
+                                      },
+                              })),
+                          )}
 
                           {step.execution?.mode === "for_each" && (
                             <View style={{ gap: 8 }}>
@@ -2197,28 +2256,21 @@ export function WorkflowBuilderCore({
                             </View>
                           </View>
 
-                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                              Effort:
-                            </Text>
-                            {["orchestrator", ...providerEfforts].map((eff) => {
-                              const active = (step.executor?.effort ?? "medium") === eff;
-                              return (
-                                <Pressable
-                                  key={eff}
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      executor: { ...(s.executor ?? {}), effort: eff },
-                                    }))
-                                  }
-                                  style={btnStyle({ active })}
-                                >
-                                  <Text style={btnTextStyle({ active })}>{eff}</Text>
-                                </Pressable>
-                              );
-                            })}
+                          <View style={{ gap: 4 }}>
+                            <Text style={labelStyle}>Effort</Text>
+                            {renderDropdown(
+                              "Effort",
+                              step.executor?.effort ?? "medium",
+                              [
+                                { value: "orchestrator", label: "Auto (orchestrator decides)" },
+                                ...providerEfforts.map((eff) => ({ value: eff, label: eff })),
+                              ],
+                              (eff) =>
+                                updateStep(idx, (s) => ({
+                                  ...s,
+                                  executor: { ...(s.executor ?? {}), effort: eff },
+                                })),
+                            )}
                           </View>
 
                           <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
@@ -2456,20 +2508,27 @@ export function WorkflowBuilderCore({
                                   gap: 6,
                                 }}
                               >
-                                <TextInput
-                                  value={inp.from ?? ""}
-                                  onChangeText={(text) =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      inputs: (s.inputs ?? []).map((x, j) =>
-                                        j === iIdx ? { ...x, from: text || undefined } : x,
-                                      ),
-                                    }))
-                                  }
-                                  placeholder="from step"
-                                  placeholderTextColor={theme.colors.foregroundMuted}
-                                  style={{ ...inputStyle, flex: 1, minWidth: 96 }}
-                                />
+                                <View style={{ flex: 1, minWidth: 110 }}>
+                                  {renderDropdown(
+                                    "Input source step",
+                                    inp.from ?? "",
+                                    [
+                                      { value: "", label: "External / None" },
+                                      ...upstreamSteps.map((us) => ({
+                                        value: us.id,
+                                        label: `from ${us.name || us.id}`,
+                                      })),
+                                    ],
+                                    (val) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        inputs: (s.inputs ?? []).map((x, j) =>
+                                          j === iIdx ? { ...x, from: val || undefined } : x,
+                                        ),
+                                      })),
+                                    "External / None",
+                                  )}
+                                </View>
                                 <TextInput
                                   value={inp.dir ?? ""}
                                   onChangeText={(text) =>
@@ -2484,22 +2543,23 @@ export function WorkflowBuilderCore({
                                   placeholderTextColor={theme.colors.foregroundMuted}
                                   style={{ ...inputStyle, flex: 1, minWidth: 110 }}
                                 />
-                                <Pressable
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      inputs: (s.inputs ?? []).map((x, j) =>
-                                        j === iIdx ? { ...x, required: x.required === false } : x,
-                                      ),
-                                    }))
-                                  }
-                                  style={btnStyle({ active: inp.required !== false })}
-                                >
-                                  <Text style={btnTextStyle({ active: inp.required !== false })}>
-                                    {inp.required === false ? "Optional" : "Required"}
-                                  </Text>
-                                </Pressable>
+                                <View style={{ minWidth: 108 }}>
+                                  {renderDropdown(
+                                    "Input requirement",
+                                    inp.required === false ? "optional" : "required",
+                                    [
+                                      { value: "required", label: "Always required" },
+                                      { value: "optional", label: "Optional (if present)" },
+                                    ],
+                                    (val) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        inputs: (s.inputs ?? []).map((x, j) =>
+                                          j === iIdx ? { ...x, required: val === "required" } : x,
+                                        ),
+                                      })),
+                                  )}
+                                </View>
                               </View>
                             </View>
                           ))}
@@ -2563,22 +2623,25 @@ export function WorkflowBuilderCore({
                                       ),
                                     })),
                                 )}
-                                <Pressable
-                                  accessibilityRole="button"
-                                  onPress={() =>
-                                    updateStep(idx, (s) => ({
-                                      ...s,
-                                      outputs: (s.outputs ?? []).map((x, j) =>
-                                        j === oIdx
-                                          ? { ...x, mode: x.mode === "update" ? "create" : "update" }
-                                          : x,
-                                      ),
-                                    }))
-                                  }
-                                  style={btnStyle()}
-                                >
-                                  <Text style={btnTextStyle()}>{out.mode || "create"}</Text>
-                                </Pressable>
+                                <View style={{ minWidth: 96 }}>
+                                  {renderDropdown(
+                                    "Output mode",
+                                    out.mode || "create",
+                                    [
+                                      { value: "create", label: "Create" },
+                                      { value: "update", label: "Update" },
+                                    ],
+                                    (val) =>
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        outputs: (s.outputs ?? []).map((x, j) =>
+                                          j === oIdx
+                                            ? { ...x, mode: val as "create" | "update" }
+                                            : x,
+                                        ),
+                                      })),
+                                  )}
+                                </View>
                                 <Pressable
                                   accessibilityRole="button"
                                   onPress={() =>
@@ -2664,43 +2727,42 @@ export function WorkflowBuilderCore({
                                   flexWrap: "wrap",
                                 }}
                               >
-                                <View style={{ flexDirection: "row", gap: 4 }}>
-                                  {GATE_TYPES.map((gt) => {
-                                    const active = gate.type === gt;
-                                    return (
-                                      <Pressable
-                                        key={gt}
-                                        accessibilityRole="button"
-                                        onPress={() =>
-                                          updateStep(idx, (s) => ({
-                                            ...s,
-                                            verification: (s.verification ?? []).map((v, j) =>
-                                              j === gIdx
-                                                ? {
-                                                    id: v.id,
-                                                    type: gt,
-                                                    ...(gt === "deterministic"
-                                                      ? { command: v.command ?? "", expectExitCode: 0 }
-                                                      : gt === "judge"
-                                                        ? { rubric: v.rubric ?? "", rule: v.rule }
-                                                        : {
-                                                            message: v.message ?? "Approve to continue?",
-                                                            decisions: {
-                                                              approve: { outcome: "pass" as const },
-                                                              reject: { outcome: "fail" as const },
-                                                            },
-                                                          }),
-                                                  }
-                                                : v,
-                                            ),
-                                          }))
-                                        }
-                                        style={btnStyle({ active })}
-                                      >
-                                        <Text style={btnTextStyle({ active })}>{gt}</Text>
-                                      </Pressable>
-                                    );
-                                  })}
+                                <View style={{ flex: 1, minWidth: 150 }}>
+                                  {renderDropdown(
+                                    "Verification gate type",
+                                    gate.type,
+                                    [
+                                      { value: "deterministic", label: "Shell command (deterministic)" },
+                                      { value: "judge", label: "AI Review (judge)" },
+                                      { value: "human", label: "Human Approval (human)" },
+                                    ],
+                                    (val) => {
+                                      const gt = val as VerificationGate["type"];
+                                      updateStep(idx, (s) => ({
+                                        ...s,
+                                        verification: (s.verification ?? []).map((v, j) =>
+                                          j === gIdx
+                                            ? {
+                                                id: v.id,
+                                                type: gt,
+                                                ...(gt === "deterministic"
+                                                  ? { command: v.command ?? "", expectExitCode: 0 }
+                                                  : gt === "judge"
+                                                    ? { rubric: v.rubric ?? "", rule: v.rule }
+                                                    : {
+                                                        message:
+                                                          v.message ?? "Approve to continue?",
+                                                        decisions: {
+                                                          approve: { outcome: "pass" as const },
+                                                          reject: { outcome: "fail" as const },
+                                                        },
+                                                      }),
+                                              }
+                                            : v,
+                                        ),
+                                      }));
+                                    },
+                                  )}
                                 </View>
                                 <Pressable
                                   accessibilityRole="button"
@@ -2859,14 +2921,39 @@ export function WorkflowBuilderCore({
                                     gap: 6,
                                   }}
                                 >
-                                  <View style={{ flexDirection: "row", gap: 4 }}>
-                                    <Pressable
-                                      accessibilityRole="button"
-                                      onPress={() =>
+                                  <View style={{ flex: 1 }}>
+                                    {renderDropdown(
+                                      "Transition mode",
+                                      isParallel ? "parallel" : "goto",
+                                      [
+                                        { value: "goto", label: "Single next step (goto)" },
+                                        {
+                                          value: "parallel",
+                                          label:
+                                            forwardSteps.length >= 2 || isParallel
+                                              ? "Run steps in parallel (∥)"
+                                              : "Run in parallel (needs 2+ next steps)",
+                                          disabled: forwardSteps.length < 2 && !isParallel,
+                                        },
+                                      ],
+                                      (mode) =>
                                         updateStep(idx, (s) => {
                                           const arr = asArray(s.transitions?.on_pass).map((pe, j) =>
                                             j === eIdx
-                                              ? { when: pe.when, goto: pe.goto || "END" }
+                                              ? mode === "parallel"
+                                                ? {
+                                                    when: pe.when,
+                                                    parallel:
+                                                      pe.parallel && pe.parallel.length > 0
+                                                        ? pe.parallel
+                                                        : forwardSteps
+                                                            .slice(0, 2)
+                                                            .map((fs) => fs.id),
+                                                  }
+                                                : {
+                                                    when: pe.when,
+                                                    goto: pe.goto || forwardSteps[0]?.id || "END",
+                                                  }
                                               : pe,
                                           );
                                           return {
@@ -2876,36 +2963,8 @@ export function WorkflowBuilderCore({
                                               on_pass: arr.length === 1 ? arr[0] : arr,
                                             },
                                           };
-                                        })
-                                      }
-                                      style={btnStyle({ active: !isParallel })}
-                                    >
-                                      <Text style={btnTextStyle({ active: !isParallel })}>goto</Text>
-                                    </Pressable>
-                                    <Pressable
-                                      accessibilityRole="button"
-                                      onPress={() =>
-                                        updateStep(idx, (s) => {
-                                          const arr = asArray(s.transitions?.on_pass).map((pe, j) =>
-                                            j === eIdx
-                                              ? { when: pe.when, parallel: pe.parallel ?? [] }
-                                              : pe,
-                                          );
-                                          return {
-                                            ...s,
-                                            transitions: {
-                                              ...(s.transitions ?? {}),
-                                              on_pass: arr.length === 1 ? arr[0] : arr,
-                                            },
-                                          };
-                                        })
-                                      }
-                                      style={btnStyle({ active: isParallel })}
-                                    >
-                                      <Text style={btnTextStyle({ active: isParallel })}>
-                                        ∥ parallel
-                                      </Text>
-                                    </Pressable>
+                                        }),
+                                    )}
                                   </View>
                                   <Pressable
                                     accessibilityRole="button"
@@ -2935,17 +2994,51 @@ export function WorkflowBuilderCore({
                                 </View>
 
                                 {!isParallel ? (
+                                  renderDropdown(
+                                    "Next step (on pass)",
+                                    edge.goto ?? "END",
+                                    [
+                                      ...forwardSteps.map((fs) => ({
+                                        value: fs.id,
+                                        label: `${fs.name || fs.id} (${fs.id})`,
+                                      })),
+                                      { value: "END", label: "✓ Complete Workflow (END)" },
+                                    ],
+                                    (t) =>
+                                      updateStep(idx, (s) => {
+                                        const arr = asArray(s.transitions?.on_pass).map((pe, j) =>
+                                          j === eIdx ? { ...pe, goto: t } : pe,
+                                        );
+                                        return {
+                                          ...s,
+                                          transitions: {
+                                            ...(s.transitions ?? {}),
+                                            on_pass: arr.length === 1 ? arr[0] : arr,
+                                          },
+                                        };
+                                      }),
+                                  )
+                                ) : (
                                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                    {allTargets.map((t) => {
-                                      const active = edge.goto === t;
+                                    {forwardSteps.map((fs) => {
+                                      const sid = fs.id;
+                                      const cur = edge.parallel ?? [];
+                                      const active = cur.includes(sid);
                                       return (
                                         <Pressable
-                                          key={t}
+                                          key={sid}
                                           accessibilityRole="button"
                                           onPress={() =>
                                             updateStep(idx, (s) => {
                                               const arr = asArray(s.transitions?.on_pass).map(
-                                                (pe, j) => (j === eIdx ? { ...pe, goto: t } : pe),
+                                                (pe, j) => {
+                                                  if (j !== eIdx) return pe;
+                                                  const list = pe.parallel ?? [];
+                                                  const next = list.includes(sid)
+                                                    ? list.filter((x) => x !== sid)
+                                                    : [...list, sid];
+                                                  return { ...pe, parallel: next };
+                                                },
                                               );
                                               return {
                                                 ...s,
@@ -2958,51 +3051,12 @@ export function WorkflowBuilderCore({
                                           }
                                           style={btnStyle({ active })}
                                         >
-                                          <Text style={btnTextStyle({ active })}>{t}</Text>
+                                          <Text style={btnTextStyle({ active })}>
+                                            {active ? `✓ ${fs.name || sid}` : fs.name || sid}
+                                          </Text>
                                         </Pressable>
                                       );
                                     })}
-                                  </View>
-                                ) : (
-                                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                    {stepIds
-                                      .filter((sid) => sid !== step.id)
-                                      .map((sid) => {
-                                        const cur = edge.parallel ?? [];
-                                        const active = cur.includes(sid);
-                                        return (
-                                          <Pressable
-                                            key={sid}
-                                            accessibilityRole="button"
-                                            onPress={() =>
-                                              updateStep(idx, (s) => {
-                                                const arr = asArray(s.transitions?.on_pass).map(
-                                                  (pe, j) => {
-                                                    if (j !== eIdx) return pe;
-                                                    const list = pe.parallel ?? [];
-                                                    const next = list.includes(sid)
-                                                      ? list.filter((x) => x !== sid)
-                                                      : [...list, sid];
-                                                    return { ...pe, parallel: next };
-                                                  },
-                                                );
-                                                return {
-                                                  ...s,
-                                                  transitions: {
-                                                    ...(s.transitions ?? {}),
-                                                    on_pass: arr.length === 1 ? arr[0] : arr,
-                                                  },
-                                                };
-                                              })
-                                            }
-                                            style={btnStyle({ active })}
-                                          >
-                                            <Text style={btnTextStyle({ active })}>
-                                              {active ? `✓ ${sid}` : sid}
-                                            </Text>
-                                          </Pressable>
-                                        );
-                                      })}
                                   </View>
                                 )}
 
@@ -3119,34 +3173,31 @@ export function WorkflowBuilderCore({
                                 </Pressable>
                               </View>
 
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                {[...stepIds, "HUMAN_ESCALATION", "ABORT"].map((t) => {
-                                  const active = fe.goto === t;
-                                  return (
-                                    <Pressable
-                                      key={t}
-                                      accessibilityRole="button"
-                                      onPress={() =>
-                                        updateStep(idx, (s) => {
-                                          const arr = asArray(s.transitions?.on_fail).map((x, j) =>
-                                            j === fIdx ? { ...x, goto: t } : x,
-                                          );
-                                          return {
-                                            ...s,
-                                            transitions: {
-                                              ...(s.transitions ?? {}),
-                                              on_fail: arr.length === 1 ? arr[0] : arr,
-                                            },
-                                          };
-                                        })
-                                      }
-                                      style={btnStyle({ active })}
-                                    >
-                                      <Text style={btnTextStyle({ active })}>{t}</Text>
-                                    </Pressable>
-                                  );
-                                })}
-                              </View>
+                              {renderDropdown(
+                                "Retry / Fail Target",
+                                fe.goto ?? "HUMAN_ESCALATION",
+                                [
+                                  ...prevSteps.map((ps) => ({
+                                    value: ps.id,
+                                    label: `${ps.name || ps.id}${ps.id === step.id ? " [self retry]" : ""}`,
+                                  })),
+                                  { value: "HUMAN_ESCALATION", label: "⚠ Escalate to Human" },
+                                  { value: "ABORT", label: "✕ Abort Workflow" },
+                                ],
+                                (t) =>
+                                  updateStep(idx, (s) => {
+                                    const arr = asArray(s.transitions?.on_fail).map((x, j) =>
+                                      j === fIdx ? { ...x, goto: t } : x,
+                                    );
+                                    return {
+                                      ...s,
+                                      transitions: {
+                                        ...(s.transitions ?? {}),
+                                        on_fail: arr.length === 1 ? arr[0] : arr,
+                                      },
+                                    };
+                                  }),
+                              )}
 
                               <View style={{ flexDirection: compact ? "column" : "row", gap: 6 }}>
                                 <View style={{ width: compact ? undefined : 90 }}>
@@ -3182,17 +3233,22 @@ export function WorkflowBuilderCore({
                                 </View>
                                 <View style={{ flex: 1 }}>
                                   <Text style={labelStyle}>Escalate Model</Text>
-                                  <TextInput
-                                    value={fe.escalate?.model ?? ""}
-                                    onChangeText={(text) =>
+                                  {renderDropdown(
+                                    "Escalate Model",
+                                    fe.escalate?.model ?? "",
+                                    [
+                                      { value: "", label: "Keep same model" },
+                                      ...providerModels.map((m) => ({ value: m, label: m })),
+                                    ],
+                                    (val) =>
                                       updateStep(idx, (s) => {
                                         const arr = asArray(s.transitions?.on_fail).map((x, j) =>
                                           j === fIdx
                                             ? {
                                                 ...x,
                                                 escalate:
-                                                  text || x.escalate?.effort
-                                                    ? { ...(x.escalate ?? {}), model: text || undefined }
+                                                  val || x.escalate?.effort
+                                                    ? { ...(x.escalate ?? {}), model: val || undefined }
                                                     : undefined,
                                               }
                                             : x,
@@ -3204,26 +3260,32 @@ export function WorkflowBuilderCore({
                                             on_fail: arr.length === 1 ? arr[0] : arr,
                                           },
                                         };
-                                      })
-                                    }
-                                    placeholder="optional model"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={inputStyle}
-                                  />
+                                      }),
+                                    "Keep same model",
+                                  )}
                                 </View>
-                                <View style={{ width: compact ? undefined : 100 }}>
+                                <View style={{ flex: 1 }}>
                                   <Text style={labelStyle}>Escalate Effort</Text>
-                                  <TextInput
-                                    value={fe.escalate?.effort ?? ""}
-                                    onChangeText={(text) =>
+                                  {renderDropdown(
+                                    "Escalate Effort",
+                                    fe.escalate?.effort ?? "",
+                                    [
+                                      { value: "", label: "Keep same effort" },
+                                      { value: "+1", label: "+1 level (auto step-up)" },
+                                      ...providerEfforts.map((e) => ({ value: e, label: e })),
+                                    ],
+                                    (val) =>
                                       updateStep(idx, (s) => {
                                         const arr = asArray(s.transitions?.on_fail).map((x, j) =>
                                           j === fIdx
                                             ? {
                                                 ...x,
                                                 escalate:
-                                                  text || x.escalate?.model
-                                                    ? { ...(x.escalate ?? {}), effort: text || undefined }
+                                                  val || x.escalate?.model
+                                                    ? {
+                                                        ...(x.escalate ?? {}),
+                                                        effort: val || undefined,
+                                                      }
                                                     : undefined,
                                               }
                                             : x,
@@ -3235,47 +3297,43 @@ export function WorkflowBuilderCore({
                                             on_fail: arr.length === 1 ? arr[0] : arr,
                                           },
                                         };
-                                      })
-                                    }
-                                    placeholder="+1"
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={inputStyle}
-                                  />
+                                      }),
+                                    "Keep same effort",
+                                  )}
                                 </View>
                               </View>
 
-                              <View>
+                              <View style={{ gap: 4 }}>
                                 <Text style={labelStyle}>On Exhausted Goto</Text>
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                  {["", "HUMAN_ESCALATION", "ABORT", ...stepIds].map((t) => {
-                                    const active = (fe.onExhausted?.goto ?? "") === t;
-                                    return (
-                                      <Pressable
-                                        key={t || "none"}
-                                        accessibilityRole="button"
-                                        onPress={() =>
-                                          updateStep(idx, (s) => {
-                                            const arr = asArray(s.transitions?.on_fail).map((x, j) =>
-                                              j === fIdx
-                                                ? { ...x, onExhausted: t ? { goto: t } : undefined }
-                                                : x,
-                                            );
-                                            return {
-                                              ...s,
-                                              transitions: {
-                                                ...(s.transitions ?? {}),
-                                                on_fail: arr.length === 1 ? arr[0] : arr,
-                                              },
-                                            };
-                                          })
-                                        }
-                                        style={btnStyle({ active })}
-                                      >
-                                        <Text style={btnTextStyle({ active })}>{t || "None"}</Text>
-                                      </Pressable>
-                                    );
-                                  })}
-                                </View>
+                                {renderDropdown(
+                                  "On Exhausted Goto",
+                                  fe.onExhausted?.goto ?? "",
+                                  [
+                                    { value: "", label: "None" },
+                                    { value: "HUMAN_ESCALATION", label: "⚠ Escalate to Human" },
+                                    { value: "ABORT", label: "✕ Abort Workflow" },
+                                    ...prevSteps.map((ps) => ({
+                                      value: ps.id,
+                                      label: ps.name || ps.id,
+                                    })),
+                                  ],
+                                  (t) =>
+                                    updateStep(idx, (s) => {
+                                      const arr = asArray(s.transitions?.on_fail).map((x, j) =>
+                                        j === fIdx
+                                          ? { ...x, onExhausted: t ? { goto: t } : undefined }
+                                          : x,
+                                      );
+                                      return {
+                                        ...s,
+                                        transitions: {
+                                          ...(s.transitions ?? {}),
+                                          on_fail: arr.length === 1 ? arr[0] : arr,
+                                        },
+                                      };
+                                    }),
+                                  "None",
+                                )}
                               </View>
 
                               {/* on_fail.inject key-value mappings */}
@@ -4130,6 +4188,61 @@ export function WorkflowBuilderCore({
               </Text>
             </ScrollView>
           </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Shared Dropdown Select Modal */}
+      <Modal
+        title={selectModal?.title || "Select"}
+        open={Boolean(selectModal)}
+        onOpenChange={(open) => {
+          if (!open) setSelectModal(null);
+        }}
+      >
+        <Modal.Content>
+          <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 6 }}>
+            {(selectModal?.options ?? []).map((opt) => {
+              const selected = selectModal?.currentValue === opt.value;
+              const disabled = Boolean(opt.disabled);
+              return (
+                <Pressable
+                  key={`${opt.value}-${opt.label}`}
+                  accessibilityRole="button"
+                  disabled={disabled}
+                  onPress={() => {
+                    if (disabled || !selectModal) return;
+                    selectModal.onSelect(opt.value);
+                    setSelectModal(null);
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                    opacity: disabled ? 0.45 : 1,
+                    gap: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 13,
+                      fontWeight: selected ? "700" : "500",
+                      color: selected ? theme.colors.accent : theme.colors.foreground,
+                    }}
+                  >
+                    {opt.label}
+                  </Text>
+                  {selected && <Icon name="Check" size={14} color={theme.colors.accent} />}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
         </Modal.Content>
       </Modal>
 
