@@ -1047,9 +1047,7 @@
 
       <span class="hidden md:inline-block w-px h-5 mx-0.5 shrink-0" style="background-color: var(--line);"></span>
 
-      <select id="preset-select" aria-label="Workflow Preset" class="st-input hidden md:block px-3 py-1.5 text-[12px] font-medium cursor-pointer max-w-[190px] truncate">
-        <option value="dev-review-test-loop">1. Dev-Review-Test Loop</option>
-        <option value="incident-triage-hotfix">2. Incident Triage &amp; Hotfix</option>
+      <select id="preset-select" aria-label="Workflow" class="st-input hidden md:block px-3 py-1.5 text-[12px] font-medium cursor-pointer max-w-[190px] truncate">
         <option value="__new__">New Blank Workflow</option>
       </select>
 
@@ -1114,9 +1112,7 @@
       <button type="button" data-mobile-tab="diagram" class="mobile-tab-btn st-seg-btn py-1.5 px-2 text-xs">UML</button>
     </div>
     <div class="flex items-center justify-between gap-2 md:hidden">
-      <select id="mobile-preset-select" aria-label="Mobile Workflow Preset" class="st-input flex-1 min-w-0 px-2 py-1 text-[11.5px] font-medium truncate">
-        <option value="dev-review-test-loop">1. Dev-Review-Test Loop</option>
-        <option value="incident-triage-hotfix">2. Incident Triage &amp; Hotfix</option>
+      <select id="mobile-preset-select" aria-label="Mobile Workflow" class="st-input flex-1 min-w-0 px-2 py-1 text-[11.5px] font-medium truncate">
         <option value="__new__">New Blank Workflow</option>
       </select>
       <div role="group" aria-label="Mobile View Mode" class="st-seg text-[11px] shrink-0">
@@ -5271,355 +5267,7 @@
     const SPEC_VERSION_PATTERN = /^\d+\.\d+$/;
     let SPEC_VERSION = '0.4';
 
-    const PRESETS = {
-      "dev-review-test-loop": `# yaml-language-server: $schema=./spec/workflow.schema.json
-specVersion: "0.4"
-kind: AgenticWorkflow
-metadata:
-  id: dev-review-test-loop
-  name: "Feature Dev, Review & Test Feedback Loop"
-  version: "1.0.0"
-  description: "End-to-end engineering workflow with design approval/bypass, build self-retry (max 2), review rejection loop (max 3), and root-cause test routing (max 1)."
-
-workspace:
-  artifactRoot: ".wf/artifacts/\${{ run.id }}"
-
-steps:
-  - id: design
-    name: "Architecture & Design"
-    trigger:
-      type: manual
-      or_after_step: [tester]
-      inputsSchema:
-        requirement: { type: string }
-    inputs:
-      - name: requirement.md
-        source: "\${{ trigger.payload.requirement }}"
-        required: true
-      - name: human_feedback.md
-        required: false
-      - name: test_report.json
-        required: false
-    executor:
-      agent: architect-agent
-      model: claude-opus
-      effort: high
-      budget:
-        timeoutSec: 300
-        maxTokens: 32000
-    instructions: |
-      Your role is an Architect responsible for the "Architecture & Design" step.
-      1. Read requirement.md and design the architecture and implementation plan.
-      2. Produce design_doc.md and design_meta.json (including code_impact: none | required).
-    verification:
-      - id: design_approval
-        type: human
-        message: "Review the architecture spec and confirm whether code changes are required (code_impact)."
-        show:
-          - outputs.design_doc.md
-          - outputs.design_meta.json
-        decisions:
-          approve:
-            outcome: pass
-          reject:
-            outcome: fail
-            inputSchema:
-              comment: { type: string, required: true }
-    outputs:
-      - name: design_doc.md
-        path: "\${{ workspace.artifactRoot }}/design.md"
-      - name: design_meta.json
-        path: "\${{ workspace.artifactRoot }}/design_meta.json"
-    transitions:
-      on_pass:
-        - when: "outputs.design_meta.code_impact == 'none'"
-          goto: tester
-        - default: true
-          goto: implement
-      on_fail:
-        id: design_reject_loop
-        goto: design
-        bounds:
-          max: 2
-        inject:
-          human_feedback.md: verification.design_approval.input.comment
-        onExhausted:
-          goto: HUMAN_ESCALATION
-
-  - id: implement
-    name: "Code Implementation"
-    trigger:
-      type: after_step
-      from: [design, review, tester]
-    bounds:
-      max: 10
-    inputs:
-      - name: design_doc.md
-        from: steps.design.outputs.design_doc.md
-        required: true
-      - name: review_doc.md
-        required: false
-      - name: test_report.json
-        required: false
-      - name: build_error.log
-        required: false
-    executor:
-      agent: coding-agent
-      model: claude-sonnet
-      effort: high
-      budget:
-        timeoutSec: 600
-        maxTokens: 64000
-    instructions: |
-      Your role is a Coding Agent responsible for the "Code Implementation" step.
-      1. Read design_doc.md and implement all required code changes cleanly.
-      2. Run npm run build and produce code_patch.diff.
-    verification:
-      - id: build_check
-        type: deterministic
-        command: "npm run build"
-        expectExitCode: 0
-    outputs:
-      - name: code_patch.diff
-        path: "\${{ workspace.artifactRoot }}/changes.patch"
-    transitions:
-      on_pass:
-        goto: review
-      on_fail:
-        id: build_retry
-        goto: implement
-        bounds:
-          max: 2
-        inject:
-          build_error.log: verification.build_check.stderr
-        onExhausted:
-          goto: HUMAN_ESCALATION
-
-  - id: review
-    name: "Peer Code Review"
-    trigger:
-      type: after_step
-      from: [implement]
-    inputs:
-      - name: design_doc.md
-        from: steps.design.outputs.design_doc.md
-        required: true
-      - name: code_patch.diff
-        from: steps.implement.outputs.code_patch.diff
-        required: true
-    executor:
-      agent: review-agent
-      model: claude-opus
-      effort: high
-    instructions: |
-      Your role is a Code Reviewer responsible for the "Peer Code Review" step.
-      1. Compare code_patch.diff against design_doc.md for correctness, regressions, and security.
-      2. Produce review_doc.md with clear PASS or FAIL findings.
-    verification:
-      - id: review_gate
-        type: judge
-        rule: "outputs.review_doc.status == 'PASS'"
-        rubric: "All design requirements implemented cleanly with zero regressions or security issues."
-    outputs:
-      - name: review_doc.md
-        path: "\${{ workspace.artifactRoot }}/review.md"
-    transitions:
-      on_pass:
-        goto: tester
-      on_fail:
-        id: review_reject_loop
-        goto: implement
-        bounds:
-          max: 3
-          scope: per_run
-        inject:
-          review_doc.md: outputs.review_doc.md
-        onExhausted:
-          goto: HUMAN_ESCALATION
-
-  - id: tester
-    name: "Integration Testing"
-    trigger:
-      type: after_step
-      from: [review, design]
-    inputs:
-      - name: design_doc.md
-        from: steps.design.outputs.design_doc.md
-        required: true
-      - name: code_patch.diff
-        from: steps.implement.outputs.code_patch.diff
-        required: true
-    executor:
-      agent: tester-agent
-      model: claude-sonnet
-      effort: medium
-    instructions: |
-      Your role is a Product Code Tester responsible for the "Integration Testing" step.
-      1. Execute npm test against design_doc.md and code_patch.diff.
-      2. Produce test_report.json classifying any failure root_cause.
-    verification:
-      - id: test_suite
-        type: deterministic
-        command: "npm test"
-        expectExitCode: 0
-    outputs:
-      - name: test_report.json
-        path: "\${{ workspace.artifactRoot }}/test_report.json"
-    transitions:
-      on_pass:
-        goto: END
-      on_fail:
-        - id: test_impl_bug_loop
-          when: "outputs.test_report.root_cause == 'implementation_bug'"
-          goto: implement
-          bounds:
-            min: 1
-            max: 1
-            scope: per_run
-          inject:
-            test_report.json: outputs.test_report.json
-          onExhausted:
-            goto: HUMAN_ESCALATION
-        - id: test_design_flaw_loop
-          when: "outputs.test_report.root_cause == 'design_flaw'"
-          goto: design
-          bounds:
-            max: 1
-          inject:
-            test_report.json: outputs.test_report.json
-          invalidate_ephemeral_inputs: true
-          onExhausted:
-            goto: ABORT
-`,
-      "incident-triage-hotfix": `# yaml-language-server: $schema=./spec/workflow.schema.json
-specVersion: "0.4"
-kind: AgenticWorkflow
-metadata:
-  id: incident-triage-hotfix
-  name: "Incident Triage & Emergency Hotfix"
-  version: "1.0.0"
-  description: "Triages incoming production alerts, builds and verifies an emergency hotfix patch, and requires on-call sign-off before release."
-
-steps:
-  - id: triage
-    name: "Alert Triage & Severity Classification"
-    trigger:
-      type: webhook
-      event: "pagerduty.incident.triggered"
-      path: "/webhooks/pagerduty"
-    inputs:
-      - name: alert_event.json
-        source: "\${{ trigger.payload }}"
-        required: true
-    executor:
-      agent: sre-triage
-      modelPolicy: fast
-      effort: low
-      budget:
-        timeoutSec: 90
-    instructions: |
-      Your role is an SRE Triage Agent responsible for the "Alert Triage & Severity Classification" step.
-      1. Read alert_event.json and classify severity (SEV1, SEV2, SEV3) and likely root cause.
-      2. Produce triage_doc.json with severity and remediation notes.
-    verification:
-      - id: severity_valid
-        type: deterministic
-        rule: "outputs.triage_doc.severity in ['SEV1', 'SEV2', 'SEV3']"
-    outputs:
-      - name: triage_doc.json
-    transitions:
-      on_pass:
-        - when: "outputs.triage_doc.severity == 'SEV3'"
-          goto: END
-        - default: true
-          goto: patch
-
-  - id: patch
-    name: "Hotfix Patch Authoring"
-    trigger:
-      type: after_step
-      from: [triage]
-    inputs:
-      - name: triage_doc.json
-        from: steps.triage.outputs.triage_doc.json
-        required: true
-      - name: build_error.log
-        required: false
-    executor:
-      agent: hotfix-coder
-      model: claude-sonnet
-      effort: high
-      budget:
-        timeoutSec: 360
-    instructions: |
-      Your role is a Hotfix Engineer responsible for the "Hotfix Patch Authoring" step.
-      1. Read triage_doc.json and author a minimal, safe hotfix patch.
-      2. Verify npm run build passes and produce hotfix.diff.
-    verification:
-      - id: build_ok
-        type: deterministic
-        command: "npm run build"
-        expectExitCode: 0
-    outputs:
-      - name: hotfix.diff
-    transitions:
-      on_pass:
-        goto: release
-      on_fail:
-        id: hotfix_retry
-        goto: patch
-        bounds:
-          max: 2
-        inject:
-          build_error.log: verification.build_ok.stderr
-        onExhausted:
-          goto: HUMAN_ESCALATION
-
-  - id: release
-    name: "Regression Check & On-Call Approval"
-    trigger:
-      type: after_step
-      from: [patch]
-    inputs:
-      - name: triage_doc.json
-        from: steps.triage.outputs.triage_doc.json
-        required: true
-      - name: hotfix.diff
-        from: steps.patch.outputs.hotfix.diff
-        required: true
-    executor:
-      agent: release-verifier
-      modelPolicy: reasoning
-      effort: medium
-    instructions: |
-      Your role is a Release Verifier responsible for the "Regression Check & On-Call Approval" step.
-      1. Run npm run test:regression against triage_doc.json and hotfix.diff.
-      2. Produce release_note.md for on-call approval.
-    verification:
-      - id: regression_test
-        type: deterministic
-        command: "npm run test:regression"
-        expectExitCode: 0
-      - id: oncall_approval
-        type: human
-        message: "Verify the regression test results and hotfix patch before deploying to production."
-        show:
-          - outputs.release_note.md
-          - inputs.hotfix.diff
-        decisions:
-          approve:
-            outcome: pass
-          reject:
-            outcome: fail
-    outputs:
-      - name: release_note.md
-    transitions:
-      on_pass:
-        goto: END
-      on_fail:
-        goto: ABORT
-`
-    };
+    const PRESETS = {};
 
     const SNIPPETS = {
       step: `\n  - id: new_step\n    name: "New Workflow Step"\n    trigger:\n      type: after_step\n      from: [design]\n    inputs:\n      - name: design_doc.md\n        from: steps.design.outputs.design_doc.md\n        required: true\n    executor:\n      agent: orchestrator\n      model: orchestrator\n      effort: orchestrator\n    verification:\n      - id: check_output\n        type: deterministic\n        command: "npm test"\n        expectExitCode: 0\n    outputs:\n      - name: result.json\n    transitions:\n      on_pass:\n        goto: END\n`,
@@ -13104,7 +12752,11 @@ steps:
     }
 
     function loadPreset(presetKey) {
-      const content = PRESETS[presetKey] || PRESETS['dev-review-test-loop'];
+      const content = PRESETS[presetKey];
+      if (!content) {
+        startBlankWorkflow({ focusName: false, toastMsg: '' });
+        return;
+      }
       el.yamlInput.value = content;
       state.selectedStepId = null;
       state.customAgentSteps.clear();
@@ -13507,37 +13159,13 @@ steps:
 
     function startBlankWorkflow({ focusName = true, toastMsg = 'Started a new blank workflow' } = {}) {
       const profile = getActiveRuntimeProfile();
-      state.currentWorkflow = {
-        specVersion: SPEC_VERSION,
-        kind: 'AgenticWorkflow',
-        metadata: {
-          id: 'new-workflow',
-          name: 'Untitled Workflow',
-          version: '0.1.0',
-        },
-        steps: [
-          {
-            id: 'step_1',
-            name: 'New Step',
-            trigger: { type: 'manual' },
-            inputs: [],
-            executor: {
-              agent: profile.agents?.[0] || 'orchestrator',
-              model: profile.defaultModel || 'orchestrator',
-              effort: profile.defaultEffort || 'medium',
-            },
-            verification: [],
-            outputs: [
-              {
-                name: '',
-              },
-            ],
-            transitions: {
-              on_pass: { goto: 'END' },
-            },
-          },
-        ],
-      };
+      const blank = AWF_BUILDER_CORE.createBlankWorkflow(SPEC_VERSION);
+      if (blank.steps?.[0]?.executor) {
+        blank.steps[0].executor.agent = profile.agents?.[0] || 'orchestrator';
+        blank.steps[0].executor.model = profile.defaultModel || 'orchestrator';
+        blank.steps[0].executor.effort = profile.defaultEffort || 'medium';
+      }
+      state.currentWorkflow = blank;
       el.presetSelect.value = '__new__';
       const mSel = document.getElementById('mobile-preset-select');
       if (mSel) mSel.value = '__new__';
@@ -13652,7 +13280,7 @@ steps:
         return;
       }
       loadPreset(el.presetSelect.value);
-      showToast('Preset restored');
+      showToast('Workflow restored');
     });
 
     document.getElementById('btn-format-yaml').addEventListener('click', () => {
@@ -17145,7 +16773,7 @@ steps:
         });
       }
       updateDiagramDirectionVisibility();
-      loadPreset('dev-review-test-loop');
+      startBlankWorkflow({ focusName: false, toastMsg: '' });
 
       // 1. Load latest static base registry (spec/runtime-profiles.json) & spec version (spec/workflow.schema.json)
       if (window.location.protocol !== 'file:') {

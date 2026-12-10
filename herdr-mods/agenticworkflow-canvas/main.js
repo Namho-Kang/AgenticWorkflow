@@ -3473,15 +3473,26 @@ export default class AgenticWorkflowCanvas extends View {
           .join("  \n");
         return el.child(
           v_flex().h(this.logHeight || 136).bg("#0f1116").border_t_1().border_color(t.border).flex_none()
-            // Draggable top resize handle
+            // Draggable top resize handle + Clear log button
             .child(
-              h_flex().id("awf-log-resize").h(10).w_full().items_center().justify_center().cursor_ns_resize()
+              h_flex().id("awf-log-resize").h(22).w_full().px(10).items_center().justify_between().cursor_ns_resize()
                 .bg(this.dragLogResize ? "#3b82f633" : "#121418")
                 .on_mouse_down("left", (ev, cx) => {
                   this.dragLogResize = { startY: Number(ev?.position?.y) || 0, startH: this.logHeight || 136 };
                   cx.notify();
                 })
+                .child(div().text_size(10).text_color("#848c99").child(`Execution Log (${logs.length})`))
                 .child(div().w(36).h(3).rounded_full().bg("#475569"))
+                .child(
+                  div().id("awf-log-clear").px(6).py(1).rounded(4).bg("#1d2027").border_1().border_color("#2d323e")
+                    .text_size(10).text_color("#cbd5e1").cursor_pointer()
+                    .hover((s) => s.bg("#242832"))
+                    .on_click((_, cx) => {
+                      updateSharedState({ logs: [] });
+                      cx.notify();
+                    })
+                    .child("Clear")
+                )
             )
             // Selectable & scrollable log text (drag to select + Cmd+C)
             .child(

@@ -3766,6 +3766,31 @@ export function WorkflowBuilderCore({
                                 )}
                               </View>
 
+                              <View style={{ gap: 4 }}>
+                                <Text style={labelStyle}>Condition (when, optional)</Text>
+                                <TextInput
+                                  value={fe.when ?? ""}
+                                  onChangeText={(text) =>
+                                    updateStep(idx, (s) => {
+                                      const arr = asArray(s.transitions?.on_fail).map((x, j) =>
+                                        j === fIdx ? { ...x, when: text || undefined } : x,
+                                      );
+                                      return {
+                                        ...s,
+                                        transitions: {
+                                          ...(s.transitions ?? {}),
+                                          on_fail: arr.length === 1 ? arr[0] : arr,
+                                        },
+                                      };
+                                    })
+                                  }
+                                  autoCapitalize="none"
+                                  placeholder="e.g. verification.tests.exitCode != 0"
+                                  placeholderTextColor={theme.colors.foregroundMuted}
+                                  style={inputStyle}
+                                />
+                              </View>
+
                               {/* on_fail.inject key-value mappings */}
                               <View style={{ gap: 6 }}>
                                 <View

@@ -38,6 +38,7 @@ import {
 export default function contribute(server: PluginServerContext) {
   const runner = new WorkflowRunnerManager();
   runner.startCronScheduler(20_000);
+  runner.startWebhookServer();
 
   server.handle(workflowListRpc, async (input, ctx) => {
     const cwd = await resolveWorkspaceCwd(ctx.paseo, input);
@@ -191,6 +192,7 @@ export default function contribute(server: PluginServerContext) {
     return {
       ...discovered,
       autoScheduleEnabled: runner.isAutoScheduleEnabled(workspaceKey, cwd),
+      webhookBaseUrl: runner.getWebhookBaseUrl(),
     };
   });
 

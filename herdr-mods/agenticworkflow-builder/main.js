@@ -1288,7 +1288,27 @@ export default class AgenticWorkflowBuilder extends View {
                   )
                 )
               )
-              .child(this.pill("b-collapse-all", "Collapse all", false, (_, cx) => { this.expanded.clear(); this.openDropdown = null; cx.notify(); }))
+              .child(
+                (() => {
+                  const allExpanded = steps.length > 0 && steps.every((s) => this.expanded.has(s.id));
+                  return this.pill(
+                    "b-collapse-all",
+                    allExpanded ? "Collapse all" : "Expand all",
+                    false,
+                    (_, cx) => {
+                      if (allExpanded) {
+                        this.expanded.clear();
+                      } else {
+                        steps.forEach((s) => {
+                          if (s?.id) this.expanded.add(s.id);
+                        });
+                      }
+                      this.openDropdown = null;
+                      cx.notify();
+                    }
+                  );
+                })()
+              )
               .child(this.pill("b-save-yaml", "Save", false, (_, cx) => cx.spawn((cx) => this.saveYaml(cx))))
               .child(this.pill("b-open-canvas", "◨ Canvas", true, () => run("pane.split", { direction: "right", mod: "agenticworkflow-canvas" }), true))
           )

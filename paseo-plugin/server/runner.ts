@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -1982,6 +1983,8 @@ export class WorkflowRunnerManager {
   private readonly autoScheduleEnabledByWorkspace = new Map<string, boolean>();
   private readonly cronFiredBuckets = new Map<string, number>();
   private cronTimer: ReturnType<typeof setInterval> | null = null;
+  private webhookServer: http.Server | null = null;
+  private webhookPort: number | null = null;
 
   trackWorkspace(workspaceKey: string, cwd: string, workspaceId?: string, paseo?: PaseoApi): void {
     const existing = this.trackedWorkspaces.get(workspaceKey);
@@ -2288,10 +2291,183 @@ export class WorkflowRunnerManager {
     }
   }
 
+  getWebhookBaseUrl(): string | null {
+    return this.webhookPort ? `http://127.0.0.1:${this.webhookPort}` : null;
+  }
+
+  startWebhookServer(preferredPort = 0): void {
+    if (this.webhookServer) return;
+    const server = http.createServer((req, res) => {
+      void this.handleWebhookHttpRequest(req, res);
+    });
+    server.on("error", () => {
+      this.webhookPort = null;
+      this.webhookServer = null;
+    });
+    server.listen(preferredPort, "127.0.0.1", () => {
+      const addr = server.address();
+      if (addr && typeof addr === "object" && typeof addr.port === "number") {
+        this.webhookPort = addr.port;
+      }
+    });
+    const unrefFn = (server as unknown as { unref?: () => void } | null)?.unref;
+    if (typeof unrefFn === "function") {
+      unrefFn.call(server);
+    }
+    this.webhookServer = server;
+  }
+
+  private async handleWebhookHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const sendJson = (status: number, body: Record<string, unknown>) => {
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body));
+    };
+
+    const method = (req.method || "GET").toUpperCase();
+    const rawUrl = req.url || "/";
+    let reqPath = "/";
+    try {
+      reqPath = new URL(rawUrl, "http://127.0.0.1").pathname;
+    } catch {
+      reqPath = rawUrl.split("?")[0] || "/";
+    }
+    const normPath = (p: string) => {
+      const s = String(p || "").trim();
+      if (!s) return "/";
+      const withLeading = s.startsWith("/") ? s : `/${s}`;
+      return withLeading.length > 1 ? withLeading.replace(/\/+$/, "") : withLeading;
+    };
+    const targetPath = normPath(reqPath);
+
+    if (method === "GET" && targetPath === "/health") {
+      sendJson(200, { ok: true, webhookBaseUrl: this.getWebhookBaseUrl() });
+      return;
+    }
+
+    if (method !== "POST") {
+      sendJson(405, { ok: false, error: "Only POST requests are supported for webhook triggers." });
+      return;
+    }
+
+    const MAX_BODY_BYTES = 1024 * 1024;
+    let bodyText = "";
+    try {
+      bodyText = await new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let tooLarge = false;
+        req.on("data", (chunk: Buffer | string) => {
+          if (tooLarge) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > MAX_BODY_BYTES) {
+            tooLarge = true;
+            reject(new Error("PAYLOAD_TOO_LARGE"));
+            return;
+          }
+          chunks.push(buf);
+        });
+        req.on("end", () => {
+          if (!tooLarge) resolve(Buffer.concat(chunks).toString("utf8"));
+        });
+        req.on("error", reject);
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "PAYLOAD_TOO_LARGE") {
+        sendJson(413, { ok: false, error: "Webhook payload exceeds 1MB limit." });
+        return;
+      }
+      sendJson(400, { ok: false, error: "Failed to read webhook request body." });
+      return;
+    }
+
+    let parsedPayload: unknown = {};
+    if (bodyText.trim()) {
+      try {
+        parsedPayload = JSON.parse(bodyText);
+      } catch {
+        parsedPayload = { rawBody: bodyText };
+      }
+    }
+
+    const orderedWorkspaces = Array.from(this.trackedWorkspaces.entries()).sort((a, b) => {
+      const aHasId = a[1].workspaceId ? 1 : 0;
+      const bHasId = b[1].workspaceId ? 1 : 0;
+      return bHasId - aHasId;
+    });
+    const checkedCwds = new Set<string>();
+
+    for (const [workspaceKey, ws] of orderedWorkspaces) {
+      if (!ws.paseo) continue;
+      if (checkedCwds.has(ws.cwd)) continue;
+      checkedCwds.add(ws.cwd);
+
+      const { webhooks } = discoverTriggers(ws.cwd);
+      const match = webhooks.find((wh) => normPath(wh.path) === targetPath);
+      if (!match) continue;
+
+      try {
+        const loaded = loadWorkflowFile(match.filePath);
+        const started = this.startRun({
+          paseo: ws.paseo,
+          workspaceKey,
+          workspaceId: ws.workspaceId,
+          cwd: ws.cwd,
+          filePath: match.filePath,
+          doc: loaded.doc,
+          mode: "live",
+          startStepId: match.stepId,
+          triggerPayload: {
+            trigger: "webhook",
+            test: false,
+            firedAt: new Date().toISOString(),
+            path: match.path,
+            ...(match.event ? { event: match.event } : {}),
+            payload: parsedPayload,
+          },
+        });
+        sendJson(202, {
+          ok: true,
+          runId: started.runId,
+          workflowId: match.workflowId,
+          stepId: match.stepId,
+          path: match.path,
+        });
+        return;
+      } catch (err) {
+        sendJson(500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+
+    sendJson(404, {
+      ok: false,
+      error: `No webhook trigger registered for path "${targetPath}".`,
+    });
+  }
+
   async dispose(): Promise<void> {
     if (this.cronTimer) {
       clearInterval(this.cronTimer);
       this.cronTimer = null;
+    }
+    if (this.webhookServer) {
+      const srv = this.webhookServer;
+      this.webhookServer = null;
+      this.webhookPort = null;
+      await new Promise<void>((resolve) => {
+        try {
+          srv.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
     }
     for (const ctrl of this.controllers.values()) {
       if (ctrl.isRunning()) ctrl.stop();

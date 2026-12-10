@@ -902,7 +902,16 @@ export function WorkflowCanvasCore({
     listQuery.data?.files ?? []
   ).find((f) => f.filePath === activeFilePath);
 
-  const logs: RunLogEntry[] = activeSnapshot?.logs ?? [];
+  const [clearedLogsState, setClearedLogsState] = useState<{ runId?: string; count: number }>({
+    runId: undefined,
+    count: 0,
+  });
+  const rawLogs: RunLogEntry[] = activeSnapshot?.logs ?? [];
+  const effectiveClearOffset =
+    clearedLogsState.runId === activeSnapshot?.runId && clearedLogsState.count <= rawLogs.length
+      ? clearedLogsState.count
+      : 0;
+  const logs: RunLogEntry[] = effectiveClearOffset > 0 ? rawLogs.slice(effectiveClearOffset) : rawLogs;
   const logScrollRef = useRef<ScrollView | null>(null);
   useEffect(() => {
     if (logsExpanded && logs.length > 0) {
@@ -2486,11 +2495,35 @@ export function WorkflowCanvasCore({
               </Text>
             )}
           </View>
-          <Icon
-            name={logsExpanded ? "ChevronDown" : "ChevronUp"}
-            size={14}
-            color={theme.colors.foregroundMuted}
-          />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {logs.length > 0 && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear execution log"
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  setClearedLogsState({ runId: activeSnapshot?.runId, count: rawLogs.length });
+                }}
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+                  Clear
+                </Text>
+              </Pressable>
+            )}
+            <Icon
+              name={logsExpanded ? "ChevronDown" : "ChevronUp"}
+              size={14}
+              color={theme.colors.foregroundMuted}
+            />
+          </View>
         </Pressable>
 
         {logsExpanded && (
@@ -2758,40 +2791,64 @@ export function WorkflowCanvasCore({
             </View>
 
             <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
-                Webhooks ({triggersQuery.data?.webhooks.length ?? 0})
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
+                  Webhooks ({triggersQuery.data?.webhooks.length ?? 0})
+                </Text>
+                {triggersQuery.data?.webhookBaseUrl ? (
+                  <Text
+                    selectable
+                    style={{
+                      fontSize: 10,
+                      color: theme.colors.statusSuccess,
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {`Listening · ${triggersQuery.data.webhookBaseUrl}`}
+                  </Text>
+                ) : null}
+              </View>
               {(triggersQuery.data?.webhooks ?? []).length === 0 ? (
                 <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
                   No webhook triggers discovered in this workspace.
                 </Text>
               ) : (
-                (triggersQuery.data?.webhooks ?? []).map((wh, idx) => (
-                  <View
-                    key={`${wh.workflowId}-${wh.stepId}-${idx}`}
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                      gap: 2,
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
-                      {`${wh.workflowName} · ${wh.stepId}`}
-                    </Text>
-                    <Text
+                (triggersQuery.data?.webhooks ?? []).map((wh, idx) => {
+                  const baseUrl = triggersQuery.data?.webhookBaseUrl;
+                  const normalizedPath = wh.path.startsWith("/") ? wh.path : `/${wh.path}`;
+                  const fullUrl = baseUrl ? `${baseUrl}${normalizedPath}` : null;
+                  return (
+                    <View
+                      key={`${wh.workflowId}-${wh.stepId}-${idx}`}
                       style={{
-                        fontSize: 11,
-                        color: theme.colors.accent,
-                        fontFamily: "monospace",
+                        padding: 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                        gap: 3,
                       }}
                     >
-                      {wh.event ? `${wh.path} (${wh.event})` : wh.path}
-                    </Text>
-                  </View>
-                ))
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
+                        {`${wh.workflowName} · ${wh.stepId}`}
+                      </Text>
+                      <Text
+                        selectable
+                        style={{
+                          fontSize: 11,
+                          color: theme.colors.accent,
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        {fullUrl
+                          ? `POST ${fullUrl}${wh.event ? ` (${wh.event})` : ""}`
+                          : wh.event
+                            ? `${wh.path} (${wh.event})`
+                            : wh.path}
+                      </Text>
+                    </View>
+                  );
+                })
               )}
             </View>
           </View>

@@ -468,6 +468,7 @@ export const workflowTriggersRpc = defineRpc({
     schedules: z.array(ScheduleTriggerInfoSchema),
     webhooks: z.array(WebhookTriggerInfoSchema),
     autoScheduleEnabled: z.boolean().optional(),
+    webhookBaseUrl: z.string().nullable().optional(),
   }),
 });
 
