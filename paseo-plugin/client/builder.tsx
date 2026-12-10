@@ -4077,10 +4077,81 @@ export function WorkflowBuilderCore({
                               <Pressable
                                 accessibilityRole="button"
                                 onPress={() => {
-                                  updateDoc((prev) => ({
-                                    ...prev,
-                                    steps: prev.steps.filter((_, i) => i !== idx),
-                                  }));
+                                  updateDoc((prev) => {
+                                    const deletedId = step.id;
+                                    const replacementTarget = prev.steps[idx + 1]?.id || "END";
+                                    const remaining = prev.steps
+                                      .filter((_, i) => i !== idx)
+                                      .map((s, newIdx) => {
+                                        const nextStep: WorkflowStep = { ...s };
+                                        if (nextStep.transitions?.on_pass) {
+                                          const passArr = asArray(nextStep.transitions.on_pass).map(
+                                            (pe) => {
+                                              if (Array.isArray(pe.parallel)) {
+                                                const filtered = pe.parallel.filter(
+                                                  (id) => id !== deletedId,
+                                                );
+                                                return filtered.length >= 2
+                                                  ? { ...pe, parallel: filtered }
+                                                  : {
+                                                      when: pe.when,
+                                                      goto: filtered[0] || replacementTarget,
+                                                    };
+                                              }
+                                              if (pe.goto === deletedId) {
+                                                return { ...pe, goto: replacementTarget };
+                                              }
+                                              return pe;
+                                            },
+                                          );
+                                          nextStep.transitions = {
+                                            ...nextStep.transitions,
+                                            on_pass:
+                                              passArr.length === 1 ? passArr[0] : passArr,
+                                          };
+                                        }
+                                        if (nextStep.transitions?.on_fail) {
+                                          const failArr = asArray(nextStep.transitions.on_fail).filter(
+                                            (fe) => fe.goto !== deletedId,
+                                          );
+                                          nextStep.transitions = {
+                                            ...nextStep.transitions,
+                                            on_fail:
+                                              failArr.length === 0
+                                                ? undefined
+                                                : failArr.length === 1
+                                                  ? failArr[0]
+                                                  : failArr,
+                                          };
+                                        }
+                                        if (nextStep.inputs?.length) {
+                                          nextStep.inputs = nextStep.inputs.map((inp) =>
+                                            inp.from === deletedId
+                                              ? { ...inp, from: undefined }
+                                              : inp,
+                                          );
+                                        }
+                                        if (nextStep.trigger) {
+                                          const trig = { ...nextStep.trigger };
+                                          if (Array.isArray(trig.from)) {
+                                            trig.from = trig.from.filter((id) => id !== deletedId);
+                                          }
+                                          if (Array.isArray(trig.or_after_step)) {
+                                            const filtered = trig.or_after_step.filter(
+                                              (id) => id !== deletedId,
+                                            );
+                                            trig.or_after_step =
+                                              filtered.length > 0 ? filtered : undefined;
+                                          }
+                                          if (newIdx === 0 && trig.type === "after_step") {
+                                            trig.type = "manual";
+                                          }
+                                          nextStep.trigger = trig;
+                                        }
+                                        return nextStep;
+                                      });
+                                    return { ...prev, steps: remaining };
+                                  });
                                   setConfirmDeleteStepId(null);
                                 }}
                                 style={btnStyle({ danger: true })}
