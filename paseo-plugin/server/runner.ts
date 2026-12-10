@@ -36,6 +36,9 @@ import {
   runWithConcurrencyAndDeps,
   selectPassEdge,
   substituteVars,
+  DRY_RUN_MIN_STEP_MS,
+  DRY_RUN_MIN_SUBSTEP_MS,
+  waitMinimumDuration,
   type EngineExtraCtx,
   type EngineWorkflowDoc,
   type EngineWorkflowStep,
@@ -1276,6 +1279,7 @@ class WorkspaceRunController {
       return { outcome: "abort", reason: "Run stopped by user" };
     }
 
+    const stepStartMs = Date.now();
     activeRunTokenByStep.set(step.id, ctx.runToken);
 
     const retryState = ctx.retryContext;
@@ -1420,6 +1424,14 @@ class WorkspaceRunController {
           failureReason = `for_each failed for item(s): ${failedLabels}`;
           this.log(step.id, failureReason, "error");
         }
+        if (this.mode === "dry-run") {
+          const minMs = depth > 0 ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
+          const aborted = await waitMinimumDuration(stepStartMs, minMs, {
+            isAborted: () => this.abortController.signal.aborted,
+            sleepFn: (ms) => sleep(ms, this.abortController.signal),
+          });
+          if (aborted) return { outcome: "abort", reason: "Run stopped by user" };
+        }
       }
     } else {
       // 3. Single step execution
@@ -1431,10 +1443,15 @@ class WorkspaceRunController {
       });
 
       if (this.mode === "dry-run") {
-        await sleep(250, this.abortController.signal);
+        const minMs = depth > 0 ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
+        const aborted = await waitMinimumDuration(stepStartMs, minMs, {
+          isAborted: () => this.abortController.signal.aborted,
+          sleepFn: (ms) => sleep(ms, this.abortController.signal),
+        });
+        if (aborted) return { outcome: "abort", reason: "Run stopped by user" };
         this.log(
           step.id,
-          `[Dry-run] Simulated step "${effectiveStep.name || step.id}" (inputs present=${preCheck.presentInputs.length}, missing=${preCheck.missingInputs.length})`,
+          `[Dry-run] Simulated step "${effectiveStep.name || step.id}" (${(minMs / 1000).toFixed(1)}s · inputs present=${preCheck.presentInputs.length}, missing=${preCheck.missingInputs.length})`,
           "info",
         );
       } else {
@@ -2203,6 +2220,32 @@ export class WorkflowRunnerManager {
     if (runId && ctrl.runId !== runId) return false;
     ctrl.stop();
     return true;
+  }
+
+  resetRun(workspaceKey: string): RunSnapshot {
+    const ctrl = this.controllers.get(workspaceKey);
+    if (ctrl) {
+      if (ctrl.isRunning()) ctrl.stop();
+      this.controllers.delete(workspaceKey);
+    }
+    const prev = this.lastSnapshots.get(workspaceKey);
+    const cleared: RunSnapshot = {
+      runId: `idle_${Date.now()}`,
+      workflowId: prev?.workflowId || "",
+      filePath: prev?.filePath,
+      mode: prev?.mode || "dry-run",
+      status: "idle",
+      stepStatus: {},
+      stepAgents: {},
+      stepEscalation: {},
+      humanPrompts: {},
+      logs: [],
+      varValues: prev?.varValues ? { ...prev.varValues } : {},
+      resumable: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.broadcast(workspaceKey, cleared);
+    return cleared;
   }
 
   markStepDone(workspaceKey: string, stepId: string, outcome: "passed" | "failed"): boolean {

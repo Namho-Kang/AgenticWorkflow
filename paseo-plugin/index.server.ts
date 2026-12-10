@@ -1,13 +1,18 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   WorkflowDocSchema,
   workflowEventsSub,
+  workflowFsListRpc,
   workflowHumanDecisionRpc,
   workflowListRpc,
   workflowLoadRpc,
   workflowMarkStepDoneRpc,
   workflowParseRpc,
   workflowProvidersRpc,
+  workflowResetRunRpc,
   workflowRunRpc,
   workflowRunStateRpc,
   workflowSaveRpc,
@@ -159,6 +164,63 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(workflowStopRpc, async (input) => {
     return { ok: runner.stopRun(input.workspaceKey, input.runId) };
+  });
+
+  server.handle(workflowResetRunRpc, async (input) => {
+    const snapshot = runner.resetRun(input.workspaceKey);
+    return { ok: true, snapshot };
+  });
+
+  server.handle(workflowFsListRpc, async (input, ctx) => {
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    const home = os.homedir();
+    const rawPath = String(input.path || "").trim();
+    const expanded =
+      rawPath === "~"
+        ? home
+        : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+          ? path.join(home, rawPath.slice(2))
+          : rawPath;
+    let targetDir = expanded ? path.resolve(expanded) : cwd;
+    try {
+      while (!fs.existsSync(targetDir)) {
+        const up = path.dirname(targetDir);
+        if (up === targetDir) break;
+        targetDir = up;
+      }
+      if (fs.existsSync(targetDir) && !fs.statSync(targetDir).isDirectory()) {
+        targetDir = path.dirname(targetDir);
+      }
+      const dirents = fs.readdirSync(targetDir, { withFileTypes: true });
+      const entries = dirents
+        .filter((d) => !d.name.startsWith(".") || d.name === ".agenticWorkflows")
+        .map((d) => ({
+          name: d.name,
+          path: path.join(targetDir, d.name),
+          type: d.isDirectory() ? ("dir" as const) : ("file" as const),
+        }))
+        .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
+      const parent = path.dirname(targetDir);
+      return {
+        path: targetDir,
+        parent: parent !== targetDir ? parent : null,
+        home,
+        cwd,
+        entries,
+      };
+    } catch (err) {
+      return {
+        path: targetDir,
+        parent: null,
+        home,
+        cwd,
+        entries: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
 
   server.handle(workflowMarkStepDoneRpc, async (input) => {

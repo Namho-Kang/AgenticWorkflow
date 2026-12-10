@@ -15,7 +15,13 @@ import { fileURLToPath } from "node:url";
 import { parseYaml } from "./install-workflow.mjs";
 import { syncCore } from "./sync-core.mjs";
 import { listMatches as runnerListMatches } from "./workflow-runner.mjs";
-import { buildBuilderRenderTree } from "../core/builder-core.js";
+import {
+  buildBuilderRenderTree,
+  BRANCH_TONES,
+  compileWorkflowToA2UI,
+  compileWorkflowToOpenUI,
+  buildRuntimeInstallSummary,
+} from "../core/builder-core.js";
 import {
   substituteVars,
   joinPath,
@@ -35,6 +41,11 @@ import {
   matchesCron,
   collectDownstreamSteps,
   executeWorkflowGraph,
+  DRY_RUN_MIN_STEP_MS,
+  DRY_RUN_MIN_SUBSTEP_MS,
+  RUNNING_BORDER_ANIM,
+  CANVAS_ZOOM_BOUNDS,
+  waitMinimumDuration,
 } from "../core/live-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1782,6 +1793,49 @@ test("buildBuilderRenderTree groups parallel and conditional forks cleanly witho
   const linTree = buildBuilderRenderTree(linearDoc);
   assert.equal(linTree.items.every((it) => it.type === "step"), true);
   assert.deepEqual(linTree.items.map((it) => it.stepId), ["a", "b"]);
+});
+
+test("core/ shared timing, visual constants, and A2UI/OpenUI/Runtime exporters work consistently", async () => {
+  assert.equal(DRY_RUN_MIN_STEP_MS, 3000);
+  assert.equal(DRY_RUN_MIN_SUBSTEP_MS, 1000);
+  assert.equal(RUNNING_BORDER_ANIM.periodMs, 1800);
+  assert.equal(CANVAS_ZOOM_BOUNDS.min, 0.5);
+  assert.equal(CANVAS_ZOOM_BOUNDS.max, 1.6);
+  assert.equal(BRANCH_TONES.length, 4);
+
+  // waitMinimumDuration respects abort immediately and waits full target when not aborted
+  let aborted = false;
+  const abortedRes = await waitMinimumDuration(Date.now(), 500, {
+    isAborted: () => aborted,
+    sleepFn: async () => {
+      aborted = true;
+    },
+    sliceMs: 50,
+  });
+  assert.equal(abortedRes, true);
+
+  const t0 = Date.now();
+  const completedAborted = await waitMinimumDuration(t0, 40, { sliceMs: 20 });
+  assert.equal(completedAborted, false);
+  assert.ok(Date.now() - t0 >= 30);
+
+  const sample = {
+    specVersion: "0.4",
+    kind: "AgenticWorkflow",
+    metadata: { id: "demo-flow", name: "Demo Flow" },
+    steps: [
+      { id: "plan", name: "Plan", executor: { agent: "planner", model: "opus", effort: "high" }, verification: [{ id: "g1", type: "human", message: "Approve?" }] },
+      { id: "impl", name: "Implement", executor: { agent: "coder", model: "sonnet", effort: "medium" } },
+    ],
+  };
+  const a2ui = JSON.parse(compileWorkflowToA2UI(sample));
+  assert.equal(a2ui.surfaceId, "agenticworkflow_demo_flow");
+  assert.ok(a2ui.components.some((c) => c.component === "Button" && c.action?.name === "approveStep"));
+  const openui = compileWorkflowToOpenUI(sample);
+  assert.ok(openui.includes('Heading("Demo Flow", 1)'));
+  assert.ok(openui.includes('approveStep'));
+  const rtGuide = buildRuntimeInstallSummary(sample, "claude-code");
+  assert.ok(rtGuide.includes("--runtime claude-code"));
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

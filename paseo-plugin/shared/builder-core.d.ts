@@ -121,3 +121,19 @@ export declare function validateBuilderDoc(doc: WorkflowDoc | null | undefined):
 export declare function buildBuilderRenderTree(
   doc: WorkflowDoc | null | undefined,
 ): { items: BuilderRenderItem[] };
+
+export interface BranchTone {
+  dot: string;
+  border: string;
+  borderHex: string;
+  bg: string;
+  bgHex: string;
+}
+
+export declare const BRANCH_TONES: BranchTone[];
+export declare function compileWorkflowToA2UI(doc: WorkflowDoc | null | undefined): string;
+export declare function compileWorkflowToOpenUI(doc: WorkflowDoc | null | undefined): string;
+export declare function buildRuntimeInstallSummary(
+  doc: WorkflowDoc | null | undefined,
+  runtimeId?: string,
+): string;

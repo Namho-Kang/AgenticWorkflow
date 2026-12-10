@@ -453,3 +453,32 @@ export declare function executeWorkflowGraph<
   doc: { steps?: TStep[] } | null | undefined,
   hooks: WorkflowGraphHooks<TStep, TRetry>,
 ): Promise<WorkflowGraphResult>;
+
+export declare const DRY_RUN_MIN_STEP_MS: number;
+export declare const DRY_RUN_MIN_SUBSTEP_MS: number;
+
+export declare const RUNNING_BORDER_ANIM: {
+  periodMs: number;
+  tickMs: number;
+  accent: string;
+  highlight: string;
+  primary: string;
+  blocked: string;
+};
+
+export declare const CANVAS_ZOOM_BOUNDS: {
+  min: number;
+  max: number;
+  step: number;
+  defaultZoom: number;
+};
+
+export declare function waitMinimumDuration(
+  startedAt: number,
+  minMs?: number,
+  options?: {
+    isAborted?: () => boolean;
+    sleepFn?: ((ms: number) => Promise<void>) | null;
+    sliceMs?: number;
+  },
+): Promise<boolean>;

@@ -493,6 +493,40 @@ export const workflowTriggerActionRpc = defineRpc({
   }),
 });
 
+export const workflowResetRunRpc = defineRpc({
+  name: "workflow.reset-run",
+  input: z.object({
+    workspaceKey: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    snapshot: RunSnapshotSchema.nullable(),
+  }),
+});
+
+export const FsEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  type: z.enum(["dir", "file"]),
+});
+
+export const workflowFsListRpc = defineRpc({
+  name: "workflow.fs-list",
+  input: z.object({
+    path: z.string().optional(),
+    cwd: z.string().optional(),
+    workspaceId: z.string().optional(),
+  }),
+  output: z.object({
+    path: z.string(),
+    parent: z.string().nullable(),
+    home: z.string(),
+    cwd: z.string(),
+    entries: z.array(FsEntrySchema),
+    error: z.string().optional(),
+  }),
+});
+
 export const workflowEventsSub = defineSubscription({
   name: "workflow.events",
   input: z.object({

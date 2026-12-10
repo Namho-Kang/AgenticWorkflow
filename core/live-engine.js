@@ -3143,3 +3143,51 @@ export async function executeWorkflowGraph(doc, hooks = {}) {
   launchTokens([{ stepId: startStepId, retryContext: null }]);
   return donePromise;
 }
+
+// ---------------------------------------------------------------------------
+// Shared Dry-Run Timing & Canvas Visual/Zoom Constants (Single Source of Truth)
+// ---------------------------------------------------------------------------
+
+export const DRY_RUN_MIN_STEP_MS = 3000;
+export const DRY_RUN_MIN_SUBSTEP_MS = 1000;
+
+export const RUNNING_BORDER_ANIM = {
+  periodMs: 1800,
+  tickMs: 60,
+  accent: "#38bdf8",
+  highlight: "#f8fafc",
+  primary: "#3b82f6",
+  blocked: "#f59e0b",
+};
+
+export const CANVAS_ZOOM_BOUNDS = {
+  min: 0.5,
+  max: 1.6,
+  step: 0.15,
+  defaultZoom: 1.0,
+};
+
+/**
+ * Ensure a step (e.g. Dry Run simulation) stays visibly active for at least `minMs`,
+ * polling `isAborted()` every `sliceMs` so Stop/Abort cancels immediately.
+ * Returns `true` if aborted while waiting, `false` otherwise.
+ */
+export async function waitMinimumDuration(
+  startedAt,
+  minMs = DRY_RUN_MIN_STEP_MS,
+  { isAborted = () => false, sleepFn = null, sliceMs = 150 } = {},
+) {
+  const targetMs = Math.max(0, Number(minMs) || 0);
+  const start = Number(startedAt) || Date.now();
+  const waiter =
+    typeof sleepFn === "function"
+      ? sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  while (!isAborted()) {
+    const remaining = targetMs - (Date.now() - start);
+    if (remaining <= 0) return false;
+    await waiter(Math.min(sliceMs, remaining));
+  }
+  return true;
+}

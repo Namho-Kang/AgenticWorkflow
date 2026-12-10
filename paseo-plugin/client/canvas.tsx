@@ -14,6 +14,8 @@ import { AgentChat, Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Animated,
+  Easing,
   Pressable,
   ScrollView,
   Text,
@@ -39,12 +41,14 @@ import {
   workflowLoadRpc,
   workflowMarkStepDoneRpc,
   workflowProvidersRpc,
+  workflowResetRunRpc,
   workflowRunRpc,
   workflowRunStateRpc,
   workflowStopRpc,
   workflowTriggerActionRpc,
   workflowTriggersRpc,
 } from "../shared/contracts";
+import { CANVAS_ZOOM_BOUNDS, RUNNING_BORDER_ANIM } from "../shared/live-engine";
 import {
   buildFlowLayout,
   type FlowArrow,
@@ -166,6 +170,158 @@ function arrowGlyph(dir: FlowArrow["dir"]): string {
     case "left":
       return "◀";
   }
+}
+
+/**
+ * Clockwise perimeter border highlight beam for active (running / blocked) step cards.
+ * Driven by core/live-engine.js RUNNING_BORDER_ANIM.periodMs (1800ms) using pure React Native Animated.
+ */
+function RunningPerimeterOverlay({
+  active,
+  color,
+  borderRadius = 10,
+}: {
+  active: boolean;
+  color: string;
+  borderRadius?: number;
+}) {
+  const progress = useRef(new Animated.Value(0)).current;
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  useEffect(() => {
+    if (!active) {
+      progress.stopAnimation();
+      progress.setValue(0);
+      return;
+    }
+    progress.setValue(0);
+    const anim = Animated.loop(
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: RUNNING_BORDER_ANIM.periodMs,
+        easing: Easing.linear,
+        useNativeDriver: false,
+      }),
+    );
+    anim.start();
+    return () => {
+      anim.stop();
+    };
+  }, [active, progress]);
+
+  if (!active) return null;
+
+  const w = Math.max(40, size.w);
+  const h = Math.max(40, size.h);
+  const beamW = Math.min(84, Math.max(32, Math.round(w * 0.34)));
+  const beamH = Math.min(84, Math.max(32, Math.round(h * 0.34)));
+
+  const topLeft = progress.interpolate({
+    inputRange: [0, 0.25, 1],
+    outputRange: [0, Math.max(0, w - beamW), Math.max(0, w - beamW)],
+  });
+  const topOpacity = progress.interpolate({
+    inputRange: [0, 0.02, 0.23, 0.25, 1],
+    outputRange: [0.2, 1, 1, 0, 0],
+  });
+
+  const rightTop = progress.interpolate({
+    inputRange: [0, 0.25, 0.5, 1],
+    outputRange: [0, 0, Math.max(0, h - beamH), Math.max(0, h - beamH)],
+  });
+  const rightOpacity = progress.interpolate({
+    inputRange: [0, 0.24, 0.26, 0.48, 0.5, 1],
+    outputRange: [0, 0, 1, 1, 0, 0],
+  });
+
+  const bottomRight = progress.interpolate({
+    inputRange: [0, 0.5, 0.75, 1],
+    outputRange: [0, 0, Math.max(0, w - beamW), Math.max(0, w - beamW)],
+  });
+  const bottomOpacity = progress.interpolate({
+    inputRange: [0, 0.49, 0.51, 0.73, 0.75, 1],
+    outputRange: [0, 0, 1, 1, 0, 0],
+  });
+
+  const leftBottom = progress.interpolate({
+    inputRange: [0, 0.75, 1],
+    outputRange: [0, 0, Math.max(0, h - beamH)],
+  });
+  const leftOpacity = progress.interpolate({
+    inputRange: [0, 0.74, 0.76, 0.98, 1],
+    outputRange: [0, 0, 1, 1, 0.2],
+  });
+
+  return (
+    <View
+      pointerEvents="none"
+      onLayout={(e) => {
+        const nextW = Math.round(e.nativeEvent.layout.width);
+        const nextH = Math.round(e.nativeEvent.layout.height);
+        if (nextW !== size.w || nextH !== size.h) {
+          setSize({ w: nextW, h: nextH });
+        }
+      }}
+      style={{
+        position: "absolute",
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+        borderRadius,
+        overflow: "hidden",
+      }}
+    >
+      <Animated.View
+        style={{
+          position: "absolute",
+          top: 0,
+          left: topLeft,
+          width: beamW,
+          height: 3,
+          borderRadius: 2,
+          backgroundColor: color,
+          opacity: topOpacity,
+        }}
+      />
+      <Animated.View
+        style={{
+          position: "absolute",
+          right: 0,
+          top: rightTop,
+          width: 3,
+          height: beamH,
+          borderRadius: 2,
+          backgroundColor: color,
+          opacity: rightOpacity,
+        }}
+      />
+      <Animated.View
+        style={{
+          position: "absolute",
+          bottom: 0,
+          right: bottomRight,
+          width: beamW,
+          height: 3,
+          borderRadius: 2,
+          backgroundColor: color,
+          opacity: bottomOpacity,
+        }}
+      />
+      <Animated.View
+        style={{
+          position: "absolute",
+          left: 0,
+          bottom: leftBottom,
+          width: 3,
+          height: beamH,
+          borderRadius: 2,
+          backgroundColor: color,
+          opacity: leftOpacity,
+        }}
+      />
+    </View>
+  );
 }
 
 function statusMeta(
@@ -387,6 +543,7 @@ export function WorkflowCanvasCore({
   const fetchRunState = useRpc(workflowRunStateRpc);
   const runWorkflow = useRpc(workflowRunRpc);
   const stopWorkflow = useRpc(workflowStopRpc);
+  const resetWorkflow = useRpc(workflowResetRunRpc);
   const markStepDone = useRpc(workflowMarkStepDoneRpc);
   const sendHumanDecision = useRpc(workflowHumanDecisionRpc);
 
@@ -697,6 +854,19 @@ export function WorkflowCanvasCore({
       }),
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to stop workflow");
+    },
+  });
+
+  const resetRunMutation = useMutation({
+    mutationFn: () => resetWorkflow({ workspaceKey }),
+    onSuccess: (res) => {
+      setLiveSnapshot(res.snapshot);
+      setClearedLogsState({ runId: undefined, count: 0 });
+      setRejectComments({});
+      toast.show("Run state reset", { variant: "info" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to reset run");
     },
   });
 
@@ -1340,18 +1510,26 @@ export function WorkflowCanvasCore({
             const isSelected = selectedStepId === step.id;
             const nextHint = stepNextHint(step, stepById);
 
+            const isActiveStep = st === "running" || st === "blocked";
+
             return (
               <View
                 key={step.id}
                 style={{
+                  position: "relative",
                   borderRadius: 10,
                   backgroundColor: theme.colors.surface0,
-                  borderWidth: isSelected || st !== "idle" ? 2 : 1.25,
+                  borderWidth: isSelected || st !== "idle" ? 1.5 : 1.25,
                   borderColor: isSelected ? theme.colors.accent : meta.borderColor,
                   padding: 10,
                   gap: 6,
                 }}
               >
+                <RunningPerimeterOverlay
+                  active={isActiveStep}
+                  color={st === "blocked" ? theme.colors.statusWarning : theme.colors.accent}
+                  borderRadius={10}
+                />
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Select step ${step.name || step.id}`}
@@ -1663,7 +1841,12 @@ export function WorkflowCanvasCore({
               accessibilityRole="button"
               accessibilityLabel="Zoom out"
               onPress={() =>
-                setZoom((z) => Math.max(0.6, Math.round((z - 0.15) * 100) / 100))
+                setZoom((z) =>
+                  Math.max(
+                    CANVAS_ZOOM_BOUNDS.min,
+                    Math.round((z - CANVAS_ZOOM_BOUNDS.step) * 100) / 100,
+                  ),
+                )
               }
               style={{
                 paddingHorizontal: compact ? 6 : 8,
@@ -1678,7 +1861,7 @@ export function WorkflowCanvasCore({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Reset zoom"
-              onPress={() => setZoom(1)}
+              onPress={() => setZoom(CANVAS_ZOOM_BOUNDS.defaultZoom)}
               style={{
                 paddingHorizontal: compact ? 6 : 8,
                 paddingVertical: compact ? 5 : 6,
@@ -1693,7 +1876,12 @@ export function WorkflowCanvasCore({
               accessibilityRole="button"
               accessibilityLabel="Zoom in"
               onPress={() =>
-                setZoom((z) => Math.min(1.45, Math.round((z + 0.15) * 100) / 100))
+                setZoom((z) =>
+                  Math.min(
+                    CANVAS_ZOOM_BOUNDS.max,
+                    Math.round((z + CANVAS_ZOOM_BOUNDS.step) * 100) / 100,
+                  ),
+                )
               }
               style={{
                 paddingHorizontal: compact ? 6 : 8,
@@ -1740,6 +1928,16 @@ export function WorkflowCanvasCore({
             </Text>
           </Pressable>
         )}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Reset run state and logs"
+          onPress={() => resetRunMutation.mutate()}
+          disabled={resetRunMutation.isPending}
+          style={btnStyle()}
+        >
+          <Text style={btnTextStyle()}>↺</Text>
+        </Pressable>
 
         {hasResumable && (
           <Pressable
@@ -2325,13 +2523,18 @@ export function WorkflowCanvasCore({
                         zIndex: isWaitingHuman ? 30 : isActiveStep ? 20 : isSelected ? 15 : 10,
                         borderRadius: Math.max(6, Math.round(10 * zoom)),
                         backgroundColor: theme.colors.surface1,
-                        borderWidth: isSelected || st !== "idle" ? 2 : 1.25,
+                        borderWidth: isSelected || st !== "idle" ? 1.5 : 1.25,
                         borderColor: isSelected ? theme.colors.accent : meta.borderColor,
                         padding: Math.max(6, Math.round(10 * zoom)),
                         justifyContent: "space-between",
                         gap: Math.max(4, Math.round(6 * zoom)),
                       }}
                     >
+                      <RunningPerimeterOverlay
+                        active={isActiveStep}
+                        color={st === "blocked" ? theme.colors.statusWarning : theme.colors.accent}
+                        borderRadius={Math.max(6, Math.round(10 * zoom))}
+                      />
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`Select step ${step.name || step.id}`}

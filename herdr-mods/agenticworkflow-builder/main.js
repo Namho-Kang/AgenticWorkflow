@@ -29,6 +29,10 @@ import {
   createBlankWorkflow,
   validateBuilderDoc,
   buildBuilderRenderTree,
+  BRANCH_TONES,
+  compileWorkflowToA2UI,
+  compileWorkflowToOpenUI,
+  buildRuntimeInstallSummary,
 } from "./builder-core.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -247,6 +251,8 @@ export default class AgenticWorkflowBuilder extends View {
     this.handle = cx.focus_handle();
     this.expanded = new Set();
     this.forkFilter = {};
+    this.exportModalOpen = false;
+    this.exportTab = "runtime";
     this.viewTab = "builder";
     this.showDiagnostics = false;
     this.installedAgents = [];
@@ -1311,6 +1317,11 @@ export default class AgenticWorkflowBuilder extends View {
                   );
                 })()
               )
+              .child(this.pill("b-reset-wf", "Reset", false, (_, cx) => cx.spawn((cx) => this.resetWorkflow(cx))))
+              .child(this.pill("b-export-wf", "Export", false, (_, cx) => {
+                this.exportModalOpen = true;
+                cx.notify();
+              }))
               .child(this.pill("b-save-yaml", "Save", false, (_, cx) => cx.spawn((cx) => this.saveYaml(cx))))
               .child(this.pill("b-open-canvas", "◨ Canvas", true, () => run("pane.split", { direction: "right", mod: "agenticworkflow-canvas" }), true))
           )
@@ -1361,6 +1372,7 @@ export default class AgenticWorkflowBuilder extends View {
                 )
                 .child(
                   h_flex().gap(5).items_center()
+                    .child(this.pill("b-yaml-fmt", "Format", false, (_, cx) => cx.spawn((cx) => this.formatYamlTab(cx))))
                     .when(this.yamlDirty, (r) =>
                       r.child(this.pill("b-yaml-reset", "Revert", false, (_, cx) => { this.syncYamlEditorFromDoc(doc); cx.notify(); }))
                     )
@@ -2634,13 +2646,7 @@ export default class AgenticWorkflowBuilder extends View {
                     return outRows;
                   }
 
-                  // Fork Card + per-Branch Cards with uniform tinted 1px border & soft tint (no left accent stripe)
-                  const BRANCH_TONES = [
-                    { dot: "#3b82f6", border: "#3b82f644", bg: "#3b82f60d" },
-                    { dot: "#14b8a6", border: "#14b8a644", bg: "#14b8a60d" },
-                    { dot: "#d97706", border: "#d9770644", bg: "#d977060d" },
-                    { dot: "#e11d48", border: "#e11d4844", bg: "#e11d480d" },
-                  ];
+                  // Fork Card + per-Branch Cards with uniform tinted 1px border & soft tint from core/builder-core.js
                   const rawFilter = this.forkFilter[item.id];
                   const activeFilter =
                     typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
@@ -2681,7 +2687,7 @@ export default class AgenticWorkflowBuilder extends View {
                       });
                     }
 
-                    return v_flex().id(`b-br-${item.id}-${br.index}`).w_full().rounded(10).bg(tone.bg).border_1().border_color(tone.border).p(9).gap(7)
+                    return v_flex().id(`b-br-${item.id}-${br.index}`).w_full().rounded(10).bg(tone.bgHex).border_1().border_color(tone.borderHex).p(9).gap(7)
                       .child(
                         h_flex().items_center().justify_between().gap(6).px(2)
                           .child(
@@ -2754,30 +2760,115 @@ export default class AgenticWorkflowBuilder extends View {
             .child(
               v_flex().id("b-del-modal").w(360).rounded(12).bg("#16181d").border_1().border_color("#f8717166").p(16).gap(12).shadow_lg()
                 .child(div().text_size(13).text_color("#f3f4f6").child(`Delete "${delLabel}" (${delStep?.id})?`))
-                .child(div().text_size(11.5).text_color("#94a3b8").child("Connected transitions and retry loops will be updated."))
-                .child(
-                  h_flex().justify_end().gap(8).pt(4)
+                    .child(div().text_size(11.5).text_color("#94a3b8").child("Connected transitions and retry loops will be updated."))
                     .child(
-                      div().id("b-del-cancel").px(12).py(6).rounded(7).bg("#1d2027").border_1().border_color(t.border).text_size(11).text_color("#d1d5db").cursor_pointer()
-                        .hover((s) => s.bg("#242832"))
-                        .on_click((_, cx) => {
-                          this.pendingDeleteIdx = null;
-                          cx.notify();
-                        })
-                        .child("Cancel")
-                    )
-                    .child(
-                      div().id("b-del-confirm").px(12).py(6).rounded(7).bg("#dc2626").text_size(11).text_color("#ffffff").cursor_pointer()
-                        .hover((s) => s.bg("#ef4444"))
-                        .on_click((_, cx) => {
-                          this.pendingDeleteIdx = null;
-                          this.deleteStep(delIdx, cx);
-                        })
-                        .child("Delete")
+                      h_flex().justify_end().gap(8).pt(4)
+                        .child(
+                          div().id("b-del-cancel").px(12).py(6).rounded(7).bg("#1d2027").border_1().border_color(t.border).text_size(11).text_color("#d1d5db").cursor_pointer()
+                            .hover((s) => s.bg("#242832"))
+                            .on_click((_, cx) => {
+                              this.pendingDeleteIdx = null;
+                              cx.notify();
+                            })
+                            .child("Cancel")
+                        )
+                        .child(
+                          div().id("b-del-confirm").px(12).py(6).rounded(7).bg("#dc2626").text_size(11).text_color("#ffffff").cursor_pointer()
+                            .hover((s) => s.bg("#ef4444"))
+                            .on_click((_, cx) => {
+                              this.pendingDeleteIdx = null;
+                              this.deleteStep(delIdx, cx);
+                            })
+                            .child("Delete")
+                        )
                     )
                 )
-            )
-        );
-      });
+            );
+          })
+          // Export Modal (Runtime / A2UI / OpenUI from shared core/builder-core.js)
+          .when(this.exportModalOpen, (el) => {
+            const tab = this.exportTab || "runtime";
+            const exportContent =
+              tab === "a2ui"
+                ? compileWorkflowToA2UI(doc)
+                : tab === "openui"
+                ? compileWorkflowToOpenUI(doc)
+                : buildRuntimeInstallSummary(doc, activeRuntimeId);
+            return el.child(
+              div().id("b-exp-backdrop").absolute().inset_0().bg("#00000088").flex().items_center().justify_center().p(16)
+                .child(
+                  v_flex().id("b-exp-modal").w(540).max_h(520).rounded(12).bg("#16181d").border_1().border_color(t.border).p(16).gap(10).shadow_lg()
+                    .child(
+                      h_flex().justify_between().items_center()
+                        .child(div().text_size(13).text_color("#f3f4f6").child("Export Workflow"))
+                        .child(
+                          div().id("b-exp-close").px(8).py(3).rounded(6).bg("#1d2027").text_size(11).text_color("#94a3b8").cursor_pointer()
+                            .on_click((_, cx) => {
+                              this.exportModalOpen = false;
+                              cx.notify();
+                            })
+                            .child("✕")
+                        )
+                    )
+                    .child(
+                      h_flex().gap(6)
+                        .child(this.pill("b-exp-rt", "Runtime", tab === "runtime", (_, cx) => { this.exportTab = "runtime"; cx.notify(); }, true))
+                        .child(this.pill("b-exp-a2ui", "A2UI", tab === "a2ui", (_, cx) => { this.exportTab = "a2ui"; cx.notify(); }, true))
+                        .child(this.pill("b-exp-openui", "OpenUI", tab === "openui", (_, cx) => { this.exportTab = "openui"; cx.notify(); }, true))
+                    )
+                    .child(
+                      div().id("b-exp-scroll").flex_1().min_h(220).max_h(340).rounded(8).bg("#0f1116").border_1().border_color(t.border).p(10).overflow_y_scroll()
+                        .child(div().text_size(10.5).text_color("#cbd5e1").child(exportContent))
+                    )
+                    .child(
+                      h_flex().justify_end().gap(8)
+                        .child(
+                          div().id("b-exp-save").px(12).py(6).rounded(7).bg("#3b82f6").text_size(11).text_color("#ffffff").cursor_pointer()
+                            .on_click((_, cx) => cx.spawn((cx) => this.exportToFile(doc, activeRuntimeId, cx)))
+                            .child("Save to File…")
+                        )
+                    )
+                )
+            );
+          });
+      }
+
+  async resetWorkflow(cx) {
+    const st = getState();
+    if (st.filePath) {
+      await this.openWorkflowByPath(st.filePath, cx, { folder: st.loadedFolder, files: st.folderFiles });
+      notify({ title: "AgenticWorkflow", body: "Restored workflow from disk." });
+      return;
+    }
+    this.newBlankWorkflow(cx);
+  }
+
+  async formatYamlTab(cx) {
+    const ok = await this.applyYamlEdits(cx);
+    if (ok !== false) {
+      const st = getState();
+      if (st.doc) this.syncYamlEditorFromDoc(st.doc);
+      notify({ title: "AgenticWorkflow", body: "YAML formatted." });
+      cx.notify();
+    }
+  }
+
+  async exportToFile(doc, runtimeId, cx) {
+    const folder = await pickFolder({ prompt: "Choose folder to export workflow" });
+    if (!folder) return;
+    const wfId = slugify(doc?.metadata?.id || "workflow").replace(/_/g, "-");
+    const tab = this.exportTab || "runtime";
+    const ext = tab === "a2ui" ? ".a2ui.json" : tab === "openui" ? ".openui" : ".install.md";
+    const content =
+      tab === "a2ui"
+        ? compileWorkflowToA2UI(doc)
+        : tab === "openui"
+        ? compileWorkflowToOpenUI(doc)
+        : buildRuntimeInstallSummary(doc, runtimeId);
+    const outPath = `${String(folder).replace(/\/+$/, "")}/${wfId}${ext}`;
+    await writeTextFile(outPath, `${content}\n`);
+    notify({ title: "AgenticWorkflow", body: `Exported to ${outPath}` });
+    this.exportModalOpen = false;
+    cx.notify();
   }
 }

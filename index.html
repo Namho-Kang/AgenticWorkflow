@@ -528,7 +528,7 @@
       mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
       mask-composite: exclude;
       pointer-events: none;
-      animation: obBorderSpin 1.8s linear infinite;
+      animation: obBorderSpin var(--ob-spin-period, 1.8s) linear infinite;
     }
     @media (prefers-reduced-motion: reduce) {
       .ob-node-card.is-running::before {
@@ -1208,8 +1208,7 @@
         <div class="flex items-center justify-between mx-auto w-full px-1 pt-0.5" style="max-width: 500px;">
           <span class="text-[12px] font-medium" style="color: var(--muted);">Steps</span>
           <div class="flex items-center gap-1.5">
-            <button id="btn-collapse-all-steps" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" title="Collapse all step cards">Collapse all</button>
-            <button id="btn-expand-all-steps" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" title="Expand all step cards">Expand all</button>
+            <button id="btn-collapse-all-steps" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" title="Expand or collapse all step cards">Expand all</button>
           </div>
         </div>
 
@@ -2411,7 +2410,163 @@
         return { items };
       }
 
-      return { slugifyId, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION };
+      // ---------------------------------------------------------------------------
+      // Shared Branch Palette & Cross-Platform Export Generators (A2UI / OpenUI / Runtime)
+      // ---------------------------------------------------------------------------
+
+      const BRANCH_TONES = [
+        { dot: "#3b82f6", border: "rgba(59, 130, 246, 0.28)", borderHex: "#3b82f644", bg: "rgba(59, 130, 246, 0.04)", bgHex: "#3b82f60d" },
+        { dot: "#14b8a6", border: "rgba(20, 184, 166, 0.28)", borderHex: "#14b8a644", bg: "rgba(20, 184, 166, 0.04)", bgHex: "#14b8a60d" },
+        { dot: "#d97706", border: "rgba(217, 119, 6, 0.28)", borderHex: "#d9770644", bg: "rgba(217, 119, 6, 0.04)", bgHex: "#d977060d" },
+        { dot: "#e11d48", border: "rgba(225, 29, 72, 0.28)", borderHex: "#e11d4844", bg: "rgba(225, 29, 72, 0.04)", bgHex: "#e11d480d" },
+      ];
+
+      function compileWorkflowToA2UI(doc) {
+        const wfId = String(doc?.metadata?.id || "workflow").trim();
+        const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+        const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+        const components = [
+          { id: "wf_title", component: "Text", text: wfName, variant: "h1" },
+          {
+            id: "wf_summary",
+            component: "Text",
+            text: `${steps.length} step${steps.length === 1 ? "" : "s"} · orchestration: ${doc?.orchestration || "orchestrator"}`,
+            variant: "caption",
+          },
+        ];
+        const cardIds = [];
+
+        for (const step of steps) {
+          const sid = slugifyId(step.id);
+          const title = step.name || humanizeIdentifier(step.id);
+          const childIds = [`s_${sid}_title`, `s_${sid}_meta`];
+          components.push({ id: `s_${sid}_title`, component: "Text", text: title, variant: "h3" });
+          components.push({
+            id: `s_${sid}_meta`,
+            component: "Text",
+            text: step.uses
+              ? `Sub-workflow: ${step.uses}`
+              : `${humanizeAgentName(step.executor?.agent || "orchestrator")} · ${step.executor?.model || "orchestrator"} · ${step.executor?.effort || "medium"}`,
+            variant: "caption",
+          });
+
+          const humanGates = asArray(step.verification).filter((v) => v?.type === "human");
+          if (humanGates.length > 0) {
+            const gate = humanGates[0];
+            const msgId = `s_${sid}_gate_msg`;
+            const approveId = `s_${sid}_approve`;
+            const rejectId = `s_${sid}_reject`;
+            components.push({ id: msgId, component: "Text", text: gate.message || "Approve step output?" });
+            components.push({
+              id: approveId,
+              component: "Button",
+              label: "Approve",
+              action: { name: "approveStep", context: { stepId: step.id } },
+            });
+            components.push({
+              id: rejectId,
+              component: "Button",
+              label: "Reject",
+              action: { name: "rejectStep", context: { stepId: step.id } },
+            });
+            childIds.push(msgId, approveId, rejectId);
+          }
+
+          const runBtnId = `s_${sid}_run`;
+          components.push({
+            id: runBtnId,
+            component: "Button",
+            label: `Run from ${title}`,
+            action: { name: "runWorkflowFromStep", context: { stepId: step.id } },
+          });
+          childIds.push(runBtnId);
+
+          const cardId = `card_${sid}`;
+          components.push({ id: cardId, component: "Card", children: childIds });
+          cardIds.push(cardId);
+        }
+
+        components.unshift({
+          id: "root",
+          component: "Column",
+          children: ["wf_title", "wf_summary", ...cardIds],
+        });
+
+        return JSON.stringify(
+          {
+            version: "0.9",
+            surfaceId: `agenticworkflow_${slugifyId(wfId)}`,
+            dataModel: {
+              workflowId: wfId,
+              workflowName: wfName,
+              specVersion: doc?.specVersion || "0.4",
+              variables: Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [],
+            },
+            components,
+          },
+          null,
+          2,
+        );
+      }
+
+      function compileWorkflowToOpenUI(doc) {
+        const wfId = String(doc?.metadata?.id || "workflow").trim();
+        const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+        const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+        const q = (v) => JSON.stringify(String(v ?? ""));
+        const lines = [
+          `// OpenUI Lang representation for AgenticWorkflow "${wfName}" (${wfId})`,
+          `title = Heading(${q(wfName)}, 1)`,
+          `meta = Text(${q(`${steps.length} steps · ${doc?.orchestration || "orchestrator"}`)})`,
+        ];
+        const cardVars = [];
+        for (const step of steps) {
+          const key = `step_${slugifyId(step.id)}`;
+          const title = step.name || humanizeIdentifier(step.id);
+          const sub = step.uses
+            ? `Sub-workflow: ${step.uses}`
+            : `${humanizeAgentName(step.executor?.agent || "orchestrator")} · ${step.executor?.model || "orchestrator"} · ${step.executor?.effort || "medium"}`;
+          const parts = [`${key}_h = Heading(${q(title)}, 3)`, `${key}_m = Text(${q(sub)})`];
+          const children = [`${key}_h`, `${key}_m`];
+          const hasHuman = asArray(step.verification).some((v) => v?.type === "human");
+          if (hasHuman) {
+            parts.push(`${key}_ok = Button("Approve", @Run("approveStep", ${q(step.id)}))`);
+            parts.push(`${key}_no = Button("Reject", @Run("rejectStep", ${q(step.id)}))`);
+            children.push(`${key}_ok`, `${key}_no`);
+          }
+          parts.push(`${key}_run = Button(${q(`Run from ${title}`)}, @Run("runWorkflowFromStep", ${q(step.id)}))`);
+          children.push(`${key}_run`);
+          lines.push(...parts);
+          lines.push(`${key}_card = Card([${children.join(", ")}])`);
+          cardVars.push(`${key}_card`);
+        }
+        lines.push(`root = Stack([title, meta, ${cardVars.join(", ")}])`);
+        return lines.join("\n");
+      }
+
+      function buildRuntimeInstallSummary(doc, runtimeId = "claude-code") {
+        const wfId = String(doc?.metadata?.id || "workflow").trim();
+        const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+        const rt = String(runtimeId || "claude-code").trim();
+        const relPath = `.agenticWorkflows/${wfId}.yaml`;
+        return [
+          `# Install "${wfName}" for ${rt}`,
+          ``,
+          `1. Save workflow YAML to:`,
+          `   ${relPath}`,
+          ``,
+          `2. Install into a target project via CLI:`,
+          `   node scripts/install-workflow.mjs --runtime ${rt} --workflow ${relPath} --target /path/to/project`,
+          ``,
+          `3. Validate strictly before running:`,
+          `   node scripts/validate-workflow.mjs ${relPath} --strict`,
+          ``,
+          `4. Run headlessly (or via Studio / Herdr / Paseo):`,
+          `   node scripts/workflow-runner.mjs --once ${relPath} --runtime ${rt} --mode live`,
+        ].join("\n");
+      }
+
+      return { slugifyId, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -5564,7 +5719,55 @@
         return donePromise;
       }
 
-      return { extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, matchesCron, collectDownstreamSteps, executeWorkflowGraph };
+      // ---------------------------------------------------------------------------
+      // Shared Dry-Run Timing & Canvas Visual/Zoom Constants (Single Source of Truth)
+      // ---------------------------------------------------------------------------
+
+      const DRY_RUN_MIN_STEP_MS = 3000;
+      const DRY_RUN_MIN_SUBSTEP_MS = 1000;
+
+      const RUNNING_BORDER_ANIM = {
+        periodMs: 1800,
+        tickMs: 60,
+        accent: "#38bdf8",
+        highlight: "#f8fafc",
+        primary: "#3b82f6",
+        blocked: "#f59e0b",
+      };
+
+      const CANVAS_ZOOM_BOUNDS = {
+        min: 0.5,
+        max: 1.6,
+        step: 0.15,
+        defaultZoom: 1.0,
+      };
+
+      /**
+       * Ensure a step (e.g. Dry Run simulation) stays visibly active for at least `minMs`,
+       * polling `isAborted()` every `sliceMs` so Stop/Abort cancels immediately.
+       * Returns `true` if aborted while waiting, `false` otherwise.
+       */
+      async function waitMinimumDuration(
+        startedAt,
+        minMs = DRY_RUN_MIN_STEP_MS,
+        { isAborted = () => false, sleepFn = null, sliceMs = 150 } = {},
+      ) {
+        const targetMs = Math.max(0, Number(minMs) || 0);
+        const start = Number(startedAt) || Date.now();
+        const waiter =
+          typeof sleepFn === "function"
+            ? sleepFn
+            : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+        while (!isAborted()) {
+          const remaining = targetMs - (Date.now() - start);
+          if (remaining <= 0) return false;
+          await waiter(Math.min(sliceMs, remaining));
+        }
+        return true;
+      }
+
+      return { extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
     })();
     // === END CORE: live-engine.js ===
 
@@ -8471,7 +8674,7 @@ steps:
           if (actionBtn) {
             e.stopPropagation();
             const act = actionBtn.dataset.action;
-            if (act === 'run-step') runSingleStep(sid);
+            if (act === 'run-step') runFullWorkflow({ startStepId: sid });
             else if (act === 'approve-step') resolveHumanGate(sid, 'approve');
             else if (act === 'reject-step') resolveHumanGate(sid, 'reject');
             else if (act === 'escalate-continue') resolveHumanEscalation(sid, 'continue');
@@ -8763,7 +8966,7 @@ steps:
           if (actionBtn) {
             e.stopPropagation();
             const act = actionBtn.dataset.action;
-            if (act === 'run-step') runSingleStep(sid);
+            if (act === 'run-step') runFullWorkflow({ startStepId: sid });
             else if (act === 'approve-step') resolveHumanGate(sid, 'approve');
             else if (act === 'reject-step') {
               const localComment = cardEl.querySelector(`.kb-human-input[data-kb-comment-step="${CSS.escape(sid)}"]`)?.value;
@@ -11095,12 +11298,12 @@ steps:
 
       const parallelPeersMap = getParallelPeersMap(doc);
       const { labelByStep: vbStepLabels } = computeWorkflowStepRanks(steps.filter((s) => s && s.id));
-      const BRANCH_TONES = [
-        { dot: '#3b82f6', border: 'rgba(59, 130, 246, 0.28)', bg: 'rgba(59, 130, 246, 0.04)' },
-        { dot: '#14b8a6', border: 'rgba(20, 184, 166, 0.28)', bg: 'rgba(20, 184, 166, 0.04)' },
-        { dot: '#d97706', border: 'rgba(217, 119, 6, 0.28)', bg: 'rgba(217, 119, 6, 0.04)' },
-        { dot: '#e11d48', border: 'rgba(225, 29, 72, 0.28)', bg: 'rgba(225, 29, 72, 0.04)' },
-      ];
+      const BRANCH_TONES = AWF_BUILDER_CORE.BRANCH_TONES;
+      const collapseToggleBtn = document.getElementById('btn-collapse-all-steps');
+      if (collapseToggleBtn) {
+        const allStepsExpanded = steps.length > 0 && steps.every((s) => s && s.id && state.expandedBuilderSteps.has(s.id));
+        collapseToggleBtn.textContent = allStepsExpanded ? 'Collapse all' : 'Expand all';
+      }
 
       const renderStepCardHtml = (step, idx, { compact = false } = {}) => {
         if (!step || typeof step !== 'object') return '';
@@ -14286,15 +14489,17 @@ steps:
     });
 
     document.getElementById('btn-zoom-in').addEventListener('click', () => {
-      state.zoom = Math.min(2.2, +(state.zoom + 0.15).toFixed(2));
+      const zb = AWF_LIVE_ENGINE.CANVAS_ZOOM_BOUNDS;
+      state.zoom = Math.min(zb.max, +(state.zoom + zb.step).toFixed(2));
       applyZoom();
     });
     document.getElementById('btn-zoom-out').addEventListener('click', () => {
-      state.zoom = Math.max(0.4, +(state.zoom - 0.15).toFixed(2));
+      const zb = AWF_LIVE_ENGINE.CANVAS_ZOOM_BOUNDS;
+      state.zoom = Math.max(zb.min, +(state.zoom - zb.step).toFixed(2));
       applyZoom();
     });
     document.getElementById('btn-zoom-reset').addEventListener('click', () => {
-      state.zoom = 1.0;
+      state.zoom = AWF_LIVE_ENGINE.CANVAS_ZOOM_BOUNDS.defaultZoom;
       applyZoom();
     });
 
@@ -16474,20 +16679,12 @@ steps:
 
       const result = await executeStepViaApi(effectiveStep);
 
-      // In Dry Run mode, always run for at least 3 seconds even if files are missing so step execution is clearly visible
+      // Dry Run minimum duration from shared core/live-engine.js (3000ms)
       if (state.runState.mode === 'dry-run') {
-        const minMs = 3000;
-        const elapsed = Date.now() - startedAt;
-        if (elapsed < minMs) {
-          const remaining = minMs - elapsed;
-          const slice = 150;
-          let waited = 0;
-          while (waited < remaining && !state.runState.abortRequested) {
-            await new Promise((r) => setTimeout(r, Math.min(slice, remaining - waited)));
-            waited += slice;
-          }
-        }
-        if (state.runState.abortRequested) {
+        const wasAborted = await AWF_LIVE_ENGINE.waitMinimumDuration(startedAt, AWF_LIVE_ENGINE.DRY_RUN_MIN_STEP_MS, {
+          isAborted: () => state.runState.abortRequested,
+        });
+        if (wasAborted) {
           state.runState.stepStatus.set(stepId, 'idle');
           refreshFlowCardsStatus();
           return 'abort';
@@ -16742,7 +16939,7 @@ steps:
       }
     }
 
-    async function runLiveWorkflowOnServer({ resume = false, checkpoint = null } = {}) {
+    async function runLiveWorkflowOnServer({ resume = false, checkpoint = null, startStepId = null } = {}) {
       const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
       if (steps.length === 0) {
         showToast('No steps to run', true);
@@ -16779,6 +16976,7 @@ steps:
             variables: state.runState.varValues || {},
             runtimeId: state.targetRuntime || 'portable',
             workingDir,
+            startStepId: startStepId || undefined,
             resume: Boolean(resume),
             checkpoint: resume ? checkpoint : null,
           }),
@@ -17002,7 +17200,7 @@ steps:
       await runFullWorkflow({ resume: true, checkpoint: cp });
     }
 
-    async function runFullWorkflow({ resume = false, checkpoint = null } = {}) {
+    async function runFullWorkflow({ resume = false, checkpoint = null, startStepId = null } = {}) {
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
         state.runState.abortRequested = true;
         const activeServerRunId = state.runState.serverRunId;
@@ -17029,7 +17227,7 @@ steps:
 
       // Live mode over HTTP: delegate full execution to server workflow-runner.mjs + SSE
       if (state.runState.mode === 'live' && window.location.protocol !== 'file:') {
-        await runLiveWorkflowOnServer({ resume, checkpoint });
+        await runLiveWorkflowOnServer({ resume, checkpoint, startStepId });
         return;
       }
 
@@ -17062,8 +17260,9 @@ steps:
       persistCheckpoint('running');
       refreshFlowCardsStatus();
 
+      const entryId = startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id;
       const graphResult = await executeWorkflowGraph(state.currentWorkflow, {
-        startStepId: steps[0].id,
+        startStepId: entryId,
         initialCompletedSteps: resume && checkpoint ? new Set(state.runState.completedSteps) : undefined,
         initialRetryCounts: resume && checkpoint ? new Map(state.runState.retryCounts) : undefined,
         initialStepRunCounts: resume && checkpoint ? new Map(state.runState.stepExecCounts) : undefined,
@@ -17335,14 +17534,13 @@ steps:
     document.getElementById('btn-close-run-logs')?.addEventListener('click', () => openRunLogDrawer(false));
 
     document.getElementById('btn-collapse-all-steps')?.addEventListener('click', () => {
-      state.expandedBuilderSteps.clear();
-      renderVisualBuilder();
-    });
-    document.getElementById('btn-expand-all-steps')?.addEventListener('click', () => {
-      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
-      steps.forEach((s) => {
-        if (s && s.id) state.expandedBuilderSteps.add(s.id);
-      });
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
+      const allExpanded = steps.length > 0 && steps.every((s) => state.expandedBuilderSteps.has(s.id));
+      if (allExpanded) {
+        state.expandedBuilderSteps.clear();
+      } else {
+        steps.forEach((s) => state.expandedBuilderSteps.add(s.id));
+      }
       renderVisualBuilder();
     });
 

@@ -29,6 +29,7 @@ import {
   type WorkflowOutputArtifact,
   type WorkflowStep,
   type WorkflowTrigger,
+  workflowFsListRpc,
   workflowListRpc,
   workflowLoadRpc,
   workflowParseRpc,
@@ -50,6 +51,9 @@ import {
   insertStepAndRewire,
   validateBuilderDoc,
   buildBuilderRenderTree,
+  compileWorkflowToA2UI,
+  compileWorkflowToOpenUI,
+  buildRuntimeInstallSummary,
 } from "../shared/builder-core";
 import type { WorkflowPanelParams } from "./canvas";
 import {
@@ -134,6 +138,7 @@ export function WorkflowBuilderCore({
   const parseYamlRpc = useRpc(workflowParseRpc);
   const stringifyDocRpc = useRpc(workflowStringifyRpc);
   const fetchProviders = useRpc(workflowProvidersRpc);
+  const listFs = useRpc(workflowFsListRpc);
 
   const [modeTab, setModeTab] = useState<"builder" | "yaml">("builder");
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
@@ -160,7 +165,13 @@ export function WorkflowBuilderCore({
   const [importYamlDraft, setImportYamlDraft] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportTab, setExportTab] = useState<"yaml" | "runtime" | "a2ui" | "openui">("yaml");
   const [exportYamlText, setExportYamlText] = useState("");
+  const [fsPickerState, setFsPickerState] = useState<{
+    title: string;
+    currentPath: string;
+    onSelect: (dir: string) => void;
+  } | null>(null);
   const [selectModal, setSelectModal] = useState<{
     title: string;
     currentValue: string;
@@ -222,6 +233,17 @@ export function WorkflowBuilderCore({
   const effectiveCwd = cwd || listQuery.data?.cwd;
   const workspaceKey = workspaceId || effectiveCwd || "default";
   const activeFilePath = fixedFilePath ?? selectedFilePath;
+
+  const fsListQuery = useQuery({
+    queryKey: ["agenticworkflow", "fs-list", workspaceKey, fsPickerState?.currentPath ?? ""],
+    queryFn: () =>
+      listFs({
+        path: fsPickerState?.currentPath || undefined,
+        cwd: effectiveCwd,
+        workspaceId,
+      }),
+    enabled: Boolean(fsPickerState),
+  });
 
   // Restore unsaved draft, YAML tab, expanded steps & selected host/provider when remounting Builder
   const hydratedFromSyncKeyRef = useRef<string | null>(null);
@@ -1009,7 +1031,33 @@ export function WorkflowBuilderCore({
         <Pressable
           accessibilityRole="button"
           onPress={() => {
+            if (activeFilePath) {
+              void loadWorkflow({ filePath: activeFilePath })
+                .then((res) => {
+                  setDoc(res.doc);
+                  setRawYaml(res.yaml);
+                  setYamlError(null);
+                  setDirty(false);
+                  setBuilderDraftRev((v) => v + 1);
+                  toast.show("Restored workflow from disk", { variant: "info" });
+                })
+                .catch((err) => {
+                  toast.error(err instanceof Error ? err.message : "Failed to restore workflow");
+                });
+            } else {
+              handleNewWorkflow();
+            }
+          }}
+          style={btnStyle()}
+        >
+          <Text style={btnTextStyle()}>Reset</Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
             if (!doc) return;
+            setExportTab("yaml");
             void stringifyDocRpc({ doc })
               .then((res) => {
                 setExportYamlText(res.yaml);
@@ -1118,6 +1166,36 @@ export function WorkflowBuilderCore({
       {/* Main Content */}
       {modeTab === "yaml" ? (
         <View style={{ flex: 1, padding: compact ? 10 : 14, gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ fontSize: 11.5, color: theme.colors.foregroundMuted }}>
+              Editable YAML — synced with Builder & Canvas
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                void parseYamlRpc({ yaml: rawYaml })
+                  .then(async (parsed) => {
+                    if (!parsed.doc) {
+                      setYamlError(parsed.error || "Cannot format invalid YAML");
+                      return;
+                    }
+                    const formatted = await stringifyDocRpc({ doc: parsed.doc });
+                    setDoc(parsed.doc);
+                    setRawYaml(formatted.yaml);
+                    setYamlError(null);
+                    setServerDiagnostics(parsed.diagnostics);
+                    setDirty(true);
+                    toast.show("YAML formatted", { variant: "success" });
+                  })
+                  .catch((err) => {
+                    toast.error(err instanceof Error ? err.message : "Format failed");
+                  });
+              }}
+              style={btnStyle()}
+            >
+              <Text style={btnTextStyle()}>Format</Text>
+            </Pressable>
+          </View>
           {yamlError && (
             <View
               style={{
@@ -1254,19 +1332,38 @@ export function WorkflowBuilderCore({
             >
               <View style={{ flex: 1 }}>
                 <Text style={labelStyle}>Working dir</Text>
-                <TextInput
-                  value={doc.workspace?.dir ?? ""}
-                  onChangeText={(text) =>
-                    updateDoc((prev) => ({
-                      ...prev,
-                      workspace: { ...(prev.workspace ?? {}), dir: text },
-                    }))
-                  }
-                  autoCapitalize="none"
-                  placeholder="Default directory for all steps (optional)"
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={inputStyle}
-                />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <TextInput
+                    value={doc.workspace?.dir ?? ""}
+                    onChangeText={(text) =>
+                      updateDoc((prev) => ({
+                        ...prev,
+                        workspace: { ...(prev.workspace ?? {}), dir: text },
+                      }))
+                    }
+                    autoCapitalize="none"
+                    placeholder="Default directory for all steps (optional)"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={{ ...inputStyle, flex: 1 }}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      setFsPickerState({
+                        title: "Select Working Directory",
+                        currentPath: doc.workspace?.dir || effectiveCwd || "",
+                        onSelect: (chosen) =>
+                          updateDoc((prev) => ({
+                            ...prev,
+                            workspace: { ...(prev.workspace ?? {}), dir: chosen },
+                          })),
+                      })
+                    }
+                    style={btnStyle()}
+                  >
+                    <Text style={btnTextStyle()}>Browse…</Text>
+                  </Pressable>
+                </View>
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={labelStyle}>Run mode (Orchestration)</Text>
@@ -2565,20 +2662,41 @@ export function WorkflowBuilderCore({
                                         "External / None",
                                       )}
                                     </View>
-                                    <TextInput
-                                      value={inp.dir ?? ""}
-                                      onChangeText={(text) =>
-                                        updateStep(idx, (s) => ({
-                                          ...s,
-                                          inputs: (s.inputs ?? []).map((x, j) =>
-                                            j === iIdx ? { ...x, dir: text.trim() || undefined } : x,
-                                          ),
-                                        }))
-                                      }
-                                      placeholder={`dir (${doc.workspace?.dir || "workspace.dir"})`}
-                                      placeholderTextColor={theme.colors.foregroundMuted}
-                                      style={{ ...inputStyle, flex: 1, minWidth: 110 }}
-                                    />
+                                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flex: 1, minWidth: 140 }}>
+                                      <TextInput
+                                        value={inp.dir ?? ""}
+                                        onChangeText={(text) =>
+                                          updateStep(idx, (s) => ({
+                                            ...s,
+                                            inputs: (s.inputs ?? []).map((x, j) =>
+                                              j === iIdx ? { ...x, dir: text.trim() || undefined } : x,
+                                            ),
+                                          }))
+                                        }
+                                        placeholder={`dir (${doc.workspace?.dir || "workspace.dir"})`}
+                                        placeholderTextColor={theme.colors.foregroundMuted}
+                                        style={{ ...inputStyle, flex: 1, minWidth: 90 }}
+                                      />
+                                      <Pressable
+                                        accessibilityRole="button"
+                                        onPress={() =>
+                                          setFsPickerState({
+                                            title: `Input Dir (${inp.name || "artifact"})`,
+                                            currentPath: inp.dir || doc.workspace?.dir || effectiveCwd || "",
+                                            onSelect: (chosen) =>
+                                              updateStep(idx, (s) => ({
+                                                ...s,
+                                                inputs: (s.inputs ?? []).map((x, j) =>
+                                                  j === iIdx ? { ...x, dir: chosen || undefined } : x,
+                                                ),
+                                              })),
+                                          })
+                                        }
+                                        style={btnStyle()}
+                                      >
+                                        <Text style={btnTextStyle()}>…</Text>
+                                      </Pressable>
+                                    </View>
                                     <View style={{ minWidth: 108 }}>
                                       {renderDropdown(
                                         "Input requirement",
@@ -3304,20 +3422,41 @@ export function WorkflowBuilderCore({
                                       <Text style={btnTextStyle()}>✕</Text>
                                     </Pressable>
                                   </View>
-                                  <TextInput
-                                    value={out.dir ?? ""}
-                                    onChangeText={(text) =>
-                                      updateStep(idx, (s) => ({
-                                        ...s,
-                                        outputs: (s.outputs ?? []).map((x, j) =>
-                                          j === oIdx ? { ...x, dir: text.trim() || undefined } : x,
-                                        ),
-                                      }))
-                                    }
-                                    placeholder={`dir override (${doc.workspace?.dir || "workspace.dir"})`}
-                                    placeholderTextColor={theme.colors.foregroundMuted}
-                                    style={inputStyle}
-                                  />
+                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                                    <TextInput
+                                      value={out.dir ?? ""}
+                                      onChangeText={(text) =>
+                                        updateStep(idx, (s) => ({
+                                          ...s,
+                                          outputs: (s.outputs ?? []).map((x, j) =>
+                                            j === oIdx ? { ...x, dir: text.trim() || undefined } : x,
+                                          ),
+                                        }))
+                                      }
+                                      placeholder={`dir override (${doc.workspace?.dir || "workspace.dir"})`}
+                                      placeholderTextColor={theme.colors.foregroundMuted}
+                                      style={{ ...inputStyle, flex: 1 }}
+                                    />
+                                    <Pressable
+                                      accessibilityRole="button"
+                                      onPress={() =>
+                                        setFsPickerState({
+                                          title: `Output Dir (${out.name || "artifact"})`,
+                                          currentPath: out.dir || doc.workspace?.dir || effectiveCwd || "",
+                                          onSelect: (chosen) =>
+                                            updateStep(idx, (s) => ({
+                                              ...s,
+                                              outputs: (s.outputs ?? []).map((x, j) =>
+                                                j === oIdx ? { ...x, dir: chosen || undefined } : x,
+                                              ),
+                                            })),
+                                        })
+                                      }
+                                      style={btnStyle()}
+                                    >
+                                      <Text style={btnTextStyle()}>…</Text>
+                                    </Pressable>
+                                  </View>
                                 </View>
                               ))}
                             </View>
@@ -4354,6 +4493,8 @@ export function WorkflowBuilderCore({
                         <View
                           key={`fcol-${item.id}-${br.index}`}
                           style={{
+                            position: "relative",
+                            overflow: "hidden",
                             borderRadius: 10,
                             borderWidth: 1,
                             borderColor: accent,
@@ -4362,6 +4503,18 @@ export function WorkflowBuilderCore({
                             gap: 8,
                           }}
                         >
+                          <View
+                            pointerEvents="none"
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              right: 0,
+                              bottom: 0,
+                              left: 0,
+                              backgroundColor: accent,
+                              opacity: 0.05,
+                            }}
+                          />
                           {/* Branch Header */}
                           <View
                             style={{
@@ -4514,7 +4667,24 @@ export function WorkflowBuilderCore({
                                           ▼
                                         </Text>
                                       </View>
-                                    ) : null}
+                                    ) : (
+                                      <View style={{ alignItems: "center", paddingTop: 6 }}>
+                                        <Pressable
+                                          accessibilityRole="button"
+                                          onPress={() => {
+                                            const inserted = insertStepAndRewire(doc, sIdx);
+                                            updateDoc(() => inserted.doc);
+                                            setExpandedSteps((prev) => ({
+                                              ...prev,
+                                              [inserted.newStep.id]: true,
+                                            }));
+                                          }}
+                                          style={btnStyle()}
+                                        >
+                                          <Text style={btnTextStyle()}>+ Add Step to Branch</Text>
+                                        </Pressable>
+                                      </View>
+                                    )}
                                   </View>
                                 );
                               })}
@@ -4926,16 +5096,35 @@ export function WorkflowBuilderCore({
         </Modal.Content>
       </Modal>
 
-      {/* Export YAML Modal */}
+      {/* Export Workflow Modal (YAML / Runtime / A2UI / OpenUI from shared core/builder-core.js) */}
       <Modal
-        title="Export Workflow YAML"
+        title="Export Workflow"
         open={exportModalOpen}
         onOpenChange={setExportModalOpen}
       >
         <Modal.Content>
           <View style={{ gap: 10 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {(
+                [
+                  { id: "yaml", label: "YAML" },
+                  { id: "runtime", label: "Runtime" },
+                  { id: "a2ui", label: "A2UI" },
+                  { id: "openui", label: "OpenUI" },
+                ] as const
+              ).map((tab) => (
+                <Pressable
+                  key={tab.id}
+                  accessibilityRole="button"
+                  onPress={() => setExportTab(tab.id)}
+                  style={btnStyle({ active: exportTab === tab.id })}
+                >
+                  <Text style={btnTextStyle({ active: exportTab === tab.id })}>{tab.label}</Text>
+                </Pressable>
+              ))}
+            </View>
             <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-              Select and copy the serialized AgenticWorkflow YAML below.
+              Select and copy the generated output below.
             </Text>
             <ScrollView
               style={{
@@ -4955,8 +5144,142 @@ export function WorkflowBuilderCore({
                   color: theme.colors.foreground,
                 }}
               >
-                {exportYamlText}
+                {exportTab === "a2ui"
+                  ? compileWorkflowToA2UI(doc)
+                  : exportTab === "openui"
+                    ? compileWorkflowToOpenUI(doc)
+                    : exportTab === "runtime"
+                      ? buildRuntimeInstallSummary(doc, selectedProvider || "claude-code")
+                      : exportYamlText}
               </Text>
+            </ScrollView>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Server Directory Browser Modal */}
+      <Modal
+        title={fsPickerState?.title || "Select Directory"}
+        open={Boolean(fsPickerState)}
+        onOpenChange={(open) => {
+          if (!open) setFsPickerState(null);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text
+              numberOfLines={2}
+              style={{
+                fontSize: 11,
+                fontFamily: "monospace",
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              {fsListQuery.data?.path || fsPickerState?.currentPath || effectiveCwd || ""}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {fsListQuery.data?.parent ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    setFsPickerState((prev) =>
+                      prev && fsListQuery.data?.parent
+                        ? { ...prev, currentPath: fsListQuery.data.parent }
+                        : prev,
+                    )
+                  }
+                  style={btnStyle()}
+                >
+                  <Text style={btnTextStyle()}>↑ Up</Text>
+                </Pressable>
+              ) : null}
+              {fsListQuery.data?.cwd ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    setFsPickerState((prev) =>
+                      prev && fsListQuery.data?.cwd
+                        ? { ...prev, currentPath: fsListQuery.data.cwd }
+                        : prev,
+                    )
+                  }
+                  style={btnStyle()}
+                >
+                  <Text style={btnTextStyle()}>Workspace</Text>
+                </Pressable>
+              ) : null}
+              {fsListQuery.data?.home ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    setFsPickerState((prev) =>
+                      prev && fsListQuery.data?.home
+                        ? { ...prev, currentPath: fsListQuery.data.home }
+                        : prev,
+                    )
+                  }
+                  style={btnStyle()}
+                >
+                  <Text style={btnTextStyle()}>Home</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  const chosen = fsListQuery.data?.path || fsPickerState?.currentPath || "";
+                  if (fsPickerState && chosen) {
+                    fsPickerState.onSelect(chosen);
+                  }
+                  setFsPickerState(null);
+                }}
+                style={btnStyle({ primary: true })}
+              >
+                <Text style={btnTextStyle({ primary: true })}>Select this folder</Text>
+              </Pressable>
+            </View>
+            {fsListQuery.data?.error ? (
+              <Text style={{ fontSize: 11.5, color: theme.colors.statusDanger }}>
+                {fsListQuery.data.error}
+              </Text>
+            ) : null}
+            <ScrollView style={{ maxHeight: 260 }} contentContainerStyle={{ gap: 4 }}>
+              {(fsListQuery.data?.entries ?? [])
+                .filter((ent) => ent.type === "dir")
+                .map((ent) => (
+                  <Pressable
+                    key={ent.path}
+                    accessibilityRole="button"
+                    onPress={() =>
+                      setFsPickerState((prev) =>
+                        prev ? { ...prev, currentPath: ent.path } : prev,
+                      )
+                    }
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        fontSize: 12,
+                        fontFamily: "monospace",
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      {ent.name}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>→</Text>
+                  </Pressable>
+                ))}
             </ScrollView>
           </View>
         </Modal.Content>

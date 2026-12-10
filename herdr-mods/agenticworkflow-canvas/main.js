@@ -37,6 +37,11 @@ import {
   checkStepArtifacts,
   matchesCron,
   executeWorkflowGraph,
+  DRY_RUN_MIN_STEP_MS,
+  DRY_RUN_MIN_SUBSTEP_MS,
+  RUNNING_BORDER_ANIM,
+  CANVAS_ZOOM_BOUNDS,
+  waitMinimumDuration,
 } from "./live-engine.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -203,6 +208,10 @@ export default class AgenticWorkflowCanvas extends View {
     this.runtimeOrder = [];
     this.fileMenuOpen = false;
     this.providerMenuOpen = false;
+    this.triggersMenuOpen = false;
+    this.discoveredTriggers = { schedules: [], webhooks: [] };
+    this.borderPhase = 0;
+    this.borderTickerRunning = false;
     this.logHeight = 136;
     this.dragLogResize = null;
     this.dragScroll = null;
@@ -1678,18 +1687,21 @@ export default class AgenticWorkflowCanvas extends View {
       }
     }
 
-    // Dry Run: animated run (3s top-level, 1s sub-workflow)
-    const ticks = isSub ? 5 : 15;
-    for (let i = 0; i < ticks; i++) {
-      if (this.abortRequested) {
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-          cx.notify();
-        }
-        return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
+    // Dry Run: shared minimum duration from core/live-engine.js (3s top-level, 1s sub-workflow)
+    const dryMinMs = isSub ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
+    const dryStartedAt = Date.now();
+    this.ensureBorderTicker(cx);
+    const wasAborted = await waitMinimumDuration(dryStartedAt, dryMinMs, {
+      isAborted: () => Boolean(this.abortRequested),
+      sleepFn: (ms) => cx.sleep(ms),
+    });
+    if (wasAborted) {
+      if (!isSub) {
+        const cur = getOrInitSharedState();
+        updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
+        cx.notify();
       }
-      await cx.sleep(200);
+      return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
     }
 
     const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, extraCtx);
@@ -1710,7 +1722,7 @@ export default class AgenticWorkflowCanvas extends View {
     }
     appendLog(
       logStepId,
-      hasHuman ? `⏸ Waiting for Human Approval…` : `✓ Passed (dry-run ${(ticks * 0.2).toFixed(1)}s)`,
+      hasHuman ? `⏸ Waiting for Human Approval…` : `✓ Passed (dry-run ${(dryMinMs / 1000).toFixed(1)}s)`,
       hasHuman ? "warn" : "ok"
     );
     cx.notify();
@@ -1789,6 +1801,7 @@ export default class AgenticWorkflowCanvas extends View {
       runId = null,
       triggerPayload = null,
       resumeCheckpoint = null,
+      startStepId = null,
     } = {}
   ) {
     const steps = doc?.steps || [];
@@ -1860,7 +1873,7 @@ export default class AgenticWorkflowCanvas extends View {
     }
 
     const graphRes = await executeWorkflowGraph(doc, {
-      startStepId: steps[0].id,
+      startStepId: startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id,
       initialCompletedSteps: completedSteps,
       initialRetryCounts: retryCounts,
       initialStepRunCounts: stepRunCounts,
@@ -2167,7 +2180,52 @@ export default class AgenticWorkflowCanvas extends View {
     return { ok, aborted, reason: finalReason };
   }
 
-  async runFullWorkflow(cx, { triggerPayload = null } = {}) {
+  ensureBorderTicker(cx) {
+    if (this.borderTickerRunning || checking()) return;
+    this.borderTickerRunning = true;
+    cx.spawn(async (cx) => {
+      try {
+        while (true) {
+          const cur = getOrInitSharedState();
+          const hasActive = Object.values(cur.stepStatus || {}).some((s) => s === "running" || s === "blocked");
+          if (!hasActive) break;
+          this.borderPhase = (this.borderPhase + RUNNING_BORDER_ANIM.tickMs / RUNNING_BORDER_ANIM.periodMs) % 1;
+          cx.notify();
+          await cx.sleep(RUNNING_BORDER_ANIM.tickMs);
+        }
+      } finally {
+        this.borderTickerRunning = false;
+      }
+    });
+  }
+
+  resetWorkflowRun(cx) {
+    this.abortRequested = true;
+    for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
+    this.pendingHumans.clear();
+    this.clearAllLiveResolvers("abort");
+    this.clearRejectInput();
+    updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
+    cx.notify();
+  }
+
+  async refreshDiscoveredTriggers(cx) {
+    try {
+      const st = getOrInitSharedState();
+      const scanDir = st.loadedFolder || this.resolveWorkingDir(st);
+      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/workflow-runner.mjs`, "--list-triggers", "--json", "--dir", scanDir]);
+      if (res.code === 0 && res.stdout) {
+        const parsed = JSON.parse(res.stdout);
+        this.discoveredTriggers = {
+          schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
+          webhooks: Array.isArray(parsed.webhooks) ? parsed.webhooks : [],
+        };
+        cx.notify();
+      }
+    } catch (_) {}
+  }
+
+  async runFullWorkflow(cx, { triggerPayload = null, startStepId = null } = {}) {
     const st = getOrInitSharedState();
     if (st.runStatus === "running" || st.runStatus === "paused") {
       this.abortRequested = true;
@@ -2197,7 +2255,8 @@ export default class AgenticWorkflowCanvas extends View {
     this.resumableCheckpoint = null;
     const runId = makeRunId();
     updateSharedState({ runStatus: "running", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
-    appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}" (${st.mode}, ${runId}) ===`, "info");
+    appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}"${startStepId ? ` from "${startStepId}"` : ""} (${st.mode}, ${runId}) ===`, "info");
+    this.ensureBorderTicker(cx);
     cx.notify();
 
     const res = await this.executeWorkflowDoc(st.doc, {
@@ -2210,6 +2269,7 @@ export default class AgenticWorkflowCanvas extends View {
       parentStepId: null,
       runId,
       triggerPayload,
+      startStepId,
     });
 
     if (!this.abortRequested) {
@@ -2566,7 +2626,7 @@ export default class AgenticWorkflowCanvas extends View {
           h_flex().id(`${idPrefix}run-${step.id}`).flex_1().h(30).rounded(8).bg(btnBg).text_color(btnFg)
             .text_size(11.5).gap(6).items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => {
-              if (status !== "running" && status !== "blocked") cx.spawn((cx) => this.runStep(step.id, cx));
+              if (status !== "running" && status !== "blocked") cx.spawn((cx) => this.runFullWorkflow(cx, { startStepId: step.id }));
             })
             .when(status === "running", (el) => el.child(div().frames(["◐", "◓", "◑", "◒"], 120)))
             .child(btnLabel)
@@ -2667,29 +2727,46 @@ export default class AgenticWorkflowCanvas extends View {
       )
       .child(footer);
 
-    // Silky native Rust GPUI breathing halo ring around running / blocked cards (zero JS polling!)
-    const framedCard =
-      status === "running" || status === "blocked"
-        ? div()
-            .relative()
-            .w_full()
-            .when(!isKanban, (el) => el.h_full())
-            .when(isKanban, (el) => el.flex_none())
-            .p(2)
-            .rounded(14)
-            .shadow_lg()
-            .child(
-              div()
-                .absolute()
-                .inset_0()
-                .rounded(14)
-                .border_2()
-                .border_color(status === "blocked" ? "#f59e0b" : "#38bdf8")
-                .bg(status === "blocked" ? "#f59e0b26" : "#38bdf826")
-                .loop("opacity", { from: 0.3, to: 1.0, period: 1100 })
-            )
-            .child(cardBody)
-        : cardBody;
+    // Clockwise perimeter border runner synced to core/live-engine.js RUNNING_BORDER_ANIM (1.8s loop)
+    let framedCard = cardBody;
+    if (status === "running" || status === "blocked") {
+      this.ensureBorderTicker(cx);
+      const isBlocked = status === "blocked";
+      const beamColor = isBlocked ? RUNNING_BORDER_ANIM.blocked : RUNNING_BORDER_ANIM.accent;
+      const baseBorder = isBlocked ? "#f59e0b44" : "#38bdf844";
+      const cardW = isKanban ? 268 : 256;
+      const cardH = isKanban ? 168 : 176;
+      const beamLen = 76;
+      const p = this.borderPhase || 0;
+      let beamEl;
+      if (p < 0.25) {
+        const f = p / 0.25;
+        beamEl = div().absolute().top(0).left(Math.round(f * Math.max(0, cardW - beamLen))).w(beamLen).h(3).rounded_full().bg(beamColor);
+      } else if (p < 0.5) {
+        const f = (p - 0.25) / 0.25;
+        beamEl = div().absolute().right(0).top(Math.round(f * Math.max(0, cardH - beamLen))).w(3).h(beamLen).rounded_full().bg(beamColor);
+      } else if (p < 0.75) {
+        const f = (p - 0.5) / 0.25;
+        beamEl = div().absolute().bottom(0).right(Math.round(f * Math.max(0, cardW - beamLen))).w(beamLen).h(3).rounded_full().bg(beamColor);
+      } else {
+        const f = (p - 0.75) / 0.25;
+        beamEl = div().absolute().left(0).bottom(Math.round(f * Math.max(0, cardH - beamLen))).w(3).h(beamLen).rounded_full().bg(beamColor);
+      }
+      framedCard = div()
+        .relative()
+        .w_full()
+        .when(!isKanban, (el) => el.h_full())
+        .when(isKanban, (el) => el.flex_none())
+        .p(2)
+        .rounded(14)
+        .bg(isBlocked ? "#f59e0b14" : "#38bdf814")
+        .border_1()
+        .border_color(baseBorder)
+        .shadow_lg()
+        .overflow_hidden()
+        .child(beamEl)
+        .child(cardBody);
+    }
 
     return { kickerLine, framedCard };
   }
@@ -3093,7 +3170,7 @@ export default class AgenticWorkflowCanvas extends View {
                       div().id("awf-zoom-out").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
                         .hover((s) => s.bg("#2c313d"))
                         .on_click((_, cx) => {
-                          this.zoom = Math.max(0.55, Math.round(((this.zoom || 1) - 0.15) * 100) / 100);
+                          this.zoom = Math.max(CANVAS_ZOOM_BOUNDS.min, Math.round(((this.zoom || 1) - CANVAS_ZOOM_BOUNDS.step) * 100) / 100);
                           cx.notify();
                         })
                         .child("−")
@@ -3102,7 +3179,7 @@ export default class AgenticWorkflowCanvas extends View {
                       div().id("awf-zoom-reset").px(6).py(2).rounded(5).cursor_pointer().text_color("#94a3b8")
                         .hover((s) => s.bg("#2c313d"))
                         .on_click((_, cx) => {
-                          this.zoom = 1.0;
+                          this.zoom = CANVAS_ZOOM_BOUNDS.defaultZoom;
                           cx.notify();
                         })
                         .child(`${Math.round((this.zoom || 1) * 100)}%`)
@@ -3111,7 +3188,7 @@ export default class AgenticWorkflowCanvas extends View {
                       div().id("awf-zoom-in").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
                         .hover((s) => s.bg("#2c313d"))
                         .on_click((_, cx) => {
-                          this.zoom = Math.min(1.45, Math.round(((this.zoom || 1) + 0.15) * 100) / 100);
+                          this.zoom = Math.min(CANVAS_ZOOM_BOUNDS.max, Math.round(((this.zoom || 1) + CANVAS_ZOOM_BOUNDS.step) * 100) / 100);
                           cx.notify();
                         })
                         .child("+")
@@ -3145,11 +3222,65 @@ export default class AgenticWorkflowCanvas extends View {
                 )
               )
               .child(
+                (() => {
+                  const totalTrigs = (this.discoveredTriggers?.schedules?.length || 0) + (this.discoveredTriggers?.webhooks?.length || 0);
+                  const trigBtn = h_flex().id("awf-triggers-pop-btn").px(7).py(3).rounded(6).bg("#1d2027").border_1()
+                    .border_color(this.triggersMenuOpen ? "#3b82f6" : "#2d323e").gap(5).items_center().text_size(10.5).text_color("#c8ced8").cursor_pointer().flex_none()
+                    .hover((s) => s.bg("#242832"))
+                    .on_click((_, cx) => {
+                      this.triggersMenuOpen = !this.triggersMenuOpen;
+                      if (this.triggersMenuOpen) cx.spawn((cx) => this.refreshDiscoveredTriggers(cx));
+                      cx.notify();
+                    })
+                    .child(`Triggers (${totalTrigs})`);
+                  const scheds = this.discoveredTriggers?.schedules || [];
+                  const hooks = this.discoveredTriggers?.webhooks || [];
+                  const trigMenu = v_flex().id("awf-triggers-menu").w(320).mt(4).p(10).rounded(10).bg("#181b22").border_1().border_color("#3b82f688").shadow_lg().gap(8)
+                    .on_mouse_down_out((_, cx) => {
+                      if (this.triggersMenuOpen) { this.triggersMenuOpen = false; cx.notify(); }
+                    })
+                    .child(
+                      h_flex().justify_between().items_center()
+                        .child(div().text_size(11.5).text_color("#f3f4f6").child("Discovered Triggers"))
+                        .child(
+                          div().id("awf-trig-ref").px(6).py(2).rounded(5).bg("#232730").text_size(10).text_color("#93c5fd").cursor_pointer()
+                            .on_click((_, cx) => cx.spawn((cx) => this.refreshDiscoveredTriggers(cx)))
+                            .child("↻ Refresh")
+                        )
+                    )
+                    .child(div().text_size(10.5).text_color("#94a3b8").child(`Schedules (${scheds.length})`))
+                    .when(scheds.length === 0, (r) => r.child(div().text_size(10).text_color("#64748b").child("No schedule triggers found.")))
+                    .children(
+                      scheds.map((sc, i) =>
+                        v_flex().id(`awf-tsc-${i}`).p(6).rounded(7).bg("#111318").border_1().border_color("#242832").gap(2)
+                          .child(div().text_size(10.5).text_color("#e5e7eb").child(`${sc.workflowName || sc.workflowId} · ${sc.stepId}`))
+                          .child(div().text_size(10).text_color("#fbbf24").child(sc.timezone ? `${sc.cron} (${sc.timezone})` : sc.cron))
+                      )
+                    )
+                    .child(div().text_size(10.5).text_color("#94a3b8").child(`Webhooks (${hooks.length})`))
+                    .when(hooks.length === 0, (r) => r.child(div().text_size(10).text_color("#64748b").child("No webhook triggers found.")))
+                    .children(
+                      hooks.map((wh, i) =>
+                        v_flex().id(`awf-twh-${i}`).p(6).rounded(7).bg("#111318").border_1().border_color("#242832").gap(2)
+                          .child(div().text_size(10.5).text_color("#e5e7eb").child(`${wh.workflowName || wh.workflowId} · ${wh.stepId}`))
+                          .child(div().text_size(10).text_color("#93c5fd").child(wh.event ? `${wh.path} (${wh.event})` : wh.path))
+                      )
+                    );
+                  return Popup.new("awf-triggers-pop", trigBtn).anchor("top_right").when(this.triggersMenuOpen, (p) => p.content(trigMenu));
+                })()
+              )
+              .child(
                 div().id("awf-run-all").px(9).py(4).rounded(7).cursor_pointer().text_size(11)
                   .bg(isRunning ? "#f8717126" : "#f3f4f6")
                   .text_color(isRunning ? "#fca5a5" : "#0e1014")
                   .on_click((_, cx) => cx.spawn((cx) => this.runFullWorkflow(cx)))
                   .child(isRunning ? "■ Stop" : "Run ▷")
+              )
+              .child(
+                div().id("awf-reset-run").px(7).py(4).rounded(7).bg("#1d2027").border_1().border_color("#2d323e").text_color("#94a3b8").text_size(11).cursor_pointer()
+                  .hover((s) => s.bg("#242832"))
+                  .on_click((_, cx) => this.resetWorkflowRun(cx))
+                  .child("↺")
               )
               .child(
                 div().id("awf-split-builder").px(8).py(4).rounded(7).bg("#1d2027").text_color("#c8ced8").text_size(10.5).cursor_pointer()

@@ -1058,3 +1058,159 @@ export function buildBuilderRenderTree(doc) {
 
   return { items };
 }
+
+// ---------------------------------------------------------------------------
+// Shared Branch Palette & Cross-Platform Export Generators (A2UI / OpenUI / Runtime)
+// ---------------------------------------------------------------------------
+
+export const BRANCH_TONES = [
+  { dot: "#3b82f6", border: "rgba(59, 130, 246, 0.28)", borderHex: "#3b82f644", bg: "rgba(59, 130, 246, 0.04)", bgHex: "#3b82f60d" },
+  { dot: "#14b8a6", border: "rgba(20, 184, 166, 0.28)", borderHex: "#14b8a644", bg: "rgba(20, 184, 166, 0.04)", bgHex: "#14b8a60d" },
+  { dot: "#d97706", border: "rgba(217, 119, 6, 0.28)", borderHex: "#d9770644", bg: "rgba(217, 119, 6, 0.04)", bgHex: "#d977060d" },
+  { dot: "#e11d48", border: "rgba(225, 29, 72, 0.28)", borderHex: "#e11d4844", bg: "rgba(225, 29, 72, 0.04)", bgHex: "#e11d480d" },
+];
+
+export function compileWorkflowToA2UI(doc) {
+  const wfId = String(doc?.metadata?.id || "workflow").trim();
+  const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+  const components = [
+    { id: "wf_title", component: "Text", text: wfName, variant: "h1" },
+    {
+      id: "wf_summary",
+      component: "Text",
+      text: `${steps.length} step${steps.length === 1 ? "" : "s"} · orchestration: ${doc?.orchestration || "orchestrator"}`,
+      variant: "caption",
+    },
+  ];
+  const cardIds = [];
+
+  for (const step of steps) {
+    const sid = slugifyId(step.id);
+    const title = step.name || humanizeIdentifier(step.id);
+    const childIds = [`s_${sid}_title`, `s_${sid}_meta`];
+    components.push({ id: `s_${sid}_title`, component: "Text", text: title, variant: "h3" });
+    components.push({
+      id: `s_${sid}_meta`,
+      component: "Text",
+      text: step.uses
+        ? `Sub-workflow: ${step.uses}`
+        : `${humanizeAgentName(step.executor?.agent || "orchestrator")} · ${step.executor?.model || "orchestrator"} · ${step.executor?.effort || "medium"}`,
+      variant: "caption",
+    });
+
+    const humanGates = asArray(step.verification).filter((v) => v?.type === "human");
+    if (humanGates.length > 0) {
+      const gate = humanGates[0];
+      const msgId = `s_${sid}_gate_msg`;
+      const approveId = `s_${sid}_approve`;
+      const rejectId = `s_${sid}_reject`;
+      components.push({ id: msgId, component: "Text", text: gate.message || "Approve step output?" });
+      components.push({
+        id: approveId,
+        component: "Button",
+        label: "Approve",
+        action: { name: "approveStep", context: { stepId: step.id } },
+      });
+      components.push({
+        id: rejectId,
+        component: "Button",
+        label: "Reject",
+        action: { name: "rejectStep", context: { stepId: step.id } },
+      });
+      childIds.push(msgId, approveId, rejectId);
+    }
+
+    const runBtnId = `s_${sid}_run`;
+    components.push({
+      id: runBtnId,
+      component: "Button",
+      label: `Run from ${title}`,
+      action: { name: "runWorkflowFromStep", context: { stepId: step.id } },
+    });
+    childIds.push(runBtnId);
+
+    const cardId = `card_${sid}`;
+    components.push({ id: cardId, component: "Card", children: childIds });
+    cardIds.push(cardId);
+  }
+
+  components.unshift({
+    id: "root",
+    component: "Column",
+    children: ["wf_title", "wf_summary", ...cardIds],
+  });
+
+  return JSON.stringify(
+    {
+      version: "0.9",
+      surfaceId: `agenticworkflow_${slugifyId(wfId)}`,
+      dataModel: {
+        workflowId: wfId,
+        workflowName: wfName,
+        specVersion: doc?.specVersion || "0.4",
+        variables: Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [],
+      },
+      components,
+    },
+    null,
+    2,
+  );
+}
+
+export function compileWorkflowToOpenUI(doc) {
+  const wfId = String(doc?.metadata?.id || "workflow").trim();
+  const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+  const q = (v) => JSON.stringify(String(v ?? ""));
+  const lines = [
+    `// OpenUI Lang representation for AgenticWorkflow "${wfName}" (${wfId})`,
+    `title = Heading(${q(wfName)}, 1)`,
+    `meta = Text(${q(`${steps.length} steps · ${doc?.orchestration || "orchestrator"}`)})`,
+  ];
+  const cardVars = [];
+  for (const step of steps) {
+    const key = `step_${slugifyId(step.id)}`;
+    const title = step.name || humanizeIdentifier(step.id);
+    const sub = step.uses
+      ? `Sub-workflow: ${step.uses}`
+      : `${humanizeAgentName(step.executor?.agent || "orchestrator")} · ${step.executor?.model || "orchestrator"} · ${step.executor?.effort || "medium"}`;
+    const parts = [`${key}_h = Heading(${q(title)}, 3)`, `${key}_m = Text(${q(sub)})`];
+    const children = [`${key}_h`, `${key}_m`];
+    const hasHuman = asArray(step.verification).some((v) => v?.type === "human");
+    if (hasHuman) {
+      parts.push(`${key}_ok = Button("Approve", @Run("approveStep", ${q(step.id)}))`);
+      parts.push(`${key}_no = Button("Reject", @Run("rejectStep", ${q(step.id)}))`);
+      children.push(`${key}_ok`, `${key}_no`);
+    }
+    parts.push(`${key}_run = Button(${q(`Run from ${title}`)}, @Run("runWorkflowFromStep", ${q(step.id)}))`);
+    children.push(`${key}_run`);
+    lines.push(...parts);
+    lines.push(`${key}_card = Card([${children.join(", ")}])`);
+    cardVars.push(`${key}_card`);
+  }
+  lines.push(`root = Stack([title, meta, ${cardVars.join(", ")}])`);
+  return lines.join("\n");
+}
+
+export function buildRuntimeInstallSummary(doc, runtimeId = "claude-code") {
+  const wfId = String(doc?.metadata?.id || "workflow").trim();
+  const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
+  const rt = String(runtimeId || "claude-code").trim();
+  const relPath = `.agenticWorkflows/${wfId}.yaml`;
+  return [
+    `# Install "${wfName}" for ${rt}`,
+    ``,
+    `1. Save workflow YAML to:`,
+    `   ${relPath}`,
+    ``,
+    `2. Install into a target project via CLI:`,
+    `   node scripts/install-workflow.mjs --runtime ${rt} --workflow ${relPath} --target /path/to/project`,
+    ``,
+    `3. Validate strictly before running:`,
+    `   node scripts/validate-workflow.mjs ${relPath} --strict`,
+    ``,
+    `4. Run headlessly (or via Studio / Herdr / Paseo):`,
+    `   node scripts/workflow-runner.mjs --once ${relPath} --runtime ${rt} --mode live`,
+  ].join("\n");
+}
