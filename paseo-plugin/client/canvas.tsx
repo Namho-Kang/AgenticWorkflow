@@ -1,0 +1,2031 @@
+import {
+  type PluginHostProps,
+  type PluginScreenProps,
+  type PluginSurfaceProps,
+  type PluginWorkspacePanelProps,
+  useRpc,
+  useSubscription,
+  useWorkspace,
+  useWorkspaceLayout,
+  useWorkspaces,
+} from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { AgentChat, Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+  type TextStyle,
+  type ViewStyle,
+} from "react-native";
+import { z } from "zod";
+import {
+  type ProviderSummary,
+  type RunLogEntry,
+  type RunMode,
+  type RunSnapshot,
+  type StepStatus,
+  type WorkflowDoc,
+  type WorkflowStep,
+  type WorkflowSummary,
+  workflowEventsSub,
+  workflowHumanDecisionRpc,
+  workflowListRpc,
+  workflowLoadRpc,
+  workflowMarkStepDoneRpc,
+  workflowProvidersRpc,
+  workflowRunRpc,
+  workflowRunStateRpc,
+  workflowStopRpc,
+  workflowTriggersRpc,
+} from "../shared/contracts";
+import {
+  buildFlowLayout,
+  type FlowArrow,
+  type FlowBadge,
+  type FlowDirection,
+  type FlowHLine,
+  type FlowPill,
+  type FlowPort,
+  type FlowTone,
+  type FlowULoop,
+  type FlowVLine,
+} from "../shared/flow-layout";
+
+export const workflowPanelParamsSchema = z.object({
+  filePath: z.string().optional(),
+});
+export type WorkflowPanelParams = z.infer<typeof workflowPanelParamsSchema>;
+
+function toneColor(theme: PluginTheme, tone: FlowTone): string {
+  switch (tone) {
+    case "fail":
+      return theme.colors.statusDanger;
+    case "skip":
+      return theme.colors.accent;
+    case "warn":
+      return theme.colors.statusWarning;
+    case "pass":
+      return theme.colors.foregroundMuted;
+    case "neutral":
+    default:
+      return theme.colors.border;
+  }
+}
+
+function pillAccentColor(theme: PluginTheme, pill: FlowPill): string {
+  if (pill.kind === "end") return theme.colors.statusSuccess;
+  if (pill.kind === "abort") return theme.colors.statusDanger;
+  if (pill.kind === "escalation") return theme.colors.statusWarning;
+  return theme.colors.border;
+}
+
+function pillTextColor(theme: PluginTheme, pill: FlowPill): string {
+  if (pill.kind === "end") return theme.colors.statusSuccess;
+  if (pill.kind === "abort") return theme.colors.statusDanger;
+  if (pill.kind === "escalation") return theme.colors.statusWarning;
+  return theme.colors.foreground;
+}
+
+function arrowGlyph(dir: FlowArrow["dir"]): string {
+  switch (dir) {
+    case "down":
+      return "▼";
+    case "up":
+      return "▲";
+    case "right":
+      return "▶";
+    case "left":
+      return "◀";
+  }
+}
+
+function statusMeta(
+  theme: PluginTheme,
+  status: StepStatus | undefined,
+): { label: string; color: string; borderColor: string } {
+  switch (status) {
+    case "running":
+      return {
+        label: "● Running",
+        color: theme.colors.accent,
+        borderColor: theme.colors.accent,
+      };
+    case "blocked":
+      return {
+        label: "⚠ Input",
+        color: theme.colors.statusWarning,
+        borderColor: theme.colors.statusWarning,
+      };
+    case "waiting_human":
+      return {
+        label: "Approve?",
+        color: theme.colors.statusWarning,
+        borderColor: theme.colors.statusWarning,
+      };
+    case "passed":
+      return {
+        label: "✓ Pass",
+        color: theme.colors.statusSuccess,
+        borderColor: theme.colors.statusSuccess,
+      };
+    case "failed":
+      return {
+        label: "✕ Fail",
+        color: theme.colors.statusDanger,
+        borderColor: theme.colors.statusDanger,
+      };
+    case "idle":
+    default:
+      return {
+        label: "Idle",
+        color: theme.colors.foregroundMuted,
+        borderColor: theme.colors.border,
+      };
+  }
+}
+
+function stepPreviewText(step: WorkflowStep): string {
+  if (step.uses) return `Sub-workflow: ${step.uses}`;
+  const outNames = (step.outputs || []).map((o) => o.name).filter(Boolean);
+  const inNames = (step.inputs || []).map((i) => i.name).filter(Boolean);
+  if (outNames.length > 0) {
+    return `Outputs: ${outNames.join(", ")}`;
+  }
+  if (inNames.length > 0) {
+    return `Inputs: ${inNames.join(", ")}`;
+  }
+  const instr = (step.instructions || step.custom_instructions || "").trim();
+  if (instr) {
+    return instr.replace(/\s+/g, " ").slice(0, 96);
+  }
+  return "No artifacts configured";
+}
+
+function stepKicker(step: WorkflowStep, index: number): string {
+  const parts: string[] = [`STEP ${index + 1}`];
+  if (step.uses) {
+    parts.push("SUB-WORKFLOW");
+  } else if (step.execution?.mode === "for_each") {
+    parts.push("FOR EACH");
+  } else if (step.trigger?.type && step.trigger.type !== "after_step") {
+    parts.push(step.trigger.type.toUpperCase());
+  }
+  if (step.verification && step.verification.length > 0) {
+    parts.push(`${step.verification.length} GATE${step.verification.length > 1 ? "S" : ""}`);
+  }
+  return parts.join(" · ");
+}
+
+function stepAgentSummary(step: WorkflowStep, fallbackProvider?: string | null): string {
+  if (step.uses) return step.uses;
+  const agent = step.executor?.agent || fallbackProvider || "orchestrator";
+  const model = step.executor?.model;
+  const effort = step.executor?.effort;
+  const parts = [agent];
+  if (model && model !== "orchestrator") parts.push(model);
+  if (effort && effort !== "orchestrator") parts.push(effort);
+  return parts.join(" · ");
+}
+
+function formatLogTime(ts: string): string {
+  if (!ts) return "";
+  const idx = ts.indexOf("T");
+  if (idx >= 0) return ts.slice(idx + 1, idx + 9);
+  return ts.slice(0, 8);
+}
+
+function uLoopStyle(u: FlowULoop, color: string): ViewStyle {
+  const base: ViewStyle = {
+    position: "absolute",
+    left: u.x,
+    top: u.y,
+    width: u.w,
+    height: u.h,
+    borderStyle: "dashed",
+    borderColor: color,
+    pointerEvents: "none",
+  };
+  if (u.side === "left") {
+    return {
+      ...base,
+      borderLeftWidth: 2,
+      borderTopWidth: 2,
+      borderBottomWidth: 2,
+      borderRightWidth: 0,
+      borderTopLeftRadius: 10,
+      borderBottomLeftRadius: 10,
+    };
+  }
+  if (u.side === "right") {
+    return {
+      ...base,
+      borderRightWidth: 2,
+      borderTopWidth: 2,
+      borderBottomWidth: 2,
+      borderLeftWidth: 0,
+      borderTopRightRadius: 10,
+      borderBottomRightRadius: 10,
+    };
+  }
+  if (u.side === "top") {
+    return {
+      ...base,
+      borderTopWidth: 2,
+      borderLeftWidth: 2,
+      borderRightWidth: 2,
+      borderBottomWidth: 0,
+      borderTopLeftRadius: 10,
+      borderTopRightRadius: 10,
+    };
+  }
+  return {
+    ...base,
+    borderBottomWidth: 2,
+    borderLeftWidth: 2,
+    borderRightWidth: 2,
+    borderTopWidth: 0,
+    borderBottomLeftRadius: 10,
+    borderBottomRightRadius: 10,
+  };
+}
+
+function hLineStyle(line: FlowHLine, color: string): ViewStyle {
+  return {
+    position: "absolute",
+    left: line.x,
+    top: line.y - 1,
+    width: line.w,
+    height: 2,
+    borderTopWidth: 2,
+    borderStyle: line.dashed ? "dashed" : "solid",
+    borderColor: color,
+    pointerEvents: "none",
+  };
+}
+
+function vLineStyle(line: FlowVLine, color: string): ViewStyle {
+  return {
+    position: "absolute",
+    left: line.x - 1,
+    top: line.y,
+    width: 2,
+    height: line.h,
+    borderLeftWidth: 2,
+    borderStyle: line.dashed ? "dashed" : "solid",
+    borderColor: color,
+    pointerEvents: "none",
+  };
+}
+
+export interface WorkflowCanvasCoreProps {
+  theme: PluginTheme;
+  layout: PluginHostProps["layout"];
+  hostId: string;
+  workspaceId?: string;
+  cwd?: string;
+  initialFilePath?: string;
+  fixedDoc?: WorkflowDoc | null;
+  fixedFilePath?: string;
+  navigation?: PluginSurfaceProps["navigation"];
+  onOpenBuilder?: (filePath?: string) => void;
+  onTabTitleChange?: (title: string | null) => void;
+  hideWorkflowPicker?: boolean;
+}
+
+export function WorkflowCanvasCore({
+  theme,
+  layout,
+  hostId,
+  workspaceId,
+  cwd,
+  initialFilePath,
+  fixedDoc,
+  fixedFilePath,
+  navigation,
+  onOpenBuilder,
+  onTabTitleChange,
+  hideWorkflowPicker = false,
+}: WorkflowCanvasCoreProps) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const compact = layout.compact;
+
+  const listWorkflows = useRpc(workflowListRpc);
+  const loadWorkflow = useRpc(workflowLoadRpc);
+  const fetchProviders = useRpc(workflowProvidersRpc);
+  const fetchTriggers = useRpc(workflowTriggersRpc);
+  const fetchRunState = useRpc(workflowRunStateRpc);
+  const runWorkflow = useRpc(workflowRunRpc);
+  const stopWorkflow = useRpc(workflowStopRpc);
+  const markStepDone = useRpc(workflowMarkStepDoneRpc);
+  const sendHumanDecision = useRpc(workflowHumanDecisionRpc);
+
+  const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
+    fixedFilePath || initialFilePath,
+  );
+  const [direction, setDirection] = useState<FlowDirection>("TD");
+  const [runMode, setRunMode] = useState<RunMode>("live");
+  const [selectedProvider, setSelectedProvider] = useState<string | undefined>(undefined);
+  const [varValues, setVarValues] = useState<Record<string, string>>({});
+  const [rejectComments, setRejectComments] = useState<Record<string, string>>({});
+  const [liveSnapshot, setLiveSnapshot] = useState<RunSnapshot | null>(null);
+  const [logsExpanded, setLogsExpanded] = useState<boolean>(!compact);
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [providerPickerOpen, setProviderPickerOpen] = useState(false);
+  const [triggersModalOpen, setTriggersModalOpen] = useState(false);
+  const [inlineAgentId, setInlineAgentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (fixedFilePath) {
+      setSelectedFilePath(fixedFilePath);
+    } else if (initialFilePath) {
+      setSelectedFilePath(initialFilePath);
+    }
+  }, [fixedFilePath, initialFilePath]);
+
+  const listQuery = useQuery({
+    queryKey: ["agenticworkflow", "list", workspaceId ?? "", cwd ?? ""],
+    queryFn: () => listWorkflows({ workspaceId, cwd }),
+    enabled: !fixedDoc,
+  });
+
+  const effectiveCwd = cwd || listQuery.data?.cwd;
+  const workspaceKey = workspaceId || effectiveCwd || "default";
+
+  // Auto-select first discovered workflow when none selected
+  useEffect(() => {
+    if (fixedDoc) return;
+    const files = listQuery.data?.files;
+    if (!files || files.length === 0) return;
+    if (!selectedFilePath || !files.some((f) => f.filePath === selectedFilePath)) {
+      setSelectedFilePath(files[0].filePath);
+    }
+  }, [fixedDoc, listQuery.data?.files, selectedFilePath]);
+
+  const loadQuery = useQuery({
+    queryKey: ["agenticworkflow", "load", selectedFilePath ?? ""],
+    queryFn: () => loadWorkflow({ filePath: selectedFilePath! }),
+    enabled: !fixedDoc && Boolean(selectedFilePath),
+  });
+
+  const providersQuery = useQuery({
+    queryKey: ["agenticworkflow", "providers"],
+    queryFn: () => fetchProviders({}),
+  });
+
+  const triggersQuery = useQuery({
+    queryKey: ["agenticworkflow", "triggers", effectiveCwd ?? ""],
+    queryFn: () => fetchTriggers({ cwd: effectiveCwd }),
+    enabled: Boolean(effectiveCwd),
+  });
+
+  const runStateQuery = useQuery({
+    queryKey: ["agenticworkflow", "runState", workspaceKey],
+    queryFn: () => fetchRunState({ workspaceKey }),
+  });
+
+  useEffect(() => {
+    if (runStateQuery.data?.snapshot) {
+      setLiveSnapshot(runStateQuery.data.snapshot);
+    }
+  }, [runStateQuery.data?.snapshot]);
+
+  const subInput = useMemo(() => ({ workspaceKey }), [workspaceKey]);
+  const subState = useSubscription(workflowEventsSub, subInput, (event) => {
+    setLiveSnapshot(event);
+  });
+
+  const providers = providersQuery.data?.providers ?? [];
+  useEffect(() => {
+    if (selectedProvider || providers.length === 0) return;
+    const available = providers.find((p) => p.available) ?? providers[0];
+    if (available) setSelectedProvider(available.id);
+  }, [providers, selectedProvider]);
+
+  const doc: WorkflowDoc | null = fixedDoc ?? loadQuery.data?.doc ?? null;
+  const activeFilePath = fixedFilePath ?? loadQuery.data?.filePath ?? selectedFilePath;
+
+  useEffect(() => {
+    if (!onTabTitleChange) return;
+    if (doc?.metadata?.name) {
+      onTabTitleChange(`Canvas: ${doc.metadata.name}`);
+    } else {
+      onTabTitleChange(null);
+    }
+  }, [doc?.metadata?.name, onTabTitleChange]);
+
+  // Keep varValues keys synced with declared workflow variables
+  const declaredVars = doc?.workspace?.variables ?? [];
+  useEffect(() => {
+    if (declaredVars.length === 0) return;
+    setVarValues((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const v of declaredVars) {
+        if (!(v in next)) {
+          next[v] = liveSnapshot?.varValues?.[v] ?? "";
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [declaredVars, liveSnapshot?.varValues]);
+
+  // Active snapshot only applies if it matches the currently viewed workflow (or no workflow id mismatch)
+  const activeSnapshot = useMemo(() => {
+    if (!liveSnapshot) return null;
+    if (!doc) return liveSnapshot;
+    if (
+      liveSnapshot.workflowId &&
+      doc.metadata?.id &&
+      liveSnapshot.workflowId !== doc.metadata.id &&
+      liveSnapshot.filePath !== activeFilePath
+    ) {
+      return null;
+    }
+    return liveSnapshot;
+  }, [liveSnapshot, doc, activeFilePath]);
+
+  const isRunning =
+    activeSnapshot?.status === "running" || activeSnapshot?.status === "waiting_human";
+
+  const hasResumable = useMemo(() => {
+    if (isRunning) return false;
+    if (activeSnapshot?.resumable) return true;
+    const cp = listQuery.data?.resumable;
+    if (!cp || !doc) return false;
+    return cp.workflowId === doc.metadata?.id || (Boolean(activeFilePath) && cp.filePath === activeFilePath);
+  }, [isRunning, activeSnapshot?.resumable, listQuery.data?.resumable, doc, activeFilePath]);
+
+  const runMutation = useMutation({
+    mutationFn: (opts: { startStepId?: string; resume?: boolean }) => {
+      if (!doc) throw new Error("No workflow loaded");
+      return runWorkflow({
+        workspaceId,
+        cwd: effectiveCwd,
+        filePath: activeFilePath,
+        doc,
+        mode: runMode,
+        provider: selectedProvider,
+        varValues,
+        startStepId: opts.startStepId,
+        resume: opts.resume,
+      });
+    },
+    onSuccess: (res) => {
+      setLiveSnapshot(res.snapshot);
+      setLogsExpanded(true);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to start workflow run");
+    },
+  });
+
+  const stopMutation = useMutation({
+    mutationFn: () =>
+      stopWorkflow({
+        runId: activeSnapshot?.runId,
+        workspaceKey,
+      }),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to stop workflow");
+    },
+  });
+
+  const markDoneMutation = useMutation({
+    mutationFn: (input: { stepId: string; outcome: "passed" | "failed" }) =>
+      markStepDone({
+        workspaceKey,
+        stepId: input.stepId,
+        outcome: input.outcome,
+      }),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to mark step done");
+    },
+  });
+
+  const humanDecisionMutation = useMutation({
+    mutationFn: (input: { stepId: string; decision: "approve" | "reject"; comment?: string }) =>
+      sendHumanDecision({
+        workspaceKey,
+        stepId: input.stepId,
+        decision: input.decision,
+        comment: input.comment,
+      }),
+    onSuccess: (_res, vars) => {
+      if (vars.decision === "reject") {
+        setRejectComments((prev) => {
+          const next = { ...prev };
+          delete next[vars.stepId];
+          return next;
+        });
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to submit decision");
+    },
+  });
+
+  const handleOpenAgent = useCallback(
+    (agentId: string) => {
+      if (navigation?.openAgent) {
+        navigation.openAgent({ agentId, serverId: hostId });
+        return;
+      }
+      if (typeof AgentChat === "function") {
+        setInlineAgentId(agentId);
+        return;
+      }
+      toast.show(`Agent ${agentId} is running on this host`, { variant: "info" });
+    },
+    [navigation, hostId, toast],
+  );
+
+  const flowLayout = useMemo(() => buildFlowLayout(doc, direction), [doc, direction]);
+
+  const stepById = useMemo(() => {
+    const map = new Map<string, { step: WorkflowStep; index: number }>();
+    (doc?.steps ?? []).forEach((s, i) => map.set(s.id, { step: s, index: i }));
+    return map;
+  }, [doc]);
+
+  const triggerCount =
+    (triggersQuery.data?.schedules.length ?? 0) + (triggersQuery.data?.webhooks.length ?? 0);
+
+  const currentProviderObj: ProviderSummary | undefined = providers.find(
+    (p) => p.id === selectedProvider,
+  );
+  const currentWorkflowSummary: WorkflowSummary | undefined = (
+    listQuery.data?.files ?? []
+  ).find((f) => f.filePath === activeFilePath);
+
+  const logs: RunLogEntry[] = activeSnapshot?.logs ?? [];
+  const logScrollRef = useRef<ScrollView | null>(null);
+  useEffect(() => {
+    if (logsExpanded && logs.length > 0) {
+      logScrollRef.current?.scrollToEnd({ animated: false });
+    }
+  }, [logs.length, logsExpanded]);
+
+  const btnStyle = useCallback(
+    (opts?: { primary?: boolean; danger?: boolean; active?: boolean }): ViewStyle => ({
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      paddingHorizontal: compact ? 8 : 10,
+      paddingVertical: compact ? 5 : 6,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: opts?.danger
+        ? theme.colors.statusDanger
+        : opts?.primary
+          ? theme.colors.accent
+          : opts?.active
+            ? theme.colors.accent
+            : theme.colors.border,
+      backgroundColor: opts?.danger
+        ? theme.colors.statusDanger
+        : opts?.primary
+          ? theme.colors.accent
+          : opts?.active
+            ? theme.colors.surface2
+            : theme.colors.surface1,
+    }),
+    [compact, theme.colors],
+  );
+
+  const btnTextStyle = useCallback(
+    (opts?: { primary?: boolean; danger?: boolean; active?: boolean }): TextStyle => ({
+      fontSize: compact ? 11 : 12,
+      fontWeight: "600",
+      color:
+        opts?.primary || opts?.danger
+          ? theme.colors.accentForeground
+          : opts?.active
+            ? theme.colors.accent
+            : theme.colors.foreground,
+    }),
+    [compact, theme.colors],
+  );
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* Top Toolbar */}
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: compact ? 6 : 8,
+          paddingHorizontal: compact ? 10 : 14,
+          paddingVertical: compact ? 8 : 10,
+          backgroundColor: theme.colors.surface1,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+        }}
+      >
+        {!hideWorkflowPicker && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Select workflow file"
+            onPress={() => setFilePickerOpen(true)}
+            style={btnStyle()}
+          >
+            <Icon name="GitBranch" size={14} color={theme.colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={{
+                ...btnTextStyle(),
+                maxWidth: compact ? 130 : 190,
+              }}
+            >
+              {doc?.metadata?.name || currentWorkflowSummary?.name || "Select Workflow"}
+            </Text>
+            <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        )}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Select provider"
+          onPress={() => setProviderPickerOpen(true)}
+          style={btnStyle()}
+        >
+          <Icon name="Cpu" size={13} color={theme.colors.foregroundMuted} />
+          <Text numberOfLines={1} style={{ ...btnTextStyle(), maxWidth: compact ? 90 : 130 }}>
+            {currentProviderObj?.name || selectedProvider || "Provider"}
+          </Text>
+          <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Toggle graph direction"
+          onPress={() => setDirection((d) => (d === "TD" ? "LR" : "TD"))}
+          style={btnStyle()}
+        >
+          <Text style={btnTextStyle()}>{direction === "TD" ? "↓ TD" : "→ LR"}</Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Toggle dry-run or live mode"
+          onPress={() => setRunMode((m) => (m === "live" ? "dry-run" : "live"))}
+          style={btnStyle({ active: runMode === "live" })}
+        >
+          <Text style={btnTextStyle({ active: runMode === "live" })}>
+            {runMode === "live" ? "● Live" : "○ Dry"}
+          </Text>
+        </Pressable>
+
+        {isRunning ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Stop workflow run"
+            onPress={() => stopMutation.mutate()}
+            disabled={stopMutation.isPending}
+            style={btnStyle({ danger: true })}
+          >
+            <Text style={btnTextStyle({ danger: true })}>■ Stop</Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Run workflow"
+            onPress={() => runMutation.mutate({})}
+            disabled={!doc || runMutation.isPending}
+            style={[btnStyle({ primary: true }), !doc ? { opacity: 0.5 } : null]}
+          >
+            <Text style={btnTextStyle({ primary: true })}>
+              {runMutation.isPending ? "Starting..." : "Run ▷"}
+            </Text>
+          </Pressable>
+        )}
+
+        {hasResumable && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Resume workflow from checkpoint"
+            onPress={() => runMutation.mutate({ resume: true })}
+            disabled={runMutation.isPending}
+            style={btnStyle({ active: true })}
+          >
+            <Text style={btnTextStyle({ active: true })}>↻ Resume</Text>
+          </Pressable>
+        )}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="View discovered triggers"
+          onPress={() => setTriggersModalOpen(true)}
+          style={btnStyle()}
+        >
+          <Icon name="Clock" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={btnTextStyle()}>
+            {compact ? `${triggerCount}` : `Triggers (${triggerCount})`}
+          </Text>
+        </Pressable>
+
+        {onOpenBuilder && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open workflow builder"
+            onPress={() => onOpenBuilder(activeFilePath)}
+            style={btnStyle()}
+          >
+            <Icon name="SlidersHorizontal" size={13} color={theme.colors.foreground} />
+            <Text style={btnTextStyle()}>◧ Builder</Text>
+          </Pressable>
+        )}
+
+        {!hideWorkflowPicker && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Refresh workflows"
+            onPress={() => {
+              void queryClient.invalidateQueries({ queryKey: ["agenticworkflow"] });
+            }}
+            style={btnStyle()}
+          >
+            <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        )}
+      </View>
+
+      {/* Variables Bar */}
+      {declaredVars.length > 0 && (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: compact ? 10 : 14,
+            paddingVertical: 7,
+            backgroundColor: theme.colors.surface1,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: "700",
+              color: theme.colors.foregroundMuted,
+            }}
+          >
+            Variables:
+          </Text>
+          {declaredVars.map((varName) => (
+            <View
+              key={varName}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                borderRadius: 6,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "600",
+                  color: theme.colors.accent,
+                }}
+              >
+                {`{${varName}}`}
+              </Text>
+              <TextInput
+                value={varValues[varName] ?? ""}
+                onChangeText={(text) =>
+                  setVarValues((prev) => ({
+                    ...prev,
+                    [varName]: text,
+                  }))
+                }
+                placeholder="value"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  minWidth: compact ? 74 : 110,
+                  paddingVertical: 2,
+                  paddingHorizontal: 4,
+                  fontSize: 12,
+                  color: theme.colors.foreground,
+                }}
+              />
+            </View>
+          ))}
+        </View>
+      )}
+
+      {/* Diagnostics Banner if load reported errors */}
+      {(loadQuery.data?.diagnostics ?? []).filter((d) => d.severity === "error").length > 0 && (
+        <View
+          style={{
+            paddingHorizontal: 14,
+            paddingVertical: 6,
+            backgroundColor: theme.colors.surface2,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.statusDanger,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: theme.colors.statusDanger }}>
+            {loadQuery.data!.diagnostics.filter((d) => d.severity === "error")[0]?.message}
+          </Text>
+        </View>
+      )}
+
+      {/* Main 2D Scrollable Workflow Graph */}
+      <View style={{ flex: 1, minHeight: 0 }}>
+        {listQuery.isLoading || loadQuery.isLoading ? (
+          <View
+            style={{
+              flex: 1,
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 24,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+              Loading workflow graph...
+            </Text>
+          </View>
+        ) : !doc || doc.steps.length === 0 ? (
+          <View
+            style={{
+              flex: 1,
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 24,
+              gap: 10,
+            }}
+          >
+            <Icon name="GitBranch" size={28} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 15, fontWeight: "700", color: theme.colors.foreground }}>
+              No AgenticWorkflow selected
+            </Text>
+            <Text
+              style={{
+                fontSize: 12,
+                color: theme.colors.foregroundMuted,
+                textAlign: "center",
+                maxWidth: 340,
+              }}
+            >
+              Add a workflow YAML file in .agenticWorkflows/ or create one in the Workflow Builder.
+            </Text>
+            {onOpenBuilder && (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => onOpenBuilder(activeFilePath)}
+                style={btnStyle({ primary: true })}
+              >
+                <Text style={btnTextStyle({ primary: true })}>Open Workflow Builder</Text>
+              </Pressable>
+            )}
+          </View>
+        ) : (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator
+            contentContainerStyle={{ flexGrow: 1 }}
+            style={{ flex: 1 }}
+          >
+            <ScrollView
+              nestedScrollEnabled
+              showsVerticalScrollIndicator
+              contentContainerStyle={{
+                padding: compact ? 8 : 16,
+                minWidth: flowLayout.totalWidth + 32,
+                minHeight: flowLayout.totalHeight + 32,
+              }}
+            >
+              <View
+                style={{
+                  width: flowLayout.totalWidth,
+                  height: flowLayout.totalHeight,
+                  position: "relative",
+                }}
+              >
+                {/* U-Loops (Retry Loops & Bypass/Skip Arrows) */}
+                {flowLayout.primitives.uLoops.map((u, idx) => (
+                  <View
+                    key={`u-${idx}`}
+                    style={uLoopStyle(u, toneColor(theme, u.tone))}
+                  />
+                ))}
+
+                {/* Horizontal Lines */}
+                {flowLayout.primitives.hLines.map((line, idx) => (
+                  <View
+                    key={`h-${idx}`}
+                    style={hLineStyle(line, toneColor(theme, line.tone))}
+                  />
+                ))}
+
+                {/* Vertical Lines */}
+                {flowLayout.primitives.vLines.map((line, idx) => (
+                  <View
+                    key={`v-${idx}`}
+                    style={vLineStyle(line, toneColor(theme, line.tone))}
+                  />
+                ))}
+
+                {/* Bold Solid Triangle Arrowheads */}
+                {flowLayout.primitives.arrows.map((a, idx) => (
+                  <View
+                    key={`a-${idx}`}
+                    style={{
+                      position: "absolute",
+                      left: a.x - 8,
+                      top: a.y - 8,
+                      width: 16,
+                      height: 16,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "800",
+                        lineHeight: 13,
+                        color: toneColor(theme, a.tone),
+                      }}
+                    >
+                      {arrowGlyph(a.dir)}
+                    </Text>
+                  </View>
+                ))}
+
+                {/* Circular T Port Badges */}
+                {flowLayout.primitives.ports.map((port: FlowPort, idx) => (
+                  <View
+                    key={`port-${idx}`}
+                    style={{
+                      position: "absolute",
+                      left: port.cx - 9,
+                      top: port.cy - 9,
+                      width: 18,
+                      height: 18,
+                      borderRadius: 9,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 9,
+                        fontWeight: "700",
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {port.glyph}
+                    </Text>
+                  </View>
+                ))}
+
+                {/* Edge Badges (max N, Parallel, or: ..., Join) */}
+                {flowLayout.primitives.badges.map((badge: FlowBadge, idx) => {
+                  const col = toneColor(theme, badge.tone);
+                  return (
+                    <View
+                      key={`badge-${idx}`}
+                      style={{
+                        position: "absolute",
+                        left: badge.cx - badge.w / 2,
+                        top: badge.cy - 11,
+                        width: badge.w,
+                        height: 22,
+                        borderRadius: 11,
+                        backgroundColor: theme.colors.surface1,
+                        borderWidth: 1,
+                        borderColor: col,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        paddingHorizontal: 6,
+                        pointerEvents: "none",
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: badge.tone === "pass" ? theme.colors.foreground : col,
+                        }}
+                      >
+                        {badge.text}
+                      </Text>
+                    </View>
+                  );
+                })}
+
+                {/* Start / End / Side Terminal Pills */}
+                {flowLayout.primitives.pills.map((pill: FlowPill, idx) => (
+                  <View
+                    key={`pill-${idx}`}
+                    style={{
+                      position: "absolute",
+                      left: pill.x,
+                      top: pill.y,
+                      width: pill.w,
+                      height: pill.h,
+                      borderRadius: 19,
+                      backgroundColor: theme.colors.surface1,
+                      borderWidth: 1.5,
+                      borderColor: pillAccentColor(theme, pill),
+                      alignItems: "center",
+                      justifyContent: "center",
+                      paddingHorizontal: 10,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "700",
+                        color: pillTextColor(theme, pill),
+                      }}
+                    >
+                      {pill.text}
+                    </Text>
+                  </View>
+                ))}
+
+                {/* Interactive Step Cards */}
+                {flowLayout.nodes.map((node) => {
+                  const entry = stepById.get(node.id);
+                  if (!entry) return null;
+                  const { step, index } = entry;
+                  const st = activeSnapshot?.stepStatus?.[step.id] ?? "idle";
+                  const meta = statusMeta(theme, st);
+                  const stepAgent = activeSnapshot?.stepAgents?.[step.id];
+                  const escalation = activeSnapshot?.stepEscalation?.[step.id];
+                  const humanPrompt =
+                    activeSnapshot?.humanPrompts?.[step.id]?.message ||
+                    step.verification?.find((v) => v.type === "human")?.message ||
+                    "Approve this step to continue?";
+                  const isWaitingHuman = st === "waiting_human";
+                  const isActiveStep = st === "running" || st === "blocked";
+
+                  return (
+                    <View
+                      key={step.id}
+                      style={{
+                        position: "absolute",
+                        left: node.x,
+                        top: node.y,
+                        width: node.w,
+                        minHeight: node.h,
+                        zIndex: isWaitingHuman ? 30 : isActiveStep ? 20 : 10,
+                        borderRadius: 10,
+                        backgroundColor: theme.colors.surface1,
+                        borderWidth: st === "idle" ? 1.25 : 2,
+                        borderColor: meta.borderColor,
+                        padding: 10,
+                        justifyContent: "space-between",
+                        gap: 6,
+                      }}
+                    >
+                      {/* Header: Kicker + Status */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            fontSize: 9,
+                            fontWeight: "700",
+                            letterSpacing: 0.4,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {stepKicker(step, index)}
+                        </Text>
+                        <View
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderRadius: 99,
+                            backgroundColor: theme.colors.surface2,
+                            borderWidth: 1,
+                            borderColor: meta.borderColor,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 9,
+                              fontWeight: "700",
+                              color: meta.color,
+                            }}
+                          >
+                            {meta.label}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {/* Title + Preview */}
+                      <View style={{ gap: 2 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "700",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {step.name || step.id}
+                        </Text>
+                        <Text
+                          numberOfLines={2}
+                          style={{
+                            fontSize: 11,
+                            color: theme.colors.foregroundMuted,
+                            lineHeight: 14,
+                          }}
+                        >
+                          {stepPreviewText(step)}
+                        </Text>
+                      </View>
+
+                      {/* Executor & Escalation Meta */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            fontSize: 10,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {stepAgentSummary(step, selectedProvider)}
+                        </Text>
+                        {escalation && (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 9,
+                              fontWeight: "700",
+                              color: theme.colors.statusWarning,
+                            }}
+                          >
+                            {`↑ ${escalation.model || escalation.effort || `try ${escalation.attempt ?? ""}`}`}
+                          </Text>
+                        )}
+                      </View>
+
+                      {/* Human Gate Inline Controls */}
+                      {isWaitingHuman ? (
+                        <View
+                          style={{
+                            gap: 6,
+                            paddingTop: 4,
+                            borderTopWidth: 1,
+                            borderTopColor: theme.colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {humanPrompt}
+                          </Text>
+                          <TextInput
+                            value={rejectComments[step.id] ?? ""}
+                            onChangeText={(text) =>
+                              setRejectComments((prev) => ({ ...prev, [step.id]: text }))
+                            }
+                            placeholder="Optional reject comment..."
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={{
+                              backgroundColor: theme.colors.surface2,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              borderRadius: 6,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              fontSize: 11,
+                              color: theme.colors.foreground,
+                            }}
+                          />
+                          <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() =>
+                                humanDecisionMutation.mutate({
+                                  stepId: step.id,
+                                  decision: "approve",
+                                })
+                              }
+                              disabled={humanDecisionMutation.isPending}
+                              style={{
+                                flex: 1,
+                                paddingVertical: 5,
+                                paddingHorizontal: 8,
+                                borderRadius: 6,
+                                backgroundColor: theme.colors.statusSuccess,
+                                alignItems: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: "700",
+                                  color: theme.colors.accentForeground,
+                                }}
+                              >
+                                ✓ Approve
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() =>
+                                humanDecisionMutation.mutate({
+                                  stepId: step.id,
+                                  decision: "reject",
+                                  comment: rejectComments[step.id]?.trim() || undefined,
+                                })
+                              }
+                              disabled={humanDecisionMutation.isPending}
+                              style={{
+                                flex: 1,
+                                paddingVertical: 5,
+                                paddingHorizontal: 8,
+                                borderRadius: 6,
+                                backgroundColor: theme.colors.statusDanger,
+                                alignItems: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: "700",
+                                  color: theme.colors.accentForeground,
+                                }}
+                              >
+                                ✕ Reject
+                              </Text>
+                            </Pressable>
+                            {stepAgent?.agentId && (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => handleOpenAgent(stepAgent.agentId)}
+                                style={{
+                                  paddingVertical: 5,
+                                  paddingHorizontal: 8,
+                                  borderRadius: 6,
+                                  backgroundColor: theme.colors.surface2,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.border,
+                                  alignItems: "center",
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: "600",
+                                    color: theme.colors.accent,
+                                  }}
+                                >
+                                  ↗ Agent
+                                </Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                      ) : isActiveStep ? (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            gap: 6,
+                            paddingTop: 4,
+                            borderTopWidth: 1,
+                            borderTopColor: theme.colors.border,
+                          }}
+                        >
+                          {stepAgent?.agentId && (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => handleOpenAgent(stepAgent.agentId)}
+                              style={{
+                                flex: 1,
+                                paddingVertical: 4,
+                                paddingHorizontal: 8,
+                                borderRadius: 6,
+                                backgroundColor: theme.colors.surface2,
+                                borderWidth: 1,
+                                borderColor: theme.colors.accent,
+                                alignItems: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: "700",
+                                  color: theme.colors.accent,
+                                }}
+                              >
+                                ↗ Open Agent
+                              </Text>
+                            </Pressable>
+                          )}
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() =>
+                              markDoneMutation.mutate({ stepId: step.id, outcome: "passed" })
+                            }
+                            disabled={markDoneMutation.isPending}
+                            style={{
+                              paddingVertical: 4,
+                              paddingHorizontal: 9,
+                              borderRadius: 6,
+                              backgroundColor: theme.colors.statusSuccess,
+                              alignItems: "center",
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "700",
+                                color: theme.colors.accentForeground,
+                              }}
+                            >
+                              ✓ Done
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            gap: 6,
+                            paddingTop: 4,
+                            borderTopWidth: 1,
+                            borderTopColor: theme.colors.border,
+                          }}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => runMutation.mutate({ startStepId: step.id })}
+                            disabled={isRunning || runMutation.isPending}
+                            style={{
+                              flex: 1,
+                              paddingVertical: 4,
+                              paddingHorizontal: 8,
+                              borderRadius: 6,
+                              backgroundColor: theme.colors.surface2,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              alignItems: "center",
+                              opacity: isRunning ? 0.5 : 1,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "600",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              Run step ▷
+                            </Text>
+                          </Pressable>
+                          {stepAgent?.agentId && (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => handleOpenAgent(stepAgent.agentId)}
+                              style={{
+                                paddingVertical: 4,
+                                paddingHorizontal: 8,
+                                borderRadius: 6,
+                                backgroundColor: theme.colors.surface2,
+                                borderWidth: 1,
+                                borderColor: theme.colors.accent,
+                                alignItems: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: "700",
+                                  color: theme.colors.accent,
+                                }}
+                              >
+                                ↗ Agent
+                              </Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
+          </ScrollView>
+        )}
+      </View>
+
+      {/* Bottom Execution Log Console */}
+      <View
+        style={{
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setLogsExpanded((v) => !v)}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: compact ? 10 : 14,
+            paddingVertical: 7,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Icon name="Terminal" size={13} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
+              Execution Log
+            </Text>
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1,
+                borderRadius: 99,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+                {`${activeSnapshot?.status ?? "idle"} · ${logs.length}`}
+              </Text>
+            </View>
+            {subState.status === "error" && (
+              <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                stream disconnected
+              </Text>
+            )}
+          </View>
+          <Icon
+            name={logsExpanded ? "ChevronDown" : "ChevronUp"}
+            size={14}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {logsExpanded && (
+          <ScrollView
+            ref={logScrollRef}
+            style={{
+              maxHeight: compact ? 120 : 156,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+            contentContainerStyle={{ padding: 10, gap: 4 }}
+          >
+            {logs.length === 0 ? (
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                Ready. Press Run ▷ or Run step ▷ to execute this workflow.
+              </Text>
+            ) : (
+              logs.map((entry, idx) => {
+                const col =
+                  entry.level === "error"
+                    ? theme.colors.statusDanger
+                    : entry.level === "warn"
+                      ? theme.colors.statusWarning
+                      : entry.level === "success"
+                        ? theme.colors.statusSuccess
+                        : theme.colors.foreground;
+                return (
+                  <View key={`${entry.ts}-${idx}`} style={{ flexDirection: "row", gap: 6 }}>
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        color: theme.colors.foregroundMuted,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {formatLogTime(entry.ts)}
+                    </Text>
+                    {entry.stepId ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.colors.accent,
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        {`[${entry.stepId}]`}
+                      </Text>
+                    ) : null}
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 11,
+                        color: col,
+                      }}
+                    >
+                      {entry.msg}
+                    </Text>
+                  </View>
+                );
+              })
+            )}
+          </ScrollView>
+        )}
+      </View>
+
+      {/* Workflow File Picker Modal */}
+      <Modal
+        title="Select Workflow"
+        open={filePickerOpen}
+        onOpenChange={setFilePickerOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 8 }}>
+            {(listQuery.data?.files ?? []).length === 0 ? (
+              <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                No workflow YAML files found in {listQuery.data?.folder || ".agenticWorkflows/"}.
+              </Text>
+            ) : (
+              (listQuery.data?.files ?? []).map((wf) => {
+                const isSelected = wf.filePath === activeFilePath;
+                return (
+                  <Pressable
+                    key={wf.filePath}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setSelectedFilePath(wf.filePath);
+                      setFilePickerOpen(false);
+                    }}
+                    style={{
+                      padding: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: isSelected ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface1,
+                      gap: 3,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "700",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {wf.name}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "600",
+                          color: isSelected ? theme.colors.accent : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {`${wf.stepCount} steps · ${wf.triggerType}`}
+                      </Text>
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                    >
+                      {wf.fileName}
+                    </Text>
+                  </Pressable>
+                );
+              })
+            )}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Provider Picker Modal */}
+      <Modal
+        title="Select Agent Provider"
+        open={providerPickerOpen}
+        onOpenChange={setProviderPickerOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 8 }}>
+            {providers.length === 0 ? (
+              <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                No Paseo providers detected on this host.
+              </Text>
+            ) : (
+              providers.map((p) => {
+                const isSelected = p.id === selectedProvider;
+                return (
+                  <Pressable
+                    key={p.id}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setSelectedProvider(p.id);
+                      setProviderPickerOpen(false);
+                    }}
+                    style={{
+                      padding: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: isSelected ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface1,
+                      gap: 3,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "700",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {p.name}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "600",
+                          color: p.available
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {p.available ? "Available" : "Unavailable"}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {p.defaultModel
+                        ? `Default: ${p.defaultModel} · ${p.models.length} models`
+                        : `${p.models.length} models`}
+                    </Text>
+                  </Pressable>
+                );
+              })
+            )}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Discovered Triggers Modal */}
+      <Modal
+        title="Discovered Triggers"
+        open={triggersModalOpen}
+        onOpenChange={setTriggersModalOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
+                Schedules ({triggersQuery.data?.schedules.length ?? 0})
+              </Text>
+              {(triggersQuery.data?.schedules ?? []).length === 0 ? (
+                <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                  No scheduled triggers discovered in this workspace.
+                </Text>
+              ) : (
+                (triggersQuery.data?.schedules ?? []).map((sch, idx) => (
+                  <View
+                    key={`${sch.workflowId}-${sch.stepId}-${idx}`}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 2,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
+                      {`${sch.workflowName} · ${sch.stepId}`}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.accent,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {sch.timezone ? `${sch.cron} (${sch.timezone})` : sch.cron}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
+                Webhooks ({triggersQuery.data?.webhooks.length ?? 0})
+              </Text>
+              {(triggersQuery.data?.webhooks ?? []).length === 0 ? (
+                <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                  No webhook triggers discovered in this workspace.
+                </Text>
+              ) : (
+                (triggersQuery.data?.webhooks ?? []).map((wh, idx) => (
+                  <View
+                    key={`${wh.workflowId}-${wh.stepId}-${idx}`}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 2,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
+                      {`${wh.workflowName} · ${wh.stepId}`}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.accent,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {wh.event ? `${wh.path} (${wh.event})` : wh.path}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Inline AgentChat Fallback Modal */}
+      <Modal
+        title="Step Agent"
+        open={Boolean(inlineAgentId)}
+        onOpenChange={(open) => {
+          if (!open) setInlineAgentId(null);
+        }}
+      >
+        <Modal.Content scrollable={false} style={{ height: 480 }}>
+          {inlineAgentId && typeof AgentChat === "function" ? (
+            <AgentChat agentId={inlineAgentId} hostId={hostId} />
+          ) : null}
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}
+
+export function WorkflowCanvasPanel({
+  theme,
+  layout,
+  host,
+  workspaceId,
+  params,
+  tab,
+  navigation,
+}: PluginWorkspacePanelProps<WorkflowPanelParams>) {
+  const cwd = useWorkspace(workspaceId, (w) => w.directory) ?? undefined;
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+  const { setTitle } = tab;
+
+  const handleOpenBuilder = useCallback(
+    (filePath?: string) => {
+      const target = {
+        panelId: "workflow-builder",
+        params: filePath ? { filePath } : undefined,
+      };
+      try {
+        workspaceLayout.open(target, { placement: { type: "beside" } });
+      } catch {
+        workspaceLayout.open(target);
+      }
+    },
+    [workspaceLayout],
+  );
+
+  return (
+    <WorkflowCanvasCore
+      theme={theme}
+      layout={layout}
+      hostId={host.id}
+      workspaceId={workspaceId}
+      cwd={cwd}
+      initialFilePath={params?.filePath}
+      navigation={navigation}
+      onOpenBuilder={handleOpenBuilder}
+      onTabTitleChange={setTitle}
+    />
+  );
+}
+
+function WorkspaceOptionRow({
+  workspaceId,
+  selected,
+  theme,
+  onSelect,
+}: {
+  workspaceId: string;
+  selected: boolean;
+  theme: PluginTheme;
+  onSelect: (id: string) => void;
+}) {
+  const info = useWorkspace(workspaceId, (w) => ({
+    name: w.title || w.name,
+    directory: w.directory,
+  }));
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onSelect(workspaceId)}
+      style={{
+        padding: 10,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: selected ? theme.colors.accent : theme.colors.border,
+        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+        gap: 2,
+      }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
+        {info?.name || workspaceId}
+      </Text>
+      {info?.directory ? (
+        <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+          {info.directory}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
+function ScopedScreenCanvas({
+  workspaceId,
+  theme,
+  layout,
+  host,
+  params,
+  navigation,
+}: PluginScreenProps & { workspaceId: string }) {
+  const wsInfo = useWorkspace(workspaceId, (w) => ({
+    directory: w.directory,
+    name: w.title || w.name,
+  }));
+  return (
+    <WorkflowCanvasCore
+      theme={theme}
+      layout={layout}
+      hostId={host.id}
+      workspaceId={workspaceId}
+      cwd={wsInfo?.directory}
+      initialFilePath={params.filePath}
+      navigation={navigation}
+      onOpenBuilder={() => {
+        if (navigation?.openWorkspace) {
+          navigation.openWorkspace({ workspaceId, serverId: host.id });
+        }
+      }}
+    />
+  );
+}
+
+export function WorkflowCanvasScreen(props: PluginScreenProps) {
+  const { theme, layout, params } = props;
+  const workspaceRefs = useWorkspaces();
+  const [selectedWsId, setSelectedWsId] = useState<string | undefined>(params.workspaceId);
+  const [wsPickerOpen, setWsPickerOpen] = useState(false);
+
+  useEffect(() => {
+    if (selectedWsId && workspaceRefs.some((w) => w.id === selectedWsId)) return;
+    if (workspaceRefs.length > 0) {
+      setSelectedWsId(workspaceRefs[0].id);
+    }
+  }, [workspaceRefs, selectedWsId]);
+
+  const activeWsId = selectedWsId ?? workspaceRefs[0]?.id;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {workspaceRefs.length > 1 && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: layout.compact ? 10 : 14,
+            paddingVertical: 6,
+            backgroundColor: theme.colors.surface1,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+          }}
+        >
+          <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
+            Workspace
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setWsPickerOpen(true)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+            }}
+          >
+            <Icon name="FolderGit2" size={13} color={theme.colors.accent} />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+              Switch Workspace ({workspaceRefs.length})
+            </Text>
+          </Pressable>
+        </View>
+      )}
+
+      {activeWsId ? (
+        <ScopedScreenCanvas {...props} workspaceId={activeWsId} />
+      ) : (
+        <WorkflowCanvasCore
+          theme={theme}
+          layout={layout}
+          hostId={props.host.id}
+          initialFilePath={params.filePath}
+          navigation={props.navigation}
+        />
+      )}
+
+      <Modal title="Select Workspace" open={wsPickerOpen} onOpenChange={setWsPickerOpen}>
+        <Modal.Content>
+          <View style={{ gap: 8 }}>
+            {workspaceRefs.map((ref) => (
+              <WorkspaceOptionRow
+                key={ref.id}
+                workspaceId={ref.id}
+                selected={ref.id === activeWsId}
+                theme={theme}
+                onSelect={(id) => {
+                  setSelectedWsId(id);
+                  setWsPickerOpen(false);
+                }}
+              />
+            ))}
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}

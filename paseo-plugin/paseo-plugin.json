@@ -1,0 +1,9 @@
+{
+  "id": "agenticworkflow",
+  "name": "AgenticWorkflow",
+  "description": "Visual multi-agent YAML workflow builder, live DAG canvas, and Paseo agent runner.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  }
+}

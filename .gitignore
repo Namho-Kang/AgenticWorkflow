@@ -15,3 +15,4 @@ Thumbs.db
 env-profile.json
 agenticworkflow.config.json
 local-workflows/
+paseo-plugin/node_modules/
