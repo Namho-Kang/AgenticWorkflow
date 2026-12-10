@@ -498,6 +498,32 @@ export function WorkflowCanvasCore({
     setLiveSnapshot(event);
   });
 
+  const hydratedCanvasSyncKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (hydratedCanvasSyncKeyRef.current === workspaceKey) return;
+    hydratedCanvasSyncKeyRef.current = workspaceKey;
+    const synced = getWorkspaceSync(workspaceKey);
+    if (synced.canvasViewMode) setViewMode(synced.canvasViewMode);
+    if (synced.canvasDirection) setDirection(synced.canvasDirection);
+    if (typeof synced.canvasZoom === "number") setZoom(synced.canvasZoom);
+    if (synced.canvasRunMode) setRunMode(synced.canvasRunMode);
+    if (synced.canvasVarValues) setVarValues(synced.canvasVarValues);
+    if (synced.canvasRejectComments) setRejectComments(synced.canvasRejectComments);
+    if (synced.selectedProvider) setSelectedProvider(synced.selectedProvider);
+  }, [workspaceKey]);
+
+  useEffect(() => {
+    if (hydratedCanvasSyncKeyRef.current !== workspaceKey) return;
+    updateWorkspaceSync(workspaceKey, {
+      canvasViewMode: viewMode,
+      canvasDirection: direction,
+      canvasZoom: zoom,
+      canvasRunMode: runMode,
+      canvasVarValues: varValues,
+      canvasRejectComments: rejectComments,
+    });
+  }, [workspaceKey, viewMode, direction, zoom, runMode, varValues, rejectComments]);
+
   const providers = providersQuery.data?.providers ?? [];
   useEffect(() => {
     if (providers.length === 0) return;
@@ -3008,6 +3034,7 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
       {screenMode === "builder" ? (
         activeWsId ? (
           <ScopedScreenBuilder
+            key={activeWsId}
             workspaceId={activeWsId}
             theme={theme}
             layout={layout}
@@ -3024,6 +3051,7 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
         )
       ) : activeWsId ? (
         <ScopedScreenCanvas
+          key={activeWsId}
           {...props}
           workspaceId={activeWsId}
           filePath={activeFilePath}
@@ -3050,6 +3078,9 @@ export function WorkflowCanvasScreen(props: PluginScreenProps) {
                 selected={ref.id === activeWsId}
                 theme={theme}
                 onSelect={(id) => {
+                  if (id !== activeWsId) {
+                    setActiveFilePath(undefined);
+                  }
                   setSelectedWsId(id);
                   setWsPickerOpen(false);
                 }}

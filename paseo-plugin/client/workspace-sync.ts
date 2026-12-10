@@ -1,4 +1,5 @@
-import type { WorkflowDoc } from "../shared/contracts";
+import type { RunMode, WorkflowDoc } from "../shared/contracts";
+import type { FlowDirection } from "../shared/flow-layout";
 
 export type WorkspaceSyncFocusSource = "canvas" | "builder" | "run" | null;
 
@@ -9,6 +10,18 @@ export interface WorkspaceDraftSyncState {
   selectedProvider?: string;
   selectedStepId?: string | null;
   focusSource?: WorkspaceSyncFocusSource;
+  // Persisted Canvas UI state across Builder <-> Canvas transitions
+  canvasViewMode?: "flow" | "kanban";
+  canvasDirection?: FlowDirection;
+  canvasZoom?: number;
+  canvasRunMode?: RunMode;
+  canvasVarValues?: Record<string, string>;
+  canvasRejectComments?: Record<string, string>;
+  // Persisted Builder UI state across Builder <-> Canvas transitions
+  builderModeTab?: "builder" | "yaml";
+  builderRawYaml?: string;
+  builderYamlError?: string | null;
+  builderExpandedSteps?: Record<string, boolean>;
   revision: number;
 }
 
@@ -31,6 +44,16 @@ function createDefaultState(): WorkspaceDraftSyncState {
     selectedProvider: undefined,
     selectedStepId: null,
     focusSource: null,
+    canvasViewMode: undefined,
+    canvasDirection: undefined,
+    canvasZoom: undefined,
+    canvasRunMode: undefined,
+    canvasVarValues: undefined,
+    canvasRejectComments: undefined,
+    builderModeTab: undefined,
+    builderRawYaml: undefined,
+    builderYamlError: undefined,
+    builderExpandedSteps: undefined,
     revision: 0,
   };
 }

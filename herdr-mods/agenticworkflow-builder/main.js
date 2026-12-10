@@ -1148,6 +1148,19 @@ export default class AgenticWorkflowBuilder extends View {
     const doc = st.doc || { metadata: { id: "workflow", name: "Workflow" }, orchestration: "orchestrator", workspace: { dir: "", variables: [] }, steps: [] };
     const steps = doc.steps || [];
 
+    // Sync Builder inputs & YAML editor when Canvas opens a different workflow file
+    const curFileKey = `${st.filePath || ""}::${doc.metadata?.id || ""}`;
+    if (this.lastSyncedFileKey === undefined) {
+      this.lastSyncedFileKey = curFileKey;
+    } else if (curFileKey !== this.lastSyncedFileKey) {
+      this.lastSyncedFileKey = curFileKey;
+      const sel = steps.find((s) => s?.id === st.selectedStepId) || steps[0];
+      this.wfNameInput.set_value(doc.metadata?.name || "Untitled Workflow");
+      this.stepNameInput.set_value(sel?.name || "");
+      this.stepCustomInput.set_value(sel?.custom_instructions || "");
+      this.syncYamlEditorFromDoc(doc);
+    }
+
     // Sync selection from Canvas clicks: auto-expand, focus, AND scroll Builder right to the top of the clicked step!
     if (st.selectedStepId && st.focusSource === "canvas" && st.selectedStepId !== this.lastSyncedSelectedStepId) {
       const targetIdx = steps.findIndex((s) => s?.id === st.selectedStepId);

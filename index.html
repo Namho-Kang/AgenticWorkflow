@@ -13792,9 +13792,27 @@ steps:
       el.installRuntimeSelect.value = state.targetRuntime;
     }
 
+    const STUDIO_PREFS_KEY = 'awf.studio.prefs.v1';
+    function loadStudioPrefs() {
+      try {
+        const raw = window.localStorage.getItem(STUDIO_PREFS_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function saveStudioPrefs(patch = {}) {
+      try {
+        const next = { ...loadStudioPrefs(), ...patch };
+        window.localStorage.setItem(STUDIO_PREFS_KEY, JSON.stringify(next));
+      } catch (_) {}
+    }
+
     function setTargetRuntime(runtimeId, showNotification = false, syncSteps = true) {
       if (!runtimeRegistry.runtimes[runtimeId]) return;
       state.targetRuntime = runtimeId;
+      saveStudioPrefs({ targetRuntime: runtimeId });
       state.customModelSteps.clear();
       state.promptSnapshots.clear();
       el.runtimeSelect.value = runtimeId;
@@ -17182,9 +17200,38 @@ steps:
         applyEnvironmentProfile(loadedEnv, loadedSource);
       }
 
+      const savedPrefs = loadStudioPrefs();
+      if (savedPrefs.diagramType && ['flow', 'kanban', 'sequence'].includes(savedPrefs.diagramType)) {
+        state.diagramType = savedPrefs.diagramType;
+      }
+      if (savedPrefs.diagramDirection && ['TD', 'LR'].includes(savedPrefs.diagramDirection)) {
+        state.diagramDirection = savedPrefs.diagramDirection;
+      }
+      if (typeof savedPrefs.zoom === 'number' && savedPrefs.zoom >= 0.4 && savedPrefs.zoom <= 2.0) {
+        state.zoom = savedPrefs.zoom;
+      }
+      if (savedPrefs.runMode && ['dry-run', 'live'].includes(savedPrefs.runMode)) {
+        state.runState.mode = savedPrefs.runMode;
+      }
+      if (savedPrefs.varValues && typeof savedPrefs.varValues === 'object') {
+        state.runState.varValues = { ...(state.runState.varValues || {}), ...savedPrefs.varValues };
+      }
+
       const desiredRuntime =
         (initialRuntime && runtimeRegistry.runtimes[initialRuntime] ? initialRuntime : null) ||
+        (savedPrefs.targetRuntime && runtimeRegistry.runtimes[savedPrefs.targetRuntime] ? savedPrefs.targetRuntime : null) ||
         (loadedEnv?.defaultRuntime && runtimeRegistry.runtimes[loadedEnv.defaultRuntime] ? loadedEnv.defaultRuntime : null);
+
+      window.addEventListener('beforeunload', () => {
+        saveStudioPrefs({
+          targetRuntime: state.targetRuntime,
+          diagramType: state.diagramType,
+          diagramDirection: state.diagramDirection,
+          zoom: state.zoom,
+          runMode: state.runState?.mode || 'dry-run',
+          varValues: state.runState?.varValues || {},
+        });
+      });
 
       if (desiredRuntime && desiredRuntime !== state.targetRuntime) {
         setTargetRuntime(desiredRuntime, false, true);

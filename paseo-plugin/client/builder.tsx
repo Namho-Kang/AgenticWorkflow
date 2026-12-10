@@ -212,7 +212,7 @@ export function WorkflowBuilderCore({
   const workspaceKey = workspaceId || effectiveCwd || "default";
   const activeFilePath = fixedFilePath ?? selectedFilePath;
 
-  // Restore unsaved draft & selected host/provider when remounting Builder (e.g. Canvas -> Builder)
+  // Restore unsaved draft, YAML tab, expanded steps & selected host/provider when remounting Builder
   const hydratedFromSyncKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (externalYaml !== undefined) return;
@@ -222,6 +222,16 @@ export function WorkflowBuilderCore({
     if (synced.selectedProvider) {
       setSelectedProvider(synced.selectedProvider);
     }
+    if (synced.builderModeTab) {
+      setModeTab(synced.builderModeTab);
+    }
+    if (typeof synced.builderRawYaml === "string" && synced.builderRawYaml.length > 0 && synced.dirty) {
+      setRawYaml(synced.builderRawYaml);
+      setYamlError(synced.builderYamlError ?? null);
+    }
+    if (synced.builderExpandedSteps && Object.keys(synced.builderExpandedSteps).length > 0) {
+      setExpandedSteps(synced.builderExpandedSteps);
+    }
     if (synced.doc && synced.dirty) {
       const matchesTarget =
         !fixedFilePath || !synced.filePath || synced.filePath === fixedFilePath;
@@ -230,8 +240,11 @@ export function WorkflowBuilderCore({
         lastLoadedPathRef.current = synced.filePath;
         setDoc(synced.doc);
         setDirty(true);
-        setYamlError(null);
-        if (synced.doc.steps.length > 0) {
+        if (!synced.builderYamlError) setYamlError(null);
+        if (
+          (!synced.builderExpandedSteps || Object.keys(synced.builderExpandedSteps).length === 0) &&
+          synced.doc.steps.length > 0
+        ) {
           const focusId =
             synced.selectedStepId && synced.doc.steps.some((s) => s.id === synced.selectedStepId)
               ? synced.selectedStepId
@@ -241,6 +254,18 @@ export function WorkflowBuilderCore({
       }
     }
   }, [workspaceKey, externalYaml, fixedFilePath]);
+
+  // Persist Builder UI state (modeTab, rawYaml, yamlError, expandedSteps) across Canvas <-> Builder switches
+  useEffect(() => {
+    if (externalYaml !== undefined) return;
+    if (hydratedFromSyncKeyRef.current !== workspaceKey) return;
+    updateWorkspaceSync(workspaceKey, {
+      builderModeTab: modeTab,
+      builderRawYaml: dirty ? rawYaml : undefined,
+      builderYamlError: dirty ? yamlError : null,
+      builderExpandedSteps: expandedSteps,
+    });
+  }, [workspaceKey, externalYaml, modeTab, rawYaml, yamlError, dirty, expandedSteps]);
 
   useEffect(() => {
     if (externalYaml) return;
@@ -298,7 +323,13 @@ export function WorkflowBuilderCore({
     setYamlError(null);
     setDirty(false);
     if (loadQuery.data.doc.steps.length > 0) {
-      setExpandedSteps({ [loadQuery.data.doc.steps[0].id]: true });
+      const syncedExpanded = getWorkspaceSync(workspaceKey).builderExpandedSteps;
+      const hasValidSynced =
+        syncedExpanded &&
+        loadQuery.data.doc.steps.some((s) => Boolean(syncedExpanded[s.id]));
+      setExpandedSteps(
+        hasValidSynced ? syncedExpanded : { [loadQuery.data.doc.steps[0].id]: true },
+      );
     }
   }, [loadQuery.data, externalYaml, dirty, doc, workspaceKey]);
 
