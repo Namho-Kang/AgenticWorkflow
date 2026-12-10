@@ -9,7 +9,6 @@ type PaseoAgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
 import type {
   HumanPromptInfo,
   ProviderSummary,
-  RunLifecycleStatus,
   RunLogEntry,
   RunLogLevel,
   RunMode,
@@ -24,8 +23,8 @@ import {
   buildJudgePrompt,
   buildStepPrompt,
   checkStepArtifacts,
-  collectDownstreamSteps,
   evaluateCondition,
+  executeWorkflowGraph,
   loadStepOutputsContext,
   matchesCron,
   parseForEachItems,
@@ -33,7 +32,6 @@ import {
   resolveEscalatedExecutor,
   resolveInjectPayload,
   runWithConcurrencyAndDeps,
-  selectFailEdge,
   selectPassEdge,
   substituteVars,
   type EngineExtraCtx,
@@ -41,6 +39,9 @@ import {
   type EngineWorkflowStep,
   type InjectedFileEntry,
   type RetryContext,
+  type WorkflowGraphResult,
+  type WorkflowGraphRunStepContext,
+  type WorkflowGraphStepResult,
 } from "../shared/live-engine";
 import {
   discoverTriggers,
@@ -367,23 +368,6 @@ function resolveSubWorkflowPath(
   return null;
 }
 
-function findForkJoinNodes(parallelTargets: string[], steps: WorkflowStep[]): Set<string> {
-  const reachSets = parallelTargets.map((t) =>
-    collectDownstreamSteps(steps as unknown as EngineWorkflowStep[], t),
-  );
-  const counts = new Map<string, number>();
-  for (const set of reachSets) {
-    for (const id of set) {
-      counts.set(id, (counts.get(id) || 0) + 1);
-    }
-  }
-  const joinNodes = new Set<string>();
-  for (const [id, count] of counts.entries()) {
-    if (count >= 2) joinNodes.add(id);
-  }
-  return joinNodes;
-}
-
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -509,16 +493,6 @@ interface ManualStepDoneResult {
   outcome: "passed" | "failed";
 }
 
-type RunChainResult =
-  | { status: "terminal"; terminal: string; error?: string }
-  | { status: "joined_wait"; joinId: string }
-  | { status: "joined_skip"; joinId: string };
-
-type SingleStepResult =
-  | { outcome: "goto"; target: string }
-  | { outcome: "parallel"; targets: string[]; fromStep: string }
-  | { outcome: "terminal"; terminal: string; error?: string };
-
 export interface StartRunParams {
   paseo: PaseoApi;
   workspaceKey: string;
@@ -551,13 +525,10 @@ class WorkspaceRunController {
   private snapshot: RunSnapshot;
   private readonly stepRunCounts = new Map<string, number>();
   private readonly edgeRetryCounts = new Map<string, number>();
-  private readonly pendingRetries = new Map<string, PendingRetryState>();
   private readonly completedSteps = new Set<string>();
-  private readonly startedSteps = new Set<string>();
   private readonly humanWaiters = new Map<string, (res: HumanDecisionResult) => void>();
   private readonly manualDoneWaiters = new Map<string, (res: ManualStepDoneResult) => void>();
   private currentStepId: string | null = null;
-  private totalStepsExecuted = 0;
   private cachedProviders: ProviderSummary[] | null = null;
 
   constructor(
@@ -695,7 +666,7 @@ class WorkspaceRunController {
     if (this.snapshot.humanPrompts) {
       delete this.snapshot.humanPrompts[stepId];
     }
-    this.snapshot.status = "running";
+    this.snapshot.status = this.humanWaiters.size > 0 ? "waiting_human" : "running";
     this.log(
       stepId,
       `Human decision on "${stepId}": ${decision}${comment ? ` — ${comment}` : ""}`,
@@ -1056,11 +1027,9 @@ class WorkspaceRunController {
     const stepMap = new Map(steps.map((s) => [s.id, s]));
 
     let entryStep: WorkflowStep | undefined = startStepId ? stepMap.get(startStepId) : undefined;
-    if (!entryStep && resume && checkpoint) {
-      if (checkpoint.currentStepId && stepMap.has(checkpoint.currentStepId) && !this.completedSteps.has(checkpoint.currentStepId)) {
+    if (!entryStep && resume && checkpoint && this.completedSteps.size === 0) {
+      if (checkpoint.currentStepId && stepMap.has(checkpoint.currentStepId)) {
         entryStep = stepMap.get(checkpoint.currentStepId);
-      } else {
-        entryStep = steps.find((s) => !this.completedSteps.has(s.id));
       }
     }
     if (!entryStep) {
@@ -1098,42 +1067,53 @@ class WorkspaceRunController {
     this.persistCheckpoint();
 
     try {
-      const result = await this.runChain(
+      const initialCompleted = resume ? new Set(this.completedSteps) : undefined;
+      if (initialCompleted && startStepId) {
+        initialCompleted.delete(startStepId);
+      }
+
+      const result = await this.runWorkflowGraph(
         this.doc,
-        stepMap,
         entryStep.id,
         this.workingDir,
         this.baseDir,
+        this.snapshot.varValues,
         baseExtraCtx,
         0,
         true,
+        initialCompleted,
       );
 
-      if (this.abortController.signal.aborted) {
+      this.completedSteps.clear();
+      for (const id of result.completedSteps) this.completedSteps.add(id);
+      this.stepRunCounts.clear();
+      for (const [k, v] of result.stepRunCounts.entries()) this.stepRunCounts.set(k, v);
+      this.edgeRetryCounts.clear();
+      for (const [k, v] of result.retryCounts.entries()) this.edgeRetryCounts.set(k, v);
+
+      if (this.abortController.signal.aborted || result.aborted) {
         this.snapshot.status = "aborted";
         this.snapshot.resumable = true;
-      } else if (result.status === "terminal") {
-        const term = result.terminal || "END";
-        if (term === "END") {
-          this.snapshot.status = "completed";
-          this.snapshot.resumable = false;
-          this.log(null, "Workflow completed cleanly (END).", "success");
-        } else if (term === "HUMAN_ESCALATION") {
-          this.snapshot.status = "failed";
-          this.snapshot.resumable = true;
-          this.log(
-            null,
-            `Workflow escalated to human: ${result.error || "Retry budget exhausted"}`,
-            "warn",
-          );
-        } else {
-          this.snapshot.status = "failed";
-          this.snapshot.resumable = true;
-          this.log(null, `Workflow ended with ${term}: ${result.error || "Step failed"}`, "error");
-        }
-      } else {
+      } else if (result.ok && result.terminal === "END") {
         this.snapshot.status = "completed";
         this.snapshot.resumable = false;
+        this.log(null, "Workflow completed cleanly (END).", "success");
+      } else if (result.terminal === "HUMAN_ESCALATION") {
+        this.snapshot.status = "failed";
+        this.snapshot.resumable = true;
+        this.log(
+          null,
+          `Workflow escalated to human: ${result.reason || "Retry budget exhausted"}`,
+          "warn",
+        );
+      } else {
+        this.snapshot.status = "failed";
+        this.snapshot.resumable = true;
+        this.log(
+          null,
+          `Workflow ended with ${result.terminal || "ABORT"}: ${result.reason || "Step failed"}`,
+          "error",
+        );
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1143,21 +1123,6 @@ class WorkspaceRunController {
     } finally {
       this.persistCheckpoint();
       this.emit();
-    }
-  }
-
-  private clearDownstreamStepState(steps: WorkflowStep[], targetId: string, trackOnSnapshot: boolean): void {
-    if (!targetId || TERMINAL_STATES.has(targetId)) return;
-    const downstream = collectDownstreamSteps(
-      steps as unknown as EngineWorkflowStep[],
-      targetId,
-    );
-    for (const dsId of downstream) {
-      this.completedSteps.delete(dsId);
-      this.startedSteps.delete(dsId);
-      if (trackOnSnapshot && dsId in this.snapshot.stepStatus) {
-        this.snapshot.stepStatus[dsId] = "idle";
-      }
     }
   }
 
@@ -1179,7 +1144,6 @@ class WorkspaceRunController {
       return { ok: false, error: `Sub-workflow "${subPath}" has no steps.` };
     }
 
-    const subStepMap = new Map(subDoc.steps.map((s) => [s.id, s]));
     const subEntry =
       subDoc.steps.find((s) =>
         s.trigger?.type && ["manual", "schedule", "webhook"].includes(s.trigger.type),
@@ -1207,80 +1171,54 @@ class WorkspaceRunController {
       },
     };
 
-    // Temporarily overlay subVars onto varValues for sub-workflow run
-    const prevVars = this.snapshot.varValues;
-    this.snapshot.varValues = { ...prevVars, ...subVars };
-    try {
-      const res = await this.runChain(
-        subDoc,
-        subStepMap,
-        subEntry.id,
-        this.workingDir,
-        path.dirname(subPath),
-        subExtraCtx,
-        depth,
-        false,
-      );
-      if (res.status === "terminal" && res.terminal !== "END") {
-        return { ok: false, error: res.error || `Sub-workflow ended with ${res.terminal}` };
-      }
-      return { ok: true };
-    } finally {
-      this.snapshot.varValues = prevVars;
+    const res = await this.runWorkflowGraph(
+      subDoc,
+      subEntry.id,
+      this.workingDir,
+      path.dirname(subPath),
+      subVars,
+      subExtraCtx,
+      depth,
+      false,
+    );
+    if (!res.ok || (res.terminal && res.terminal !== "END")) {
+      return { ok: false, error: res.reason || `Sub-workflow ended with ${res.terminal}` };
     }
+    return { ok: true };
   }
 
   private async executeSingleStep(
     doc: WorkflowDoc,
-    stepMap: Map<string, WorkflowStep>,
     step: WorkflowStep,
+    ctx: WorkflowGraphRunStepContext<PendingRetryState>,
     cwd: string,
     baseDir: string,
+    varValues: Record<string, string>,
     extraCtx: EngineExtraCtx,
     depth: number,
     trackOnSnapshot: boolean,
-  ): Promise<SingleStepResult> {
+    activeRunTokenByStep: Map<string, number>,
+  ): Promise<WorkflowGraphStepResult> {
     if (this.abortController.signal.aborted) {
-      return { outcome: "terminal", terminal: "ABORT", error: "Run stopped by user" };
+      return { outcome: "abort", reason: "Run stopped by user" };
     }
 
-    this.totalStepsExecuted += 1;
-    if (this.totalStepsExecuted > MAX_STEPS_PER_RUN) {
-      return {
-        outcome: "terminal",
-        terminal: "ABORT",
-        error: `Workflow max steps (${MAX_STEPS_PER_RUN}) exceeded`,
-      };
-    }
+    activeRunTokenByStep.set(step.id, ctx.runToken);
 
-    const prevCount = this.stepRunCounts.get(step.id) || 0;
-    const nextCount = prevCount + 1;
-    this.stepRunCounts.set(step.id, nextCount);
-
-    if (step.bounds?.max && nextCount > step.bounds.max) {
-      const msg = `Step "${step.id}" exceeded bounds.max (${step.bounds.max})`;
-      this.log(step.id, msg, "error");
-      if (trackOnSnapshot) this.snapshot.stepStatus[step.id] = "failed";
-      return { outcome: "terminal", terminal: "ABORT", error: msg };
-    }
-
-    const retryState = this.pendingRetries.get(step.id) || null;
-    if (retryState) this.pendingRetries.delete(step.id);
-
+    const retryState = ctx.retryContext;
     const effectiveStep: WorkflowStep = retryState?.escalatedExecutor
       ? { ...step, executor: retryState.escalatedExecutor }
       : step;
 
     const timeoutSec = Math.max(1, Number(effectiveStep.executor?.budget?.timeoutSec) || 300);
-    this.startedSteps.add(step.id);
     if (trackOnSnapshot) {
+      this.stepRunCounts.set(step.id, (this.stepRunCounts.get(step.id) || 0) + 1);
       this.currentStepId = step.id;
       this.snapshot.stepStatus[step.id] = "running";
       this.persistCheckpoint();
       this.emit();
     }
 
-    const varValues = this.snapshot.varValues;
     const engineStep = effectiveStep as unknown as EngineWorkflowStep;
     const engineDoc = doc as unknown as EngineWorkflowDoc;
 
@@ -1444,7 +1382,7 @@ class WorkspaceRunController {
     }
 
     if (this.abortController.signal.aborted) {
-      return { outcome: "terminal", terminal: "ABORT", error: "Run stopped by user" };
+      return { outcome: "abort", reason: "Run stopped by user" };
     }
 
     // 4. Capture git commits since step start & check post-step artifacts + load outputs
@@ -1630,7 +1568,7 @@ class WorkspaceRunController {
             show: Array.isArray(gate.show) ? gate.show : undefined,
           });
           if (this.abortController.signal.aborted) {
-            return { outcome: "terminal", terminal: "ABORT", error: "Run stopped by user" };
+            return { outcome: "abort", reason: "Run stopped by user" };
           }
           const decName = decisionRes.decision;
           const decDef = gate.decisions?.[decName];
@@ -1660,276 +1598,298 @@ class WorkspaceRunController {
       trigger: extraCtx.trigger,
     };
 
+    const isCurrentForStep = activeRunTokenByStep.get(step.id) === ctx.runToken;
+
     if (stepOk) {
-      this.completedSteps.add(step.id);
-      if (trackOnSnapshot) {
+      if (trackOnSnapshot && isCurrentForStep) {
+        this.completedSteps.add(step.id);
+        for (const failEdge of normalizeArray(step.transitions?.on_fail)) {
+          if (failEdge?.bounds?.scope === "per_attempt") {
+            const edgeKey = failEdge.id || `${step.id}->${failEdge.goto || ""}`;
+            this.edgeRetryCounts.delete(edgeKey);
+          }
+        }
         this.snapshot.stepStatus[step.id] = "passed";
         this.persistCheckpoint();
         this.emit();
       }
-
-      // Reset per_attempt retry counters for this step
-      for (const failEdge of normalizeArray(step.transitions?.on_fail)) {
-        if (failEdge?.bounds?.scope === "per_attempt") {
-          const edgeKey = `${step.id}:${failEdge.id || failEdge.goto}`;
-          this.edgeRetryCounts.delete(edgeKey);
-        }
-      }
-
-      const passSel = await selectPassEdge(engineStep, evalCtx);
-      const edge = passSel.edge;
-      if (!edge) {
-        return { outcome: "terminal", terminal: "END" };
-      }
-      if (Array.isArray(edge.parallel) && edge.parallel.length > 0) {
-        return { outcome: "parallel", targets: edge.parallel, fromStep: step.id };
-      }
-      if (!edge.goto || TERMINAL_STATES.has(edge.goto)) {
-        return { outcome: "terminal", terminal: edge.goto || "END" };
-      }
-      return { outcome: "goto", target: edge.goto };
+      return {
+        outcome: "passed",
+        evalCtx,
+        verificationResults: verificationCtx,
+        humanComment,
+        outCtx,
+      };
     }
 
-    // Step failed -> evaluate on_fail transitions
-    if (trackOnSnapshot) {
+    if (trackOnSnapshot && isCurrentForStep) {
       this.snapshot.stepStatus[step.id] = "failed";
       this.persistCheckpoint();
       this.emit();
     }
-
-    const failSel = await selectFailEdge(engineStep, evalCtx);
-    const failEdge = failSel.edge;
-    if (!failEdge || !failEdge.goto) {
-      return {
-        outcome: "terminal",
-        terminal: "ABORT",
-        error: failureReason || `Step "${step.id}" failed`,
-      };
-    }
-
-    const edgeKey = `${step.id}:${failEdge.id || failEdge.goto}`;
-    const retryAttempt = (this.edgeRetryCounts.get(edgeKey) || 0) + 1;
-    this.edgeRetryCounts.set(edgeKey, retryAttempt);
-
-    const maxRetries = failEdge.bounds?.max ? Number(failEdge.bounds.max) : null;
-    if (maxRetries && retryAttempt > maxRetries) {
-      const exhTarget = failEdge.onExhausted?.goto || "ABORT";
-      this.log(
-        step.id,
-        `Retry loop "${failEdge.id || failEdge.goto}" exhausted (${maxRetries}) -> ${exhTarget}`,
-        "warn",
-      );
-
-      if (exhTarget === "HUMAN_ESCALATION") {
-        // Pause for human decision on escalation (Approve = retry target once more or Abort)
-        const decisionRes = await this.waitForHumanGate(step.id, {
-          gateId: "human_escalation",
-          message: `Retry loop "${failEdge.id || failEdge.goto}" exhausted (${maxRetries} attempts). Approve to retry "${failEdge.goto}" once more, or Reject to halt.`,
-        });
-        if (this.abortController.signal.aborted) {
-          return { outcome: "terminal", terminal: "ABORT", error: "Run stopped by user" };
-        }
-        if (decisionRes.decision === "approve" && !TERMINAL_STATES.has(failEdge.goto)) {
-          this.edgeRetryCounts.set(edgeKey, maxRetries);
-          this.clearDownstreamStepState(doc.steps, failEdge.goto, trackOnSnapshot);
-          return { outcome: "goto", target: failEdge.goto };
-        }
-        return {
-          outcome: "terminal",
-          terminal: "HUMAN_ESCALATION",
-          error: decisionRes.comment || `Retry loop exhausted (${maxRetries})`,
-        };
-      }
-
-      if (TERMINAL_STATES.has(exhTarget)) {
-        return {
-          outcome: "terminal",
-          terminal: exhTarget,
-          error: `Retry loop "${failEdge.id || failEdge.goto}" exhausted (${maxRetries})`,
-        };
-      }
-
-      this.clearDownstreamStepState(doc.steps, exhTarget, trackOnSnapshot);
-      return { outcome: "goto", target: exhTarget };
-    }
-
-    // Resolve escalation (`model` + `effort: "+1"`) using live provider efforts if available
-    const targetStep = stepMap.get(failEdge.goto);
-    let escalatedExecutor: WorkflowStep["executor"] | null = null;
-    if (targetStep && failEdge.escalate) {
-      let efforts: string[] | undefined;
-      try {
-        const providers = await this.ensureProviders();
-        const sel = resolveProviderSelection(targetStep, this.selectedProvider, providers);
-        if (sel.efforts.length > 0) efforts = sel.efforts;
-      } catch {
-        // fallback to live-engine default effort ladder
-      }
-      escalatedExecutor = resolveEscalatedExecutor(
-        targetStep as unknown as EngineWorkflowStep,
-        failEdge,
-        efforts ? { efforts } : {},
-      ) as WorkflowStep["executor"];
-
-      if (trackOnSnapshot && escalatedExecutor) {
-        this.snapshot.stepEscalation[targetStep.id] = {
-          model: escalatedExecutor.model,
-          effort: escalatedExecutor.effort,
-          attempt: retryAttempt,
-        };
-      }
-    }
-
-    let injected = { lines: [] as string[], injectedFiles: [] as InjectedFileEntry[] };
-    if (failEdge.inject) {
-      injected = await resolveInjectPayload(failEdge, {
-        step: engineStep,
-        cwd,
-        varValues,
-        readFile: readFileAsync,
-        verificationResults: verificationCtx,
-        humanComment,
-        extraCtx,
-      });
-    }
-
-    this.log(
-      step.id,
-      `Retrying ${step.id} -> ${failEdge.goto} (attempt ${retryAttempt}${maxRetries ? `/${maxRetries}` : ""})`,
-      "warn",
-    );
-
-    if (targetStep) {
-      this.pendingRetries.set(targetStep.id, {
-        retryContext: {
-          attempt: retryAttempt,
-          max: maxRetries ?? undefined,
-          fromStep: step.id,
-          reason: failureReason,
-          humanComment,
-          inject: injected.lines,
-        },
-        escalatedExecutor,
-        injectedFiles: injected.injectedFiles,
-      });
-    }
-
-    if (TERMINAL_STATES.has(failEdge.goto)) {
-      return { outcome: "terminal", terminal: failEdge.goto, error: failureReason };
-    }
-
-    // Rollback downstream step statuses & completion flags
-    this.clearDownstreamStepState(doc.steps, failEdge.goto, trackOnSnapshot);
-    if (trackOnSnapshot) {
-      this.persistCheckpoint();
-      this.emit();
-    }
-    return { outcome: "goto", target: failEdge.goto };
+    return {
+      outcome: "failed",
+      evalCtx,
+      reason: failureReason || `Step "${step.id}" failed`,
+      verificationResults: verificationCtx,
+      humanComment,
+      outCtx,
+    };
   }
 
-  private async runChain(
+  private async runWorkflowGraph(
     doc: WorkflowDoc,
-    stepMap: Map<string, WorkflowStep>,
-    startId: string,
+    startStepId: string,
     cwd: string,
     baseDir: string,
+    varValues: Record<string, string>,
     extraCtx: EngineExtraCtx,
     depth: number,
     trackOnSnapshot: boolean,
-    opts: { stopAtJoins?: Set<string> | null; anyJoinFired?: Set<string> | null } = {},
-  ): Promise<RunChainResult> {
-    let currentId: string | null = startId;
-    let stopAtJoins = opts.stopAtJoins || null;
-    const anyJoinFired = opts.anyJoinFired || null;
+    initialCompletedSteps?: Iterable<string>,
+  ): Promise<WorkflowGraphResult> {
+    const activeRunTokenByStep = new Map<string, number>();
 
-    while (currentId) {
-      if (this.abortController.signal.aborted) {
-        return { status: "terminal", terminal: "ABORT", error: "Run stopped by user" };
-      }
+    return executeWorkflowGraph<WorkflowStep, PendingRetryState>(doc, {
+      startStepId,
+      initialCompletedSteps: trackOnSnapshot ? initialCompletedSteps : undefined,
+      initialRetryCounts: trackOnSnapshot ? this.edgeRetryCounts : undefined,
+      initialStepRunCounts: trackOnSnapshot ? this.stepRunCounts : undefined,
+      maxTotalExecutions: MAX_STEPS_PER_RUN,
+      isAborted: () => this.abortController.signal.aborted,
 
-      if (TERMINAL_STATES.has(currentId)) {
-        return { status: "terminal", terminal: currentId };
-      }
-
-      if (stopAtJoins && stopAtJoins.has(currentId)) {
-        const joinStep = stepMap.get(currentId);
-        const joinMode = joinStep?.trigger?.join || "all";
-        if (joinMode === "any") {
-          if (anyJoinFired?.has(currentId)) {
-            return { status: "joined_skip", joinId: currentId };
-          }
-          anyJoinFired?.add(currentId);
-          this.log(currentId, `Parallel join (any) triggered at "${currentId}".`, "info");
-          stopAtJoins = null;
-        } else {
-          return { status: "joined_wait", joinId: currentId };
-        }
-      }
-
-      const step = stepMap.get(currentId);
-      if (!step) {
-        return {
-          status: "terminal",
-          terminal: "ABORT",
-          error: `Target step not found: ${currentId}`,
+      onResumeSkip: async (step) => {
+        this.log(step.id, `Resuming: skipping already-completed step "${step.id}".`, "info");
+        const outCtx = await loadStepOutputsContext(
+          step as unknown as EngineWorkflowStep,
+          cwd,
+          varValues,
+          readFileAsync,
+          extraCtx,
+        );
+        const mergedOutputs: Record<string, unknown> = {
+          ...(outCtx.byName || {}),
+          ...(outCtx.byStem || {}),
         };
-      }
+        if (!extraCtx.steps) extraCtx.steps = {};
+        if (!extraCtx.steps[step.id]) {
+          extraCtx.steps[step.id] = { outputs: mergedOutputs, commits: [] };
+        }
+        const evalCtx = {
+          outputs: mergedOutputs,
+          steps: extraCtx.steps,
+          verification: {},
+          vars: varValues,
+          decision: {},
+          trigger: extraCtx.trigger,
+        };
+        const nextPass = await selectPassEdge(step as unknown as EngineWorkflowStep, evalCtx);
+        return { nextPass };
+      },
 
-      const res = await this.executeSingleStep(
-        doc,
-        stepMap,
-        step,
-        cwd,
-        baseDir,
-        extraCtx,
-        depth,
-        trackOnSnapshot,
-      );
+      runStep: (step, ctx) =>
+        this.executeSingleStep(
+          doc,
+          step,
+          ctx,
+          cwd,
+          baseDir,
+          varValues,
+          extraCtx,
+          depth,
+          trackOnSnapshot,
+          activeRunTokenByStep,
+        ),
 
-      if (res.outcome === "terminal") {
-        return { status: "terminal", terminal: res.terminal, error: res.error };
-      }
-      if (res.outcome === "goto") {
-        currentId = res.target;
-        continue;
-      }
-      if (res.outcome === "parallel") {
-        const targets = res.targets;
-        this.log(step.id, `Forking parallel branches: ${targets.join(", ")}`, "info");
-
-        const joinNodes = findForkJoinNodes(targets, doc.steps);
-        const localAnyFired = new Set<string>();
-
-        const branchResults = await Promise.all(
-          targets.map((targetId) =>
-            this.runChain(doc, stepMap, targetId, cwd, baseDir, extraCtx, depth, trackOnSnapshot, {
-              stopAtJoins: joinNodes.size > 0 ? joinNodes : null,
-              anyJoinFired: localAnyFired,
-            }),
-          ),
-        );
-
-        const failed = branchResults.find(
-          (r) => r.status === "terminal" && r.terminal !== "END",
-        );
-        if (failed) return failed;
-
-        const waitedJoins = branchResults
-          .filter((r): r is { status: "joined_wait"; joinId: string } => r.status === "joined_wait")
-          .map((r) => r.joinId);
-
-        if (waitedJoins.length > 0) {
-          const nextJoinId = waitedJoins[0];
-          this.log(nextJoinId, `Parallel join (all) converged at "${nextJoinId}".`, "info");
-          currentId = nextJoinId;
-          continue;
+      onRetry: async ({
+        fromStep,
+        failEdge,
+        targetStep,
+        attempt,
+        max,
+        reason,
+        humanComment,
+        verificationResults,
+      }) => {
+        if (trackOnSnapshot) {
+          const edgeKey = failEdge.id || `${fromStep.id}->${failEdge.goto || ""}`;
+          this.edgeRetryCounts.set(edgeKey, attempt);
         }
 
-        return { status: "terminal", terminal: "END" };
-      }
-    }
+        // Resolve escalation (`model` + `effort: "+1"`) using live provider efforts if available
+        let escalatedExecutor: WorkflowStep["executor"] | null = null;
+        if (targetStep && failEdge.escalate) {
+          let efforts: string[] | undefined;
+          try {
+            const providers = await this.ensureProviders();
+            const sel = resolveProviderSelection(targetStep, this.selectedProvider, providers);
+            if (sel.efforts.length > 0) efforts = sel.efforts;
+          } catch {
+            // fallback to live-engine default effort ladder
+          }
+          escalatedExecutor = resolveEscalatedExecutor(
+            targetStep as unknown as EngineWorkflowStep,
+            failEdge,
+            efforts ? { efforts } : {},
+          ) as WorkflowStep["executor"];
 
-    return { status: "terminal", terminal: "END" };
+          if (trackOnSnapshot && escalatedExecutor) {
+            this.snapshot.stepEscalation[targetStep.id] = {
+              model: escalatedExecutor.model,
+              effort: escalatedExecutor.effort,
+              attempt,
+            };
+          }
+        }
+
+        let injected = { lines: [] as string[], injectedFiles: [] as InjectedFileEntry[] };
+        if (failEdge.inject) {
+          injected = await resolveInjectPayload(failEdge, {
+            step: fromStep as unknown as EngineWorkflowStep,
+            cwd,
+            varValues,
+            readFile: readFileAsync,
+            verificationResults,
+            humanComment,
+            extraCtx,
+          });
+        }
+
+        this.log(
+          fromStep.id,
+          `Retrying ${fromStep.id} -> ${failEdge.goto} (attempt ${attempt}${max ? `/${max}` : ""})`,
+          "warn",
+        );
+
+        return {
+          retryContext: {
+            attempt,
+            max: max ?? undefined,
+            fromStep: fromStep.id,
+            reason,
+            humanComment,
+            inject: injected.lines,
+          },
+          escalatedExecutor,
+          injectedFiles: injected.injectedFiles,
+        };
+      },
+
+      onExhausted: async ({ fromStep, failEdge, target, max, reason }) => {
+        const edgeLabel = failEdge?.id || failEdge?.goto || fromStep.id;
+        if (max !== null) {
+          this.log(
+            fromStep.id,
+            `Retry loop "${edgeLabel}" exhausted (${max}) -> ${target}`,
+            "warn",
+          );
+        } else {
+          this.log(
+            fromStep.id,
+            `Step "${fromStep.id}" escalated -> ${target}${reason ? `: ${reason}` : ""}`,
+            "warn",
+          );
+        }
+
+        if (target === "HUMAN_ESCALATION") {
+          const retryTarget =
+            failEdge?.goto && !TERMINAL_STATES.has(failEdge.goto) ? failEdge.goto : null;
+          const message =
+            max !== null && retryTarget
+              ? `Retry loop "${edgeLabel}" exhausted (${max} attempts). Approve to retry "${retryTarget}" once more, or Reject to halt.`
+              : `Step "${fromStep.id}" requested human escalation${reason ? `: ${reason}` : ""}. Approve to continue, or Reject to halt.`;
+
+          const decisionRes = await this.waitForHumanGate(fromStep.id, {
+            gateId: "human_escalation",
+            message,
+          });
+          if (this.abortController.signal.aborted) {
+            return "abort";
+          }
+          if (decisionRes.decision === "approve") {
+            if (retryTarget) {
+              return {
+                goto: retryTarget,
+                retryContext: {
+                  retryContext: {
+                    attempt: (max ?? 0) + 1,
+                    max: max ?? undefined,
+                    fromStep: fromStep.id,
+                    reason,
+                    humanComment: decisionRes.comment || "",
+                  },
+                  escalatedExecutor: null,
+                  injectedFiles: [],
+                },
+              };
+            }
+            if (trackOnSnapshot) {
+              this.completedSteps.add(fromStep.id);
+              this.snapshot.stepStatus[fromStep.id] = "passed";
+              this.persistCheckpoint();
+              this.emit();
+            }
+            return "continue";
+          }
+          return "abort";
+        }
+
+        if (target === "END") {
+          return { goto: "END" };
+        }
+        if (TERMINAL_STATES.has(target)) {
+          return "abort";
+        }
+        return { goto: target };
+      },
+
+      onBoundsExceeded: ({ step, max }) => {
+        const msg = `Step "${step.id}" exceeded bounds.max (${max})`;
+        this.log(step.id, msg, "error");
+        if (trackOnSnapshot && step.id in this.snapshot.stepStatus) {
+          this.snapshot.stepStatus[step.id] = "failed";
+          this.persistCheckpoint();
+          this.emit();
+        }
+        return "abort";
+      },
+
+      onFork: (fromStep, targets) => {
+        this.log(fromStep.id, `Forking parallel branches: ${targets.join(", ")}`, "info");
+      },
+
+      onJoinWait: (joinStep, waitingParents) => {
+        this.log(
+          joinStep.id,
+          `Waiting at parallel join "${joinStep.id}" for: ${waitingParents.join(", ")}`,
+          "info",
+        );
+      },
+
+      onJoinReady: (joinStep, joinMode, arrivedParents) => {
+        this.log(
+          joinStep.id,
+          `Parallel join (${joinMode}) converged at "${joinStep.id}" (${arrivedParents.join(", ")}).`,
+          "info",
+        );
+      },
+
+      onResetDownstream: (_targetId, downstreamSet) => {
+        for (const dsId of downstreamSet) {
+          activeRunTokenByStep.delete(dsId);
+          if (trackOnSnapshot) {
+            this.completedSteps.delete(dsId);
+            if (dsId in this.snapshot.stepStatus) {
+              this.snapshot.stepStatus[dsId] = "idle";
+            }
+          }
+        }
+        if (trackOnSnapshot) {
+          this.persistCheckpoint();
+          this.emit();
+        }
+      },
+    });
   }
 }
 

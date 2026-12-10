@@ -36,7 +36,7 @@ import {
   buildJudgePrompt,
   parseJudgeVerdict,
   checkStepArtifacts,
-  collectDownstreamSteps,
+  executeWorkflowGraph,
 } from '../herdr-mods/agenticworkflow-canvas/live-engine.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1004,21 +1004,6 @@ function resolveSubWorkflowPath(usesValue, { baseDir, cwd }) {
   return null;
 }
 
-function findForkJoinNodes(parallelTargets, steps) {
-  const reachSets = parallelTargets.map((t) => collectDownstreamSteps(steps, t));
-  const counts = new Map();
-  for (const set of reachSets) {
-    for (const id of set) {
-      counts.set(id, (counts.get(id) || 0) + 1);
-    }
-  }
-  const joinNodes = new Set();
-  for (const [id, count] of counts.entries()) {
-    if (count >= 2) joinNodes.add(id);
-  }
-  return joinNodes;
-}
-
 /**
  * Execute an AgenticWorkflow YAML file or parsed document headlessly.
  */
@@ -1174,52 +1159,14 @@ export async function executeWorkflowHeadless(
     },
   });
 
-  const stepRunCounts = new Map();
-  const edgeRetryCounts = new Map();
-  const pendingRetries = new Map(); // stepId -> { retryContext, escalatedExecutor, injectedFiles }
-  const completedSteps = new Set();
-  const startedSteps = new Set();
+  const stepAttempts = new Map();
   const stepHistory = [];
-  let totalStepsExecuted = 0;
+  let pausedWaitingHuman = null;
+  let emittedExhausted = false;
 
-  const clearDownstreamStepState = (targetId) => {
-    if (!targetId || TERMINAL_STATES.has(targetId)) return;
-    const downstream = collectDownstreamSteps(doc.steps, targetId);
-    for (const dsId of downstream) {
-      completedSteps.delete(dsId);
-      startedSteps.delete(dsId);
-    }
-  };
-
-  async function executeSingleStep(step) {
-    totalStepsExecuted += 1;
-    if (totalStepsExecuted > maxSteps) {
-      emit('loop.exhausted', {
-        stepId: step.id,
-        payload: { attempt: totalStepsExecuted, max: maxSteps, terminal: 'ABORT', message: 'Workflow maxSteps safety limit reached' },
-      });
-      return { outcome: 'terminal', terminal: 'ABORT', error: `Workflow maxSteps (${maxSteps}) exceeded` };
-    }
-
-    const prevCount = stepRunCounts.get(step.id) || 0;
-    const nextCount = prevCount + 1;
-    stepRunCounts.set(step.id, nextCount);
-
-    if (step.bounds?.max && nextCount > step.bounds.max) {
-      emit('loop.exhausted', {
-        stepId: step.id,
-        payload: {
-          attempt: nextCount,
-          max: step.bounds.max,
-          terminal: 'ABORT',
-          message: `Step "${step.id}" exceeded bounds.max (${step.bounds.max})`,
-        },
-      });
-      return { outcome: 'terminal', terminal: 'ABORT', error: `Step "${step.id}" exceeded bounds.max (${step.bounds.max})` };
-    }
-
-    const retryState = pendingRetries.get(step.id) || null;
-    if (retryState) pendingRetries.delete(step.id);
+  async function executeSingleStep(step, retryState = null) {
+    const nextCount = (stepAttempts.get(step.id) || 0) + 1;
+    stepAttempts.set(step.id, nextCount);
 
     const effectiveStep = retryState?.escalatedExecutor
       ? { ...step, executor: retryState.escalatedExecutor }
@@ -1227,7 +1174,6 @@ export async function executeWorkflowHeadless(
 
     const stepStart = Date.now();
     const timeoutSec = Math.max(1, Number(effectiveStep.executor?.budget?.timeoutSec) || 300);
-    startedSteps.add(step.id);
 
     emit('step.started', {
       stepId: step.id,
@@ -1550,8 +1496,15 @@ export async function executeWorkflowHeadless(
     const durationMs = Date.now() - stepStart;
 
     if (waitingHuman) {
+      pausedWaitingHuman = waitingHuman;
       stepHistory.push({ stepId: step.id, status: 'waiting_human', durationMs, waitingHuman });
-      return { outcome: 'waiting_human', waitingHuman };
+      return {
+        outcome: 'abort',
+        reason: 'waiting_human',
+        verificationResults: verificationCtx,
+        humanComment,
+        outCtx,
+      };
     }
 
     const evalCtx = {
@@ -1564,215 +1517,137 @@ export async function executeWorkflowHeadless(
     };
 
     if (stepExecutionOk) {
-      completedSteps.add(step.id);
       emit('step.passed', { stepId: step.id, payload: { mode: effectiveMode, durationMs } });
       stepHistory.push({ stepId: step.id, status: 'passed', durationMs });
-
-      // Clear per_attempt retry counters for this step
-      for (const failEdge of normalizeArray(step.transitions?.on_fail)) {
-        if (failEdge?.bounds?.scope === 'per_attempt') {
-          const edgeKey = `${step.id}:${failEdge.id || failEdge.goto}`;
-          edgeRetryCounts.delete(edgeKey);
-        }
-      }
-
-      const passSel = await selectPassEdge(step, evalCtx);
-      const edge = passSel?.edge || null;
-      if (!edge) {
-        return { outcome: 'terminal', terminal: 'END' };
-      }
-      if (Array.isArray(edge.parallel) && edge.parallel.length > 0) {
-        return { outcome: 'parallel', targets: edge.parallel, fromStep: step.id };
-      }
-      if (!edge.goto || TERMINAL_STATES.has(edge.goto)) {
-        return { outcome: 'terminal', terminal: edge.goto || 'END' };
-      }
-      return { outcome: 'goto', target: edge.goto };
+      return {
+        outcome: 'passed',
+        evalCtx,
+        verificationResults: verificationCtx,
+        humanComment,
+        outCtx,
+      };
     }
 
-    // Step failed -> evaluate on_fail
     emit('step.failed', {
       stepId: step.id,
       payload: { mode: effectiveMode, durationMs, message: stepFailureReason },
     });
     stepHistory.push({ stepId: step.id, status: 'failed', durationMs, reason: stepFailureReason });
-
-    const failSel = await selectFailEdge(step, evalCtx);
-    const failEdge = failSel?.edge || null;
-    if (!failEdge) {
-      return { outcome: 'terminal', terminal: 'ABORT', error: stepFailureReason || `Step "${step.id}" failed` };
-    }
-
-    const edgeKey = `${step.id}:${failEdge.id || failEdge.goto}`;
-    const retryAttempt = (edgeRetryCounts.get(edgeKey) || 0) + 1;
-    edgeRetryCounts.set(edgeKey, retryAttempt);
-
-    const maxRetries = failEdge.bounds?.max ? Number(failEdge.bounds.max) : null;
-    if (maxRetries && retryAttempt > maxRetries) {
-      const exhTarget = failEdge.onExhausted?.goto || 'ABORT';
-      emit('loop.exhausted', {
-        stepId: step.id,
-        payload: {
-          from: step.id,
-          to: failEdge.goto,
-          attempt: retryAttempt,
-          max: maxRetries,
-          terminal: TERMINAL_STATES.has(exhTarget) ? exhTarget : undefined,
-        },
-      });
-      if (TERMINAL_STATES.has(exhTarget)) {
-        return {
-          outcome: 'terminal',
-          terminal: exhTarget,
-          error: `Retry loop "${failEdge.id || failEdge.goto}" exhausted (${maxRetries})`,
-        };
-      }
-      clearDownstreamStepState(exhTarget);
-      return { outcome: 'goto', target: exhTarget };
-    }
-
-    const targetStep = stepMap.get(failEdge.goto);
-    const runtimeInfo = resolveProviderRuntime(runtimeId, targetStep || step, catalog);
-    const escalatedExecutor = targetStep
-      ? resolveEscalatedExecutor(targetStep, failEdge, runtimeInfo.profile)
-      : null;
-
-    let injected = { lines: [], injectedFiles: [] };
-    if (failEdge.inject) {
-      injected = await resolveInjectPayload(failEdge, {
-        step,
-        cwd: workingDir,
-        varValues,
-        readFile: readFileAsync,
-        verificationResults: verificationCtx,
-        humanComment,
-        extraCtx: baseExtraCtx,
-      });
-    }
-
-    emit('loop.retrying', {
-      stepId: step.id,
-      payload: {
-        from: step.id,
-        to: failEdge.goto,
-        attempt: retryAttempt,
-        ...(maxRetries ? { max: maxRetries } : {}),
-      },
-    });
-
-    if (targetStep) {
-      pendingRetries.set(targetStep.id, {
-        retryContext: {
-          attempt: retryAttempt,
-          max: maxRetries,
-          fromStep: step.id,
-          reason: stepFailureReason,
-          humanComment,
-          inject: injected.lines || [],
-        },
-        escalatedExecutor,
-        injectedFiles: injected.injectedFiles || [],
-      });
-    }
-
-    if (TERMINAL_STATES.has(failEdge.goto)) {
-      return { outcome: 'terminal', terminal: failEdge.goto, error: stepFailureReason };
-    }
-    clearDownstreamStepState(failEdge.goto);
-    return { outcome: 'goto', target: failEdge.goto };
+    return {
+      outcome: 'failed',
+      evalCtx,
+      reason: stepFailureReason,
+      verificationResults: verificationCtx,
+      humanComment,
+      outCtx,
+    };
   }
 
-  async function runChain(startId, { stopAtJoins = null, anyJoinFired = null } = {}) {
-    let currentId = startId;
+  let graphResult;
+  try {
+    graphResult = await executeWorkflowGraph(doc, {
+      startStepId: entryStep.id,
+      maxTotalExecutions: maxSteps,
+      isAborted: () => Boolean(pausedWaitingHuman),
 
-    while (currentId) {
-      if (TERMINAL_STATES.has(currentId)) {
-        return { status: 'terminal', terminal: currentId };
-      }
+      runStep: async (step, { retryContext }) => executeSingleStep(step, retryContext || null),
 
-      if (stopAtJoins && stopAtJoins.has(currentId)) {
-        const joinStep = stepMap.get(currentId);
-        const joinMode = joinStep?.trigger?.join || 'all';
-        if (joinMode === 'any') {
-          if (anyJoinFired && anyJoinFired.has(currentId)) {
-            return { status: 'joined_skip', joinId: currentId };
-          }
-          if (anyJoinFired) anyJoinFired.add(currentId);
-          emit('branch.joined', { stepId: currentId, payload: { join: 'any' } });
-          // Continue executing from this join step on the winning branch
-          stopAtJoins = null;
-        } else {
-          return { status: 'joined_wait', joinId: currentId };
-        }
-      }
+      onPassSelect: (step, evalCtx) => selectPassEdge(step, evalCtx),
+      onFailSelect: (step, evalCtx) => selectFailEdge(step, evalCtx),
 
-      const step = stepMap.get(currentId);
-      if (!step) {
-        return { status: 'terminal', terminal: 'ABORT', error: `Target step not found: ${currentId}` };
-      }
-
-      const res = await executeSingleStep(step);
-      if (res.outcome === 'waiting_human') {
-        return { status: 'waiting_human', waitingHuman: res.waitingHuman };
-      }
-      if (res.outcome === 'terminal') {
-        return { status: 'terminal', terminal: res.terminal, error: res.error };
-      }
-      if (res.outcome === 'goto') {
-        currentId = res.target;
-        continue;
-      }
-      if (res.outcome === 'parallel') {
-        const targets = res.targets;
-        emit('branch.forked', {
+      onBoundsExceeded: async ({ step, max }) => {
+        emittedExhausted = true;
+        emit('loop.exhausted', {
           stepId: step.id,
-          payload: { from: step.id, targets },
+          payload: {
+            attempt: max + 1,
+            max,
+            terminal: 'ABORT',
+            message: `Step "${step.id}" exceeded bounds.max (${max})`,
+          },
+        });
+        return 'abort';
+      },
+
+      onFork: (fromStep, targets) => {
+        emit('branch.forked', {
+          stepId: fromStep.id,
+          payload: { from: fromStep.id, targets },
+        });
+      },
+
+      onJoinReady: (joinStep, joinMode, arrivedParents) => {
+        emit('branch.joined', {
+          stepId: joinStep.id,
+          payload: { join: joinMode, branches: arrivedParents },
+        });
+      },
+
+      onRetry: async ({ fromStep, failEdge, targetStep, attempt, max, reason, humanComment, verificationResults }) => {
+        const runtimeInfo = resolveProviderRuntime(runtimeId, targetStep || fromStep, catalog);
+        const escalatedExecutor =
+          targetStep && failEdge?.escalate
+            ? resolveEscalatedExecutor(targetStep, failEdge, runtimeInfo.profile)
+            : null;
+
+        let injected = { lines: [], injectedFiles: [] };
+        if (failEdge?.inject) {
+          injected = await resolveInjectPayload(failEdge, {
+            step: fromStep,
+            cwd: workingDir,
+            varValues,
+            readFile: readFileAsync,
+            verificationResults: verificationResults || {},
+            humanComment: humanComment || '',
+            extraCtx: baseExtraCtx,
+          });
+        }
+
+        emit('loop.retrying', {
+          stepId: fromStep.id,
+          payload: {
+            from: fromStep.id,
+            to: failEdge.goto,
+            attempt,
+            ...(max ? { max } : {}),
+          },
         });
 
-        const joinNodes = findForkJoinNodes(targets, doc.steps);
-        const localAnyFired = new Set();
+        return {
+          retryContext: {
+            attempt,
+            max,
+            fromStep: fromStep.id,
+            reason,
+            humanComment: humanComment || '',
+            inject: injected.lines || [],
+          },
+          escalatedExecutor,
+          injectedFiles: injected.injectedFiles || [],
+        };
+      },
 
-        const branchResults = await Promise.all(
-          targets.map((targetId) =>
-            runChain(targetId, {
-              stopAtJoins: joinNodes.size > 0 ? joinNodes : null,
-              anyJoinFired: localAnyFired,
-            })
-          )
-        );
-
-        // Check if any branch hit waiting_human or fatal terminal (ABORT / HUMAN_ESCALATION)
-        const paused = branchResults.find((r) => r.status === 'waiting_human');
-        if (paused) return paused;
-
-        const failed = branchResults.find(
-          (r) => r.status === 'terminal' && r.terminal && r.terminal !== 'END'
-        );
-        if (failed) return failed;
-
-        // Check for join: 'all' convergence nodes
-        const waitedJoins = branchResults.filter((r) => r.status === 'joined_wait').map((r) => r.joinId);
-        if (waitedJoins.length > 0) {
-          const nextJoinId = waitedJoins[0];
-          emit('branch.joined', {
-            stepId: nextJoinId,
-            payload: { join: 'all', branches: targets },
+      onExhausted: async ({ fromStep, failEdge, target, max }) => {
+        const exhTarget = target || 'ABORT';
+        if (max != null) {
+          emittedExhausted = true;
+          emit('loop.exhausted', {
+            stepId: fromStep.id,
+            payload: {
+              from: fromStep.id,
+              to: failEdge?.goto,
+              attempt: max + 1,
+              max,
+              terminal: TERMINAL_STATES.has(exhTarget) ? exhTarget : undefined,
+            },
           });
-          currentId = nextJoinId;
-          continue;
         }
-
-        // All branches terminated cleanly (or continued through join: any)
-        return { status: 'terminal', terminal: 'END' };
-      }
-    }
-
-    return { status: 'terminal', terminal: 'END' };
-  }
-
-  let finalResult;
-  try {
-    finalResult = await runChain(entryStep.id);
+        if (exhTarget === 'END') return { goto: 'END' };
+        if (TERMINAL_STATES.has(exhTarget)) return 'abort';
+        if (stepMap.has(exhTarget)) return { goto: exhTarget };
+        return 'abort';
+      },
+    });
   } catch (err) {
     emit('run.failed', { payload: { mode: effectiveMode, message: err.message, terminal: 'ABORT' } });
     return {
@@ -1790,28 +1665,39 @@ export async function executeWorkflowHeadless(
 
   const durationMs = Date.now() - startedAt;
 
-  if (finalResult.status === 'waiting_human') {
+  if (pausedWaitingHuman) {
     return {
       ok: false,
       runId,
       workflowId,
       status: 'waiting_human',
-      waitingHuman: finalResult.waitingHuman,
+      waitingHuman: pausedWaitingHuman,
       durationMs,
       steps: stepHistory,
       events,
     };
   }
 
-  const terminal = finalResult.terminal || 'END';
-  const ok = terminal === 'END';
+  if (!emittedExhausted && graphResult.reason && graphResult.reason.startsWith('Max total step executions')) {
+    emit('loop.exhausted', {
+      payload: {
+        attempt: maxSteps + 1,
+        max: maxSteps,
+        terminal: 'ABORT',
+        message: `Workflow maxSteps (${maxSteps}) exceeded`,
+      },
+    });
+  }
+
+  const terminal = graphResult.terminal || (graphResult.ok ? 'END' : 'ABORT');
+  const ok = Boolean(graphResult.ok) && terminal === 'END';
 
   if (ok) {
     emit('run.completed', { payload: { mode: effectiveMode, durationMs, terminal: 'END' } });
   } else if (terminal === 'ABORT') {
-    emit('run.aborted', { payload: { mode: effectiveMode, durationMs, terminal: 'ABORT', message: finalResult.error || '' } });
+    emit('run.aborted', { payload: { mode: effectiveMode, durationMs, terminal: 'ABORT', message: graphResult.reason || '' } });
   } else {
-    emit('run.failed', { payload: { mode: effectiveMode, durationMs, terminal, message: finalResult.error || '' } });
+    emit('run.failed', { payload: { mode: effectiveMode, durationMs, terminal, message: graphResult.reason || '' } });
   }
 
   return {
@@ -1820,7 +1706,7 @@ export async function executeWorkflowHeadless(
     workflowId,
     status: ok ? 'completed' : terminal === 'ABORT' ? 'aborted' : 'failed',
     terminal,
-    error: finalResult.error || null,
+    error: graphResult.reason || null,
     durationMs,
     steps: stepHistory,
     events,

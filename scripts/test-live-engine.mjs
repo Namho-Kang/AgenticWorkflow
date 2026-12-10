@@ -32,6 +32,7 @@ import {
   checkStepArtifacts,
   matchesCron,
   collectDownstreamSteps,
+  executeWorkflowGraph,
 } from "../herdr-mods/agenticworkflow-canvas/live-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1042,6 +1043,678 @@ test("checkStepArtifacts & loadStepOutputsContext resolve Feature_Ticket_*.md vi
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 18. executeWorkflowGraph — 10 Core Topology Tests + Ancestor Rollback & Resume
+// ---------------------------------------------------------------------------
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("DAG Topology 1: Linear chain A -> B -> C -> END", async () => {
+  const doc = {
+    steps: [
+      { id: "A", transitions: { on_pass: { goto: "B" } } },
+      { id: "B", transitions: { on_pass: { goto: "C" } } },
+      { id: "C", transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+
+  const order = [];
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      order.push(step.id);
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.aborted, false);
+  assert.equal(res.terminal, "END");
+  assert.deepEqual(order, ["A", "B", "C"]);
+  assert.deepEqual(res.completedSteps.sort(), ["A", "B", "C"]);
+  assert.equal(res.stepRunCounts.get("A"), 1);
+  assert.equal(res.stepRunCounts.get("B"), 1);
+  assert.equal(res.stepRunCounts.get("C"), 1);
+});
+
+test("DAG Topology 2: Conditional bypass/skip (examples/workflow.yaml design -> tester skips implement -> review with zero deadlock)", async () => {
+  const yamlText = fs.readFileSync(path.join(ROOT, "examples/workflow.yaml"), "utf8");
+  const doc = parseYaml(yamlText);
+
+  // Path A: code_impact == 'none' -> design bypasses implement & review straight to tester
+  const bypassOrder = [];
+  const joinReadyEvents = [];
+  const bypassRes = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      bypassOrder.push(step.id);
+      if (step.id === "design") {
+        return {
+          outcome: "passed",
+          evalCtx: { outputs: { design_meta: { code_impact: "none" } } },
+        };
+      }
+      return { outcome: "passed" };
+    },
+    onJoinReady: (joinStep, joinMode, arrivedParents) => {
+      joinReadyEvents.push({ id: joinStep.id, joinMode, arrivedParents });
+    },
+  });
+
+  assert.equal(bypassRes.ok, true);
+  assert.equal(bypassRes.terminal, "END");
+  assert.deepEqual(bypassOrder, ["design", "tester"]);
+  assert.equal(joinReadyEvents.length, 1);
+  assert.equal(joinReadyEvents[0].id, "tester");
+  assert.deepEqual(joinReadyEvents[0].arrivedParents, ["design"]);
+
+  // Path B: code_impact == 'required' -> design -> implement -> review -> tester (zero deadlock)
+  const fullOrder = [];
+  const fullRes = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      fullOrder.push(step.id);
+      if (step.id === "design") {
+        return {
+          outcome: "passed",
+          evalCtx: { outputs: { design_meta: { code_impact: "required" } } },
+        };
+      }
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(fullRes.ok, true);
+  assert.equal(fullRes.terminal, "END");
+  assert.deepEqual(fullOrder, ["design", "implement", "review", "tester"]);
+});
+
+test("DAG Topology 3: 2-way parallel fork + join: all (pcpb-feature-flow staggered async timings, test fires once after both)", async () => {
+  const doc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["design_proposal", "test_analysis"] } } },
+      { id: "design_proposal", transitions: { on_pass: { goto: "implement" } } },
+      { id: "implement", transitions: { on_pass: { goto: "code_review" } } },
+      { id: "code_review", transitions: { on_pass: { goto: "test" } } },
+      { id: "test_analysis", transitions: { on_pass: { goto: "test_implement" } } },
+      { id: "test_implement", transitions: { on_pass: { goto: "test_review" } } },
+      { id: "test_review", transitions: { on_pass: { goto: "test" } } },
+      {
+        id: "test",
+        trigger: { type: "after_step", from: ["code_review", "test_review"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  // Track 1 takes longer than Track 2
+  const delays = {
+    plan: 5,
+    design_proposal: 20,
+    implement: 25,
+    code_review: 20,
+    test_analysis: 5,
+    test_implement: 10,
+    test_review: 5,
+    test: 5,
+  };
+  let tick = 0;
+  const starts = {};
+  const finishes = {};
+  const counts = {};
+  const forks = [];
+  const joinWaits = [];
+  const joinReadies = [];
+
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      starts[step.id] = ++tick;
+      await delay(delays[step.id] || 5);
+      finishes[step.id] = ++tick;
+      return { outcome: "passed" };
+    },
+    onFork: (fromStep, targets) => forks.push({ from: fromStep.id, targets }),
+    onJoinWait: (joinStep, waitingParents) => joinWaits.push({ id: joinStep.id, waitingParents }),
+    onJoinReady: (joinStep, joinMode, arrivedParents) =>
+      joinReadies.push({ id: joinStep.id, joinMode, arrivedParents }),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.equal(counts.test, 1, "test must run exactly once");
+  assert.ok(starts.test > finishes.code_review, "test must start after code_review finishes");
+  assert.ok(starts.test > finishes.test_review, "test must start after test_review finishes");
+  assert.deepEqual(forks, [{ from: "plan", targets: ["design_proposal", "test_analysis"] }]);
+  assert.equal(joinWaits.length, 1);
+  assert.equal(joinWaits[0].id, "test");
+  assert.deepEqual(joinWaits[0].waitingParents, ["code_review"]);
+  assert.equal(joinReadies.length, 1);
+  assert.equal(joinReadies[0].joinMode, "all");
+  assert.deepEqual(joinReadies[0].arrivedParents.sort(), ["code_review", "test_review"]);
+});
+
+test("DAG Topology 4: 2-way parallel fork + join: any (faster branch fires join immediately; slower never double-fires)", async () => {
+  const doc = {
+    steps: [
+      { id: "start", transitions: { on_pass: { parallel: ["fast", "slow"] } } },
+      { id: "fast", transitions: { on_pass: { goto: "merge" } } },
+      { id: "slow", transitions: { on_pass: { goto: "merge" } } },
+      {
+        id: "merge",
+        trigger: { type: "after_step", from: ["fast", "slow"], join: "any" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  let tick = 0;
+  const starts = {};
+  const finishes = {};
+  const counts = {};
+  const joinReadies = [];
+
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      starts[step.id] = ++tick;
+      await delay(step.id === "slow" ? 50 : 5);
+      finishes[step.id] = ++tick;
+      return { outcome: "passed" };
+    },
+    onJoinReady: (joinStep, joinMode, arrivedParents) =>
+      joinReadies.push({ id: joinStep.id, joinMode, arrivedParents }),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.equal(counts.merge, 1, "join: any must fire merge exactly once");
+  assert.ok(starts.merge > finishes.fast, "merge starts after fast finishes");
+  assert.ok(starts.merge < finishes.slow, "merge starts BEFORE slow finishes");
+  assert.equal(joinReadies.length, 1);
+  assert.equal(joinReadies[0].joinMode, "any");
+  assert.deepEqual(joinReadies[0].arrivedParents, ["fast"]);
+});
+
+test("DAG Topology 5: 3-way partial join (plan -> [A, B, C], A+B -> J1, J1+C -> J2)", async () => {
+  const doc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["A", "B", "C"] } } },
+      { id: "A", transitions: { on_pass: { goto: "J1" } } },
+      { id: "B", transitions: { on_pass: { goto: "J1" } } },
+      {
+        id: "J1",
+        trigger: { type: "after_step", from: ["A", "B"], join: "all" },
+        transitions: { on_pass: { goto: "J2" } },
+      },
+      { id: "C", transitions: { on_pass: { goto: "J2" } } },
+      {
+        id: "J2",
+        trigger: { type: "after_step", from: ["J1", "C"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  // Run 1: A & B finish fast, C is slow -> J1 MUST start BEFORE C finishes, J2 starts after both J1 & C
+  const delays1 = { plan: 2, A: 8, B: 12, J1: 5, C: 55, J2: 5 };
+  let tick1 = 0;
+  const starts1 = {};
+  const finishes1 = {};
+  const counts1 = {};
+
+  const res1 = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts1[step.id] = (counts1[step.id] || 0) + 1;
+      starts1[step.id] = ++tick1;
+      await delay(delays1[step.id]);
+      finishes1[step.id] = ++tick1;
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(res1.ok, true);
+  assert.equal(counts1.J1, 1);
+  assert.equal(counts1.J2, 1);
+  assert.ok(starts1.J1 > finishes1.A && starts1.J1 > finishes1.B, "J1 waits for A and B");
+  assert.ok(starts1.J1 < finishes1.C, "J1 starts BEFORE slow C finishes");
+  assert.ok(starts1.J2 > finishes1.J1 && starts1.J2 > finishes1.C, "J2 waits for both J1 and C");
+
+  // Run 2: C finishes FIRST, then A, then B -> J2 parks waiting for J1 while J1 parks waiting for B
+  const delays2 = { plan: 2, C: 5, A: 20, B: 40, J1: 10, J2: 5 };
+  let tick2 = 0;
+  const starts2 = {};
+  const finishes2 = {};
+  const counts2 = {};
+
+  const res2 = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts2[step.id] = (counts2[step.id] || 0) + 1;
+      starts2[step.id] = ++tick2;
+      await delay(delays2[step.id]);
+      finishes2[step.id] = ++tick2;
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(res2.ok, true);
+  assert.equal(counts2.J1, 1);
+  assert.equal(counts2.J2, 1);
+  assert.ok(starts2.J1 > finishes2.A && starts2.J1 > finishes2.B);
+  assert.ok(starts2.J2 > finishes2.J1 && starts2.J2 > finishes2.C);
+});
+
+test("DAG Topology 6: Nested parallel fork (plan -> [A, B], A -> [A1, A2] -> A_join, A_join + B -> Final)", async () => {
+  const doc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["A", "B"] } } },
+      { id: "A", transitions: { on_pass: { parallel: ["A1", "A2"] } } },
+      { id: "A1", transitions: { on_pass: { goto: "A_join" } } },
+      { id: "A2", transitions: { on_pass: { goto: "A_join" } } },
+      {
+        id: "A_join",
+        trigger: { type: "after_step", from: ["A1", "A2"], join: "all" },
+        transitions: { on_pass: { goto: "Final" } },
+      },
+      { id: "B", transitions: { on_pass: { goto: "Final" } } },
+      {
+        id: "Final",
+        trigger: { type: "after_step", from: ["A_join", "B"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  const delays = { plan: 2, A: 5, B: 10, A1: 15, A2: 30, A_join: 5, Final: 5 };
+  let tick = 0;
+  const starts = {};
+  const finishes = {};
+  const counts = {};
+
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      starts[step.id] = ++tick;
+      await delay(delays[step.id]);
+      finishes[step.id] = ++tick;
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  for (const id of ["plan", "A", "B", "A1", "A2", "A_join", "Final"]) {
+    assert.equal(counts[id], 1, `${id} must execute exactly once`);
+  }
+  assert.ok(starts.A_join > finishes.A1 && starts.A_join > finishes.A2);
+  assert.ok(starts.Final > finishes.A_join && starts.Final > finishes.B);
+});
+
+test("DAG Topology 7: Retry inside one parallel branch (code_review fails once -> implement -> passes -> joins test with test_review)", async () => {
+  const doc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["design_proposal", "test_analysis"] } } },
+      { id: "design_proposal", transitions: { on_pass: { goto: "implement" } } },
+      { id: "implement", transitions: { on_pass: { goto: "code_review" } } },
+      {
+        id: "code_review",
+        transitions: {
+          on_pass: { goto: "test" },
+          on_fail: { id: "cr_retry", goto: "implement", bounds: { max: 2 } },
+        },
+      },
+      { id: "test_analysis", transitions: { on_pass: { goto: "test_implement" } } },
+      { id: "test_implement", transitions: { on_pass: { goto: "test_review" } } },
+      { id: "test_review", transitions: { on_pass: { goto: "test" } } },
+      {
+        id: "test",
+        trigger: { type: "after_step", from: ["code_review", "test_review"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  // Track 2 finishes early and waits at `test` while Track 1 fails `code_review` once and retries `implement`!
+  const counts = {};
+  const retryContexts = [];
+  const resetCalls = [];
+  let joinArrived = null;
+
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step, { retryContext }) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      if (retryContext) retryContexts.push({ step: step.id, retryContext });
+      if (step.id === "design_proposal" || step.id === "implement") await delay(15);
+      else await delay(3);
+
+      if (step.id === "code_review" && counts.code_review === 1) {
+        return { outcome: "failed", reason: "lint error in auth.ts" };
+      }
+      return { outcome: "passed" };
+    },
+    onResetDownstream: (targetId, downstreamSet) => {
+      resetCalls.push({ targetId, downstream: Array.from(downstreamSet).sort() });
+    },
+    onJoinReady: (joinStep, joinMode, arrivedParents) => {
+      if (joinStep.id === "test") joinArrived = arrivedParents;
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.equal(counts.plan, 1);
+  assert.equal(counts.design_proposal, 1);
+  assert.equal(counts.implement, 2, "implement should run twice (initial + retry)");
+  assert.equal(counts.code_review, 2, "code_review should run twice");
+  assert.equal(counts.test_analysis, 1, "sibling track must NOT be re-run");
+  assert.equal(counts.test_implement, 1);
+  assert.equal(counts.test_review, 1);
+  assert.equal(counts.test, 1, "test joins once after retry succeeds");
+  assert.equal(retryContexts.length, 1);
+  assert.equal(retryContexts[0].step, "implement");
+  assert.equal(retryContexts[0].retryContext.attempt, 1);
+  assert.equal(retryContexts[0].retryContext.reason, "lint error in auth.ts");
+  assert.deepEqual(resetCalls, [
+    { targetId: "implement", downstream: ["code_review", "implement", "test"] },
+  ]);
+  assert.deepEqual(joinArrived.sort(), ["code_review", "test_review"]);
+});
+
+test("DAG Topology 8: Retry jumping back ABOVE the fork (test fails once -> plan -> re-forks -> waits for BOTH fresh branches -> test runs again)", async () => {
+  const doc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["implement", "test_implement"] } } },
+      { id: "implement", transitions: { on_pass: { goto: "code_review" } } },
+      { id: "code_review", transitions: { on_pass: { goto: "test" } } },
+      { id: "test_implement", transitions: { on_pass: { goto: "test_review" } } },
+      { id: "test_review", transitions: { on_pass: { goto: "test" } } },
+      {
+        id: "test",
+        trigger: { type: "after_step", from: ["code_review", "test_review"], join: "all" },
+        transitions: {
+          on_pass: { goto: "END" },
+          on_fail: { id: "test_to_plan", goto: "plan", bounds: { max: 2 } },
+        },
+      },
+    ],
+  };
+
+  const counts = {};
+  const trace = [];
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      trace.push(`${step.id}#${counts[step.id]}`);
+      await delay(step.id === "implement" ? 15 : 5);
+      if (step.id === "test" && counts.test === 1) {
+        return { outcome: "failed", reason: "integration failure, replan required" };
+      }
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  for (const id of ["plan", "implement", "code_review", "test_implement", "test_review", "test"]) {
+    assert.equal(counts[id], 2, `${id} must execute exactly twice across the full fork retry`);
+  }
+  // Verify test#2 ran AFTER BOTH code_review#2 and test_review#2
+  assert.ok(trace.indexOf("test#2") > trace.indexOf("code_review#2"));
+  assert.ok(trace.indexOf("test#2") > trace.indexOf("test_review#2"));
+  assert.equal(res.retryCounts.get("test_to_plan"), 1);
+
+  // Also test CONCURRENT ancestor rollback while sibling is still running (epoch supersession!)
+  const concurrentDoc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["A", "B"] } } },
+      {
+        id: "A",
+        transitions: {
+          on_pass: { goto: "J" },
+          on_fail: { id: "a_to_plan", goto: "plan", bounds: { max: 1 } },
+        },
+      },
+      { id: "B", transitions: { on_pass: { goto: "J" } } },
+      {
+        id: "J",
+        trigger: { type: "after_step", from: ["A", "B"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  const cCounts = {};
+  const epochsSeen = [];
+  const cRes = await executeWorkflowGraph(concurrentDoc, {
+    runStep: async (step, { epoch }) => {
+      cCounts[step.id] = (cCounts[step.id] || 0) + 1;
+      epochsSeen.push({ step: step.id, run: cCounts[step.id], epoch });
+      if (step.id === "A" && cCounts.A === 1) {
+        await delay(5);
+        return { outcome: "failed", reason: "bad plan detected early" };
+      }
+      if (step.id === "B" && cCounts.B === 1) {
+        // Stale epoch-0 B finishes AFTER A already bumped epoch and restarted plan!
+        await delay(40);
+        return { outcome: "passed" };
+      }
+      await delay(10);
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(cRes.ok, true);
+  assert.equal(cRes.terminal, "END");
+  assert.equal(cCounts.plan, 2);
+  assert.equal(cCounts.A, 2);
+  assert.equal(cCounts.B, 2);
+  assert.equal(cCounts.J, 1, "J must run exactly once in epoch 1 (stale epoch 0 B must NOT trigger J)");
+  const jRun = epochsSeen.find((e) => e.step === "J");
+  assert.equal(jRun.epoch, 1);
+});
+
+test("DAG Topology 9: Asymmetric conditional exit inside fork (Branch A arrives at Join, Branch B conditionally exits to END -> Join unblocks)", async () => {
+  const doc = {
+    steps: [
+      { id: "fork", transitions: { on_pass: { parallel: ["branchA", "branchB"] } } },
+      { id: "branchA", transitions: { on_pass: { goto: "Join" } } },
+      {
+        id: "branchB",
+        transitions: {
+          on_pass: [
+            { when: "vars.skipJoin == true", goto: "END" },
+            { default: true, goto: "Join" },
+          ],
+        },
+      },
+      {
+        id: "Join",
+        trigger: { type: "after_step", from: ["branchA", "branchB"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  // Branch A arrives at Join FIRST (parks waiting for branchB), then branchB exits to END -> Join unblocks!
+  const order = [];
+  const joinWaits = [];
+  const joinReadies = [];
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step) => {
+      await delay(step.id === "branchB" ? 30 : 5);
+      order.push(step.id);
+      return { outcome: "passed", evalCtx: { vars: { skipJoin: true } } };
+    },
+    onJoinWait: (joinStep, waiting) => joinWaits.push({ id: joinStep.id, waiting }),
+    onJoinReady: (joinStep, mode, arrived) => joinReadies.push({ id: joinStep.id, mode, arrived }),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.deepEqual(order, ["fork", "branchA", "branchB", "Join"]);
+  assert.equal(joinWaits.length, 1);
+  assert.deepEqual(joinWaits[0].waiting, ["branchB"]);
+  assert.equal(joinReadies.length, 1);
+  assert.deepEqual(joinReadies[0].arrived, ["branchA"]);
+});
+
+test("DAG Topology 10: Self-retry loop + diamond (implement fails twice against bounds.max: 2, succeeds on 3rd attempt, continues cleanly)", async () => {
+  const doc = {
+    steps: [
+      { id: "design", transitions: { on_pass: { parallel: ["implement", "docs"] } } },
+      {
+        id: "implement",
+        bounds: { max: 5 },
+        transitions: {
+          on_pass: { goto: "verify" },
+          on_fail: {
+            id: "build_retry",
+            goto: "implement",
+            bounds: { max: 2 },
+            onExhausted: { goto: "HUMAN_ESCALATION" },
+          },
+        },
+      },
+      { id: "docs", transitions: { on_pass: { goto: "verify" } } },
+      {
+        id: "verify",
+        trigger: { type: "after_step", from: ["implement", "docs"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  let implAttempts = 0;
+  const counts = {};
+  const retries = [];
+
+  const res = await executeWorkflowGraph(doc, {
+    runStep: async (step, { retryContext }) => {
+      counts[step.id] = (counts[step.id] || 0) + 1;
+      await delay(5);
+      if (step.id === "implement") {
+        implAttempts += 1;
+        if (implAttempts <= 2) {
+          return { outcome: "failed", reason: `build failed #${implAttempts}` };
+        }
+        assert.equal(retryContext.attempt, 2);
+        return { outcome: "passed" };
+      }
+      return { outcome: "passed" };
+    },
+    onRetry: (info) => {
+      retries.push({ attempt: info.attempt, max: info.max, reason: info.reason });
+      return {
+        attempt: info.attempt,
+        max: info.max,
+        fromStep: info.fromStep.id,
+        reason: info.reason,
+      };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.terminal, "END");
+  assert.equal(counts.design, 1);
+  assert.equal(counts.implement, 3, "implement runs 3 times (2 failures + 3rd pass)");
+  assert.equal(counts.docs, 1);
+  assert.equal(counts.verify, 1, "diamond join verify fires once after both implement & docs pass");
+  assert.equal(retries.length, 2);
+  assert.equal(res.retryCounts.get("build_retry"), 2);
+  assert.equal(res.stepRunCounts.get("implement"), 3);
+});
+
+test("executeWorkflowGraph supports Resume fast-forward across parallel forks, onExhausted actions, and step.bounds.max", async () => {
+  // 1. Resume fast-forward: plan & branchA already completed -> only branchB and Join run!
+  const resumeDoc = {
+    steps: [
+      { id: "plan", transitions: { on_pass: { parallel: ["branchA", "branchB"] } } },
+      { id: "branchA", transitions: { on_pass: { goto: "Join" } } },
+      { id: "branchB", transitions: { on_pass: { goto: "Join" } } },
+      {
+        id: "Join",
+        trigger: { type: "after_step", from: ["branchA", "branchB"], join: "all" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  const ranSteps = [];
+  const skippedSteps = [];
+  const resumeRes = await executeWorkflowGraph(resumeDoc, {
+    initialCompletedSteps: ["plan", "branchA"],
+    onResumeSkip: async (step) => {
+      skippedSteps.push(step.id);
+      return { nextPass: await selectPassEdge(step, {}) };
+    },
+    runStep: async (step) => {
+      ranSteps.push(step.id);
+      await delay(5);
+      return { outcome: "passed" };
+    },
+  });
+
+  assert.equal(resumeRes.ok, true);
+  assert.deepEqual(skippedSteps, ["plan", "branchA"]);
+  assert.deepEqual(ranSteps, ["branchB", "Join"]);
+
+  // 2. onExhausted -> 'continue' overrides failure and advances on_pass
+  const exhDoc = {
+    steps: [
+      {
+        id: "check",
+        transitions: {
+          on_pass: { goto: "done" },
+          on_fail: { id: "chk_loop", goto: "check", bounds: { max: 1 }, onExhausted: { goto: "HUMAN_ESCALATION" } },
+        },
+      },
+      { id: "done", transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+  let exhCalled = false;
+  const exhOrder = [];
+  const exhRes = await executeWorkflowGraph(exhDoc, {
+    runStep: async (step) => {
+      exhOrder.push(step.id);
+      return { outcome: step.id === "check" ? "failed" : "passed", reason: "still red" };
+    },
+    onExhausted: async ({ target, max }) => {
+      exhCalled = true;
+      assert.equal(target, "HUMAN_ESCALATION");
+      assert.equal(max, 1);
+      return "continue";
+    },
+  });
+  assert.equal(exhCalled, true);
+  assert.equal(exhRes.ok, true);
+  assert.deepEqual(exhOrder, ["check", "check", "done"]);
+
+  // 3. step.bounds.max enforcement
+  const boundsDoc = {
+    steps: [
+      {
+        id: "loop",
+        bounds: { max: 2 },
+        transitions: {
+          on_pass: { goto: "END" },
+          on_fail: { goto: "loop" },
+        },
+      },
+    ],
+  };
+  let boundsHit = false;
+  const boundsRes = await executeWorkflowGraph(boundsDoc, {
+    runStep: async () => ({ outcome: "failed", reason: "nope" }),
+    onBoundsExceeded: async ({ step, max }) => {
+      boundsHit = true;
+      assert.equal(step.id, "loop");
+      assert.equal(max, 2);
+      return "abort";
+    },
+  });
+  assert.equal(boundsHit, true);
+  assert.equal(boundsRes.ok, false);
+  assert.equal(boundsRes.terminal, "ABORT");
+  assert.equal(boundsRes.stepRunCounts.get("loop"), 2);
 });
 
 // ---------------------------------------------------------------------------

@@ -2203,3 +2203,943 @@ export function collectDownstreamSteps(steps, startStepId) {
 
   return visited;
 }
+
+// ---------------------------------------------------------------------------
+// 16. executeWorkflowGraph (active-token, reachability-aware DAG scheduler)
+// ---------------------------------------------------------------------------
+
+function toCountMap(source) {
+  const out = new Map();
+  if (!source) return out;
+  if (source instanceof Map) {
+    for (const [k, v] of source.entries()) {
+      out.set(String(k), Number(v) || 0);
+    }
+    return out;
+  }
+  if (typeof source[Symbol.iterator] === "function") {
+    for (const entry of source) {
+      if (Array.isArray(entry) && entry.length >= 2) {
+        out.set(String(entry[0]), Number(entry[1]) || 0);
+      }
+    }
+    return out;
+  }
+  if (typeof source === "object") {
+    for (const [k, v] of Object.entries(source)) {
+      out.set(String(k), Number(v) || 0);
+    }
+  }
+  return out;
+}
+
+function normalizeTransitionList(raw) {
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw.filter((e) => e && typeof e === "object") : typeof raw === "object" ? [raw] : [];
+}
+
+/**
+ * General-purpose, active-token / reachability-aware workflow DAG scheduler.
+ *
+ * Handles linear chains, conditional bypass/skip merges (zero false deadlocks),
+ * parallel forks with `join: all | any`, 3-way partial joins, nested forks,
+ * intra-branch retries, ancestor rollbacks above forks (via epoch supersession),
+ * asymmetric conditional exits inside forks, self-retry loops, `step.bounds.max`,
+ * and checkpoint resume fast-forwarding.
+ */
+export async function executeWorkflowGraph(doc, hooks = {}) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && typeof s.id === "string" && s.id) : [];
+  const retryCounts = toCountMap(hooks?.initialRetryCounts);
+  const stepRunCounts = toCountMap(hooks?.initialStepRunCounts);
+
+  if (steps.length === 0) {
+    return {
+      ok: true,
+      aborted: false,
+      terminal: "END",
+      reason: "",
+      completedSteps: [],
+      retryCounts,
+      stepRunCounts,
+    };
+  }
+
+  const stepMap = new Map();
+  for (const s of steps) {
+    stepMap.set(s.id, s);
+  }
+
+  const startStepId =
+    typeof hooks?.startStepId === "string" && hooks.startStepId ? hooks.startStepId : steps[0].id;
+  if (!stepMap.has(startStepId)) {
+    return {
+      ok: false,
+      aborted: false,
+      terminal: "ABORT",
+      reason: `Start step not found: ${startStepId}`,
+      completedSteps: [],
+      retryCounts,
+      stepRunCounts,
+    };
+  }
+
+  // 1. Build incomingPassParents strictly from transitions.on_pass (goto + parallel), never on_fail
+  const incomingPassParents = new Map();
+  for (const s of steps) {
+    incomingPassParents.set(s.id, []);
+  }
+  for (const s of steps) {
+    const passEdges = normalizeTransitionList(s.transitions?.on_pass);
+    for (const edge of passEdges) {
+      const targets = [];
+      if (Array.isArray(edge.parallel)) {
+        for (const t of edge.parallel) {
+          if (typeof t === "string" && t) targets.push(t);
+        }
+      }
+      if (typeof edge.goto === "string" && edge.goto) {
+        targets.push(edge.goto);
+      }
+      for (const tid of targets) {
+        const list = incomingPassParents.get(tid);
+        if (list && !list.includes(s.id)) {
+          list.push(s.id);
+        }
+      }
+    }
+  }
+
+  // Cached on_pass reachability (includes the node itself, excludes terminals)
+  const downstreamCache = new Map();
+  const getDownstream = (id) => {
+    let cached = downstreamCache.get(id);
+    if (!cached) {
+      cached = collectDownstreamSteps(stepMap, id);
+      downstreamCache.set(id, cached);
+    }
+    return cached;
+  };
+
+  // 2. Scheduler runtime state
+  const completedSteps = new Set();
+  if (hooks?.initialCompletedSteps && typeof hooks.initialCompletedSteps[Symbol.iterator] === "function") {
+    for (const id of hooks.initialCompletedSteps) {
+      if (typeof id === "string" && stepMap.has(id)) {
+        completedSteps.add(id);
+      }
+    }
+  }
+  const resumeSkipSet = new Set(completedSteps);
+  const activeTokens = new Set();
+  const waitingJoins = new Map(); // joinStepId -> { arrived: Set<string>, waiting: boolean }
+  const firedJoins = new Set();
+
+  let currentEpoch = 0;
+  let tokenSeq = 0;
+  let totalExecutions = 0;
+  const maxTotalExecutions =
+    Number.isFinite(Number(hooks?.maxTotalExecutions)) && Number(hooks.maxTotalExecutions) > 0
+      ? Number(hooks.maxTotalExecutions)
+      : 200;
+
+  let fatalOutcome = null;
+  const isAborted = () => {
+    try {
+      return typeof hooks?.isAborted === "function" ? Boolean(hooks.isAborted()) : false;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const setFatal = (info) => {
+    if (!fatalOutcome) {
+      fatalOutcome = {
+        ok: false,
+        aborted: Boolean(info.aborted),
+        terminal: info.terminal || "ABORT",
+        reason: info.reason || "",
+      };
+    }
+  };
+
+  const selectPass = async (step, evalCtx) => {
+    if (typeof hooks?.onPassSelect === "function") {
+      return (await hooks.onPassSelect(step, evalCtx)) || { edge: null, matchedBy: "none" };
+    }
+    return selectPassEdge(step, evalCtx);
+  };
+
+  const selectFail = async (step, evalCtx) => {
+    if (typeof hooks?.onFailSelect === "function") {
+      return (await hooks.onFailSelect(step, evalCtx)) || { edge: null, matchedBy: "none" };
+    }
+    return selectFailEdge(step, evalCtx);
+  };
+
+  // Reachability-aware parent check for `join: all`
+  const computeStillReachableParents = (joinId, arrivedSet, excludeToken = null) => {
+    const parents = incomingPassParents.get(joinId) || [];
+    const unarrived = parents.filter((p) => !arrivedSet.has(p));
+    if (unarrived.length === 0) return [];
+
+    const stillReachable = [];
+    for (const parentId of unarrived) {
+      let reachable = false;
+      for (const tok of activeTokens) {
+        if (tok === excludeToken || tok.epoch !== currentEpoch) continue;
+        if (getDownstream(tok.currentStepId).has(parentId)) {
+          reachable = true;
+          break;
+        }
+      }
+      if (!reachable) {
+        for (const [otherJoinId, otherEntry] of waitingJoins.entries()) {
+          if (otherJoinId === joinId) continue;
+          if (firedJoins.has(otherJoinId) || otherEntry.arrived.size === 0) continue;
+          if (getDownstream(otherJoinId).has(parentId)) {
+            reachable = true;
+            break;
+          }
+        }
+      }
+      if (reachable) stillReachable.push(parentId);
+    }
+    return stillReachable;
+  };
+
+  // Synchronous atomic join evaluation on pass arrival
+  const deliverPassArrival = (srcId, targetId, retiringToken) => {
+    const parents = incomingPassParents.get(targetId) || [];
+    if (parents.length <= 1) {
+      return { action: "schedule", stepId: targetId };
+    }
+
+    if (firedJoins.has(targetId)) {
+      return { action: "retire" };
+    }
+
+    let entry = waitingJoins.get(targetId);
+    if (!entry) {
+      entry = { arrived: new Set(), waiting: false };
+    }
+    entry.arrived.add(srcId);
+
+    const joinStep = stepMap.get(targetId);
+    const joinMode = joinStep?.trigger?.join === "any" ? "any" : "all";
+
+    if (joinMode === "any") {
+      waitingJoins.delete(targetId);
+      firedJoins.add(targetId);
+      if (joinStep && typeof hooks?.onJoinReady === "function") {
+        hooks.onJoinReady(joinStep, "any", Array.from(entry.arrived));
+      }
+      return { action: "schedule", stepId: targetId };
+    }
+
+    const stillReachable = computeStillReachableParents(targetId, entry.arrived, retiringToken);
+    if (stillReachable.length === 0) {
+      waitingJoins.delete(targetId);
+      firedJoins.add(targetId);
+      if (joinStep && typeof hooks?.onJoinReady === "function") {
+        hooks.onJoinReady(joinStep, "all", Array.from(entry.arrived));
+      }
+      return { action: "schedule", stepId: targetId };
+    }
+
+    entry.waiting = true;
+    waitingJoins.set(targetId, entry);
+    if (joinStep && typeof hooks?.onJoinWait === "function") {
+      hooks.onJoinWait(joinStep, stillReachable);
+    }
+    return { action: "park" };
+  };
+
+  // Downstream reset + ancestor rollback epoch bump on retry/goto-rollback
+  const applyDownstreamReset = (targetId, initiatorToken) => {
+    const downstream = getDownstream(targetId);
+    let hasOtherActiveInDownstream = false;
+    for (const tok of activeTokens) {
+      if (tok === initiatorToken || tok.epoch !== currentEpoch) continue;
+      if (downstream.has(tok.currentStepId)) {
+        hasOtherActiveInDownstream = true;
+        break;
+      }
+    }
+
+    if (hasOtherActiveInDownstream) {
+      currentEpoch += 1;
+      initiatorToken.epoch = currentEpoch;
+    }
+
+    for (const id of downstream) {
+      completedSteps.delete(id);
+      resumeSkipSet.delete(id);
+      firedJoins.delete(id);
+      if (hasOtherActiveInDownstream) {
+        waitingJoins.delete(id);
+      } else {
+        const w = waitingJoins.get(id);
+        if (w) {
+          for (const p of Array.from(w.arrived)) {
+            if (downstream.has(p)) w.arrived.delete(p);
+          }
+          if (w.arrived.size === 0) {
+            waitingJoins.delete(id);
+          }
+        }
+      }
+    }
+
+    if (typeof hooks?.onResetDownstream === "function") {
+      hooks.onResetDownstream(targetId, new Set(downstream));
+    }
+  };
+
+  const inFlight = new Set();
+  let settled = false;
+  let resolveGraph;
+  let rejectGraph;
+  const donePromise = new Promise((resolve, reject) => {
+    resolveGraph = resolve;
+    rejectGraph = reject;
+  });
+
+  const recheckWaitingJoins = () => {
+    if (fatalOutcome || isAborted()) return;
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const [joinId, entry] of Array.from(waitingJoins.entries())) {
+        if (firedJoins.has(joinId) || entry.arrived.size === 0) {
+          waitingJoins.delete(joinId);
+          continue;
+        }
+        const stillReachable = computeStillReachableParents(joinId, entry.arrived, null);
+        if (stillReachable.length === 0) {
+          const joinStep = stepMap.get(joinId);
+          const joinMode = joinStep?.trigger?.join === "any" ? "any" : "all";
+          const arrivedList = Array.from(entry.arrived);
+          waitingJoins.delete(joinId);
+          firedJoins.add(joinId);
+          if (joinStep && typeof hooks?.onJoinReady === "function") {
+            hooks.onJoinReady(joinStep, joinMode, arrivedList);
+          }
+          launchTokens([{ stepId: joinId, retryContext: null }]);
+          progress = true;
+        }
+      }
+    }
+  };
+
+  const maybeFinish = () => {
+    if (settled) return;
+    if (inFlight.size > 0) return;
+
+    if (!fatalOutcome && !isAborted()) {
+      recheckWaitingJoins();
+      if (inFlight.size > 0) return;
+      if (waitingJoins.size > 0) {
+        const stuckIds = Array.from(waitingJoins.keys()).join(", ");
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: `Deadlocked waiting join(s): ${stuckIds}`,
+        });
+      }
+    }
+
+    settled = true;
+    if (fatalOutcome) {
+      resolveGraph({
+        ok: false,
+        aborted: Boolean(fatalOutcome.aborted),
+        terminal: fatalOutcome.terminal,
+        reason: fatalOutcome.reason,
+        completedSteps: Array.from(completedSteps),
+        retryCounts,
+        stepRunCounts,
+      });
+    } else if (isAborted()) {
+      resolveGraph({
+        ok: false,
+        aborted: true,
+        terminal: "ABORT",
+        reason: "Aborted",
+        completedSteps: Array.from(completedSteps),
+        retryCounts,
+        stepRunCounts,
+      });
+    } else {
+      resolveGraph({
+        ok: true,
+        aborted: false,
+        terminal: "END",
+        reason: "",
+        completedSteps: Array.from(completedSteps),
+        retryCounts,
+        stepRunCounts,
+      });
+    }
+  };
+
+  const launchTokens = (specs, retiringToken = null) => {
+    const created = [];
+    for (const spec of specs) {
+      const tok = {
+        id: ++tokenSeq,
+        currentStepId: spec.stepId,
+        epoch: currentEpoch,
+      };
+      activeTokens.add(tok);
+      created.push({ token: tok, retryContext: spec.retryContext ?? null });
+    }
+    if (retiringToken) {
+      activeTokens.delete(retiringToken);
+    }
+    for (const item of created) {
+      const p = runTokenLoop(item.token, item.retryContext).then(
+        () => {
+          inFlight.delete(p);
+          const wasActive = activeTokens.delete(item.token);
+          if (wasActive && !fatalOutcome && !isAborted() && item.token.epoch === currentEpoch) {
+            recheckWaitingJoins();
+          }
+          maybeFinish();
+        },
+        (err) => {
+          inFlight.delete(p);
+          activeTokens.delete(item.token);
+          if (!settled) {
+            settled = true;
+            rejectGraph(err);
+          }
+        }
+      );
+      inFlight.add(p);
+    }
+  };
+
+  const retireTokenSync = (token) => {
+    const wasActive = activeTokens.delete(token);
+    if (wasActive && !fatalOutcome && !isAborted() && token.epoch === currentEpoch) {
+      recheckWaitingJoins();
+    }
+  };
+
+  const clearPerAttemptRetries = (step) => {
+    for (const fe of normalizeTransitionList(step.transitions?.on_fail)) {
+      if (fe?.bounds?.scope === "per_attempt") {
+        const key = fe.id || `${step.id}->${fe.goto || ""}`;
+        retryCounts.delete(key);
+      }
+    }
+  };
+
+  const handlePassTransition = async (token, step, passSel) => {
+    if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+      retireTokenSync(token);
+      return { done: true };
+    }
+
+    const passEdge = passSel?.edge || null;
+    if (!passEdge) {
+      retireTokenSync(token);
+      return { done: true };
+    }
+
+    if (Array.isArray(passEdge.parallel) && passEdge.parallel.length > 0) {
+      const targets = Array.from(
+        new Set(passEdge.parallel.filter((t) => typeof t === "string" && t))
+      );
+      if (targets.length === 0) {
+        retireTokenSync(token);
+        return { done: true };
+      }
+
+      if (typeof hooks?.onFork === "function") {
+        await hooks.onFork(step, targets);
+      }
+      if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+        retireTokenSync(token);
+        return { done: true };
+      }
+
+      // Validate all fork targets before mutating activeTokens
+      const singleTargets = [];
+      const joinTargets = [];
+      for (const tid of targets) {
+        if (tid === "END") continue;
+        if (TERMINAL_STATES.has(tid)) {
+          setFatal({
+            ok: false,
+            aborted: false,
+            terminal: tid,
+            reason: `Step "${step.id}" forked into terminal state ${tid}`,
+          });
+          retireTokenSync(token);
+          return { done: true };
+        }
+        if (!stepMap.has(tid)) {
+          setFatal({
+            ok: false,
+            aborted: false,
+            terminal: "ABORT",
+            reason: `Target step not found: ${tid}`,
+          });
+          retireTokenSync(token);
+          return { done: true };
+        }
+        const parents = incomingPassParents.get(tid) || [];
+        if (parents.length <= 1) {
+          singleTargets.push(tid);
+        } else {
+          joinTargets.push(tid);
+        }
+      }
+
+      // Register all single-parent targets first so join targets see them as active
+      const specsToLaunch = singleTargets.map((tid) => ({ stepId: tid, retryContext: null }));
+      const pendingTokens = [];
+      for (const spec of specsToLaunch) {
+        const tok = {
+          id: ++tokenSeq,
+          currentStepId: spec.stepId,
+          epoch: currentEpoch,
+        };
+        activeTokens.add(tok);
+        pendingTokens.push({ token: tok, retryContext: null });
+      }
+
+      // Now evaluate any multi-parent targets atomically
+      for (const tid of joinTargets) {
+        const arrival = deliverPassArrival(step.id, tid, token);
+        if (arrival.action === "schedule") {
+          const tok = {
+            id: ++tokenSeq,
+            currentStepId: tid,
+            epoch: currentEpoch,
+          };
+          activeTokens.add(tok);
+          pendingTokens.push({ token: tok, retryContext: null });
+        }
+      }
+
+      // Retire parent token synchronously, launch all child tokens, and recheck waiting joins
+      activeTokens.delete(token);
+      for (const item of pendingTokens) {
+        const p = runTokenLoop(item.token, item.retryContext).then(
+          () => {
+            inFlight.delete(p);
+            const wasActive = activeTokens.delete(item.token);
+            if (wasActive && !fatalOutcome && !isAborted() && item.token.epoch === currentEpoch) {
+              recheckWaitingJoins();
+            }
+            maybeFinish();
+          },
+          (err) => {
+            inFlight.delete(p);
+            activeTokens.delete(item.token);
+            if (!settled) {
+              settled = true;
+              rejectGraph(err);
+            }
+          }
+        );
+        inFlight.add(p);
+      }
+      recheckWaitingJoins();
+      return { done: true };
+    }
+
+    const nextId = passEdge.goto;
+    if (!nextId || nextId === "END") {
+      retireTokenSync(token);
+      return { done: true };
+    }
+
+    if (TERMINAL_STATES.has(nextId)) {
+      setFatal({
+        ok: false,
+        aborted: false,
+        terminal: nextId,
+        reason: `Step "${step.id}" transitioned to ${nextId}`,
+      });
+      retireTokenSync(token);
+      return { done: true };
+    }
+
+    if (!stepMap.has(nextId)) {
+      setFatal({
+        ok: false,
+        aborted: false,
+        terminal: "ABORT",
+        reason: `Target step not found: ${nextId}`,
+      });
+      retireTokenSync(token);
+      return { done: true };
+    }
+
+    const arrival = deliverPassArrival(step.id, nextId, token);
+    if (arrival.action === "schedule") {
+      token.currentStepId = nextId;
+      recheckWaitingJoins();
+      return { done: false, retryContext: null };
+    }
+
+    retireTokenSync(token);
+    return { done: true };
+  };
+
+  const handleExhausted = async (token, step, failEdge, target, max, reason, evalCtx) => {
+    let action = null;
+    if (typeof hooks?.onExhausted === "function") {
+      action = await hooks.onExhausted({
+        fromStep: step,
+        failEdge,
+        target,
+        max,
+        reason,
+      });
+      if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+        if (isAborted()) {
+          setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+        }
+        retireTokenSync(token);
+        return { done: true };
+      }
+    } else if (target === "END") {
+      action = { goto: "END" };
+    } else if (TERMINAL_STATES.has(target)) {
+      action = "abort";
+    } else if (stepMap.has(target)) {
+      action = { goto: target };
+    } else {
+      action = "abort";
+    }
+
+    if (action === "continue") {
+      completedSteps.add(step.id);
+      clearPerAttemptRetries(step);
+      const passSel = await selectPass(step, evalCtx);
+      return handlePassTransition(token, step, passSel);
+    }
+
+    if (action && typeof action === "object" && typeof action.goto === "string") {
+      const gotoTarget = action.goto;
+      if (gotoTarget === "END") {
+        retireTokenSync(token);
+        return { done: true };
+      }
+      if (TERMINAL_STATES.has(gotoTarget)) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: gotoTarget,
+          reason: reason || `Retry limit (${max ?? 0}) exhausted -> ${gotoTarget}`,
+        });
+        retireTokenSync(token);
+        return { done: true };
+      }
+      if (!stepMap.has(gotoTarget)) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: `Unknown onExhausted target: ${gotoTarget}`,
+        });
+        retireTokenSync(token);
+        return { done: true };
+      }
+      applyDownstreamReset(gotoTarget, token);
+      token.currentStepId = gotoTarget;
+      recheckWaitingJoins();
+      return { done: false, retryContext: action.retryContext ?? null };
+    }
+
+    const terminal = TERMINAL_STATES.has(target) ? target : "ABORT";
+    setFatal({
+      ok: false,
+      aborted: false,
+      terminal,
+      reason: reason || `Retry limit (${max ?? 0}) exhausted -> ${terminal}`,
+    });
+    retireTokenSync(token);
+    return { done: true };
+  };
+
+  async function runTokenLoop(token, initialRetryContext) {
+    let retryContext = initialRetryContext ?? null;
+
+    while (true) {
+      if (token.epoch !== currentEpoch || fatalOutcome) {
+        retireTokenSync(token);
+        return;
+      }
+      if (isAborted()) {
+        setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+        retireTokenSync(token);
+        return;
+      }
+
+      const step = stepMap.get(token.currentStepId);
+      if (!step) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: `Step not found: ${token.currentStepId}`,
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      // Resume fast-forward for already-completed steps
+      if (resumeSkipSet.has(step.id) && !retryContext) {
+        resumeSkipSet.delete(step.id);
+        let passSel = null;
+        if (typeof hooks?.onResumeSkip === "function") {
+          const skipRes = await hooks.onResumeSkip(step);
+          if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+            if (isAborted()) {
+              setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+            }
+            retireTokenSync(token);
+            return;
+          }
+          if (skipRes && skipRes.nextPass) {
+            passSel = skipRes.nextPass;
+          }
+        }
+        if (!passSel) {
+          passSel = await selectPass(step, {});
+        }
+        const passRes = await handlePassTransition(token, step, passSel);
+        if (passRes.done) return;
+        retryContext = passRes.retryContext ?? null;
+        continue;
+      }
+
+      // Enforce per-step bounds.max
+      const maxStepRuns = Number(step.bounds?.max) || 0;
+      const usedRuns = stepRunCounts.get(step.id) || 0;
+      if (maxStepRuns > 0 && usedRuns >= maxStepRuns) {
+        let decision = "abort";
+        if (typeof hooks?.onBoundsExceeded === "function") {
+          decision = await hooks.onBoundsExceeded({ step, max: maxStepRuns });
+        }
+        if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+          if (isAborted()) {
+            setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+          }
+          retireTokenSync(token);
+          return;
+        }
+        if (decision !== "continue") {
+          setFatal({
+            ok: false,
+            aborted: false,
+            terminal: "ABORT",
+            reason: `Step "${step.id}" exceeded bounds.max (${maxStepRuns})`,
+          });
+          retireTokenSync(token);
+          return;
+        }
+      }
+
+      // Global execution guard
+      totalExecutions += 1;
+      if (totalExecutions > maxTotalExecutions) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: `Max total step executions (${maxTotalExecutions}) exceeded`,
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      stepRunCounts.set(step.id, usedRuns + 1);
+
+      const stepRes = await hooks.runStep(step, {
+        retryContext,
+        epoch: token.epoch,
+        runToken: token.id,
+      });
+      retryContext = null;
+
+      if (token.epoch !== currentEpoch || fatalOutcome) {
+        retireTokenSync(token);
+        return;
+      }
+
+      const outcome = typeof stepRes === "string" ? stepRes : stepRes?.outcome || "failed";
+      const reason = typeof stepRes === "object" && stepRes?.reason ? String(stepRes.reason) : "";
+      const humanComment =
+        typeof stepRes === "object" && stepRes?.humanComment ? String(stepRes.humanComment) : "";
+      const verificationResults =
+        typeof stepRes === "object" && stepRes?.verificationResults && typeof stepRes.verificationResults === "object"
+          ? stepRes.verificationResults
+          : {};
+      const outCtx = typeof stepRes === "object" ? stepRes?.outCtx ?? null : null;
+      const evalCtx =
+        typeof stepRes === "object" && stepRes?.evalCtx && typeof stepRes.evalCtx === "object"
+          ? stepRes.evalCtx
+          : { outputs: outCtx || {}, verification: verificationResults };
+
+      if (outcome === "abort" || isAborted()) {
+        setFatal({
+          ok: false,
+          aborted: true,
+          terminal: "ABORT",
+          reason: reason || "Aborted",
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      if (outcome === "passed") {
+        completedSteps.add(step.id);
+        clearPerAttemptRetries(step);
+        const passSel = await selectPass(step, evalCtx);
+        const passRes = await handlePassTransition(token, step, passSel);
+        if (passRes.done) return;
+        retryContext = passRes.retryContext ?? null;
+        continue;
+      }
+
+      // Step failed -> evaluate on_fail transitions
+      const failSel = await selectFail(step, evalCtx);
+      if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+        if (isAborted()) {
+          setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+        }
+        retireTokenSync(token);
+        return;
+      }
+
+      const failEdge = failSel?.edge || null;
+      if (!failEdge) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: reason || `Step "${step.id}" failed`,
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      if (!failEdge.goto || failEdge.goto === "END") {
+        retireTokenSync(token);
+        return;
+      }
+
+      if (failEdge.goto === "ABORT") {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: reason || `Step "${step.id}" failed -> ABORT`,
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      if (failEdge.goto === "HUMAN_ESCALATION") {
+        const exhRes = await handleExhausted(
+          token,
+          step,
+          failEdge,
+          "HUMAN_ESCALATION",
+          null,
+          reason,
+          evalCtx
+        );
+        if (exhRes.done) return;
+        retryContext = exhRes.retryContext ?? null;
+        continue;
+      }
+
+      const edgeKey = failEdge.id || `${step.id}->${failEdge.goto}`;
+      const used = retryCounts.get(edgeKey) || 0;
+      const attempt = used + 1;
+      const maxRetries =
+        failEdge.bounds?.max !== undefined && failEdge.bounds?.max !== null
+          ? Number(failEdge.bounds.max)
+          : null;
+
+      if (maxRetries !== null && attempt > maxRetries) {
+        const rawExh = failEdge.onExhausted;
+        const exhTarget =
+          (typeof rawExh === "string" ? rawExh : rawExh?.goto) || "ABORT";
+        const exhRes = await handleExhausted(
+          token,
+          step,
+          failEdge,
+          exhTarget,
+          maxRetries,
+          reason,
+          evalCtx
+        );
+        if (exhRes.done) return;
+        retryContext = exhRes.retryContext ?? null;
+        continue;
+      }
+
+      const targetStep = stepMap.get(failEdge.goto) || null;
+      if (!targetStep) {
+        setFatal({
+          ok: false,
+          aborted: false,
+          terminal: "ABORT",
+          reason: `Retry target step not found: ${failEdge.goto}`,
+        });
+        retireTokenSync(token);
+        return;
+      }
+
+      retryCounts.set(edgeKey, attempt);
+
+      let nextRetryCtx = null;
+      if (typeof hooks?.onRetry === "function") {
+        nextRetryCtx = await hooks.onRetry({
+          fromStep: step,
+          failEdge,
+          targetStep,
+          attempt,
+          max: maxRetries,
+          reason,
+          humanComment,
+          evalCtx,
+          verificationResults,
+        });
+      } else {
+        nextRetryCtx = {
+          attempt,
+          max: maxRetries ?? undefined,
+          fromStep: step.id,
+          reason,
+          humanComment,
+        };
+      }
+
+      if (token.epoch !== currentEpoch || fatalOutcome || isAborted()) {
+        if (isAborted()) {
+          setFatal({ ok: false, aborted: true, terminal: "ABORT", reason: "Aborted" });
+        }
+        retireTokenSync(token);
+        return;
+      }
+
+      applyDownstreamReset(failEdge.goto, token);
+      token.currentStepId = failEdge.goto;
+      retryContext = nextRetryCtx ?? null;
+      recheckWaitingJoins();
+    }
+  }
+
+  launchTokens([{ stepId: startStepId, retryContext: null }]);
+  return donePromise;
+}

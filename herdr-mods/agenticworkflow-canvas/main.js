@@ -36,7 +36,7 @@ import {
   parseJudgeVerdict,
   checkStepArtifacts,
   matchesCron,
-  collectDownstreamSteps,
+  executeWorkflowGraph,
 } from "./live-engine.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -1799,23 +1799,10 @@ export default class AgenticWorkflowCanvas extends View {
     const workflowId = doc?.metadata?.id || "";
 
     const stepMap = new Map(steps.map((s) => [s.id, s]));
-    const incomingPassParents = new Map();
-    steps.forEach((s) => incomingPassParents.set(s.id, []));
-    steps.forEach((s) => {
-      getEdges(s.transitions?.on_pass).forEach((e) => {
-        const targets = Array.isArray(e?.parallel) ? e.parallel : e?.goto ? [e.goto] : [];
-        targets.forEach((tid) => {
-          if (incomingPassParents.has(tid) && !incomingPassParents.get(tid).includes(s.id)) {
-            incomingPassParents.get(tid).push(s.id);
-          }
-        });
-      });
-    });
 
     const completedSteps = new Set(
       Array.isArray(resumeCheckpoint?.completedSteps) ? resumeCheckpoint.completedSteps.filter((id) => stepMap.has(id)) : []
     );
-    const startedSteps = new Set();
     const retryCounts = new Map(
       resumeCheckpoint?.retryCounts && typeof resumeCheckpoint.retryCounts === "object"
         ? Object.entries(resumeCheckpoint.retryCounts).map(([k, v]) => [k, Number(v) || 0])
@@ -1835,8 +1822,17 @@ export default class AgenticWorkflowCanvas extends View {
       }
       return this.getGitCommitsFallback(cwd);
     };
-    let overallOk = true;
     let lastError = "";
+
+    const buildExtraCtx = () => ({
+      run: { id: activeRunId },
+      workspace: doc?.workspace || {},
+      doc,
+      steps: stepOutputs,
+      trigger: { payload: triggerPayload || {} },
+      listMatches,
+      listCommits,
+    });
 
     const buildCheckpointPayload = (status) => ({
       workflowId,
@@ -1861,101 +1857,45 @@ export default class AgenticWorkflowCanvas extends View {
       persistCheckpoint("running");
     }
 
-    const resetDownstream = (targetId) => {
-      const downstream = collectDownstreamSteps(steps, targetId);
-      for (const id of downstream) {
-        completedSteps.delete(id);
-        startedSteps.delete(id);
-      }
-      completedSteps.delete(targetId);
-      startedSteps.delete(targetId);
-      if (!isSub) {
-        const curSt = getOrInitSharedState();
-        const nextStatus = { ...(curSt.stepStatus || {}) };
-        for (const id of downstream) {
-          if (nextStatus[id] === "passed" || nextStatus[id] === "failed") {
-            delete nextStatus[id];
-          }
+    const graphRes = await executeWorkflowGraph(doc, {
+      startStepId: steps[0].id,
+      initialCompletedSteps: completedSteps,
+      initialRetryCounts: retryCounts,
+      initialStepRunCounts: stepRunCounts,
+      isAborted: () => Boolean(this.abortRequested),
+
+      onResumeSkip: async (step) => {
+        const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, buildExtraCtx());
+        stepOutputs[step.id] = { outputs: outCtx, commits: stepOutputs[step.id]?.commits || [] };
+        const resumeEvalCtx = {
+          outputs: outCtx,
+          steps: stepOutputs,
+          verification: {},
+          vars: varValues,
+          decision: {},
+        };
+        const nextPass = await selectPassEdge(step, resumeEvalCtx);
+        return { nextPass };
+      },
+
+      onBoundsExceeded: async ({ step, max }) => {
+        const msg = `Step "${step.name || step.id}" reached bounds.max (${max}).`;
+        appendLog(logStep(step.id), `[Bounds] ✕ ${msg}`, "error");
+        persistCheckpoint("paused");
+        cx.notify();
+        const escRes = await this.waitForHumanEscalation(cardStep(step.id), logStep(step.id), msg, cx);
+        if (this.abortRequested || escRes.outcome === "abort") return "abort";
+        if (escRes.outcome !== "passed") {
+          lastError = msg;
+          persistCheckpoint("failed");
+          return "abort";
         }
-        updateSharedState({ stepStatus: nextStatus });
-      }
-    };
+        return "continue";
+      },
 
-    const runBranch = async (startId, initialRetryContext = null) => {
-      let curId = startId;
-      let retryContext = initialRetryContext;
-      let guard = 0;
-
-      while (curId && curId !== "END" && curId !== "ABORT" && curId !== "HUMAN_ESCALATION" && !this.abortRequested && guard < 60) {
-        guard++;
-        const step = stepMap.get(curId);
-        if (!step) break;
-
-        // Resume fast-forward: skip already-completed steps from checkpoint, hydrating outputs from disk
-        if (completedSteps.has(curId) && !retryContext) {
-          const resumeExtraCtx = {
-            run: { id: activeRunId },
-            workspace: doc?.workspace || {},
-            doc,
-            steps: stepOutputs,
-            trigger: { payload: triggerPayload || {} },
-            listMatches,
-            listCommits,
-          };
-          const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, resumeExtraCtx);
-          stepOutputs[curId] = { outputs: outCtx, commits: stepOutputs[curId]?.commits || [] };
-          const resumeEvalCtx = {
-            outputs: outCtx,
-            steps: stepOutputs,
-            verification: {},
-            vars: varValues,
-            decision: {},
-          };
-          const { edge: passEdge } = await selectPassEdge(step, resumeEvalCtx);
-          if (!passEdge) break;
-          if (Array.isArray(passEdge.parallel) && passEdge.parallel.length >= 2) {
-            await Promise.all(passEdge.parallel.map((tid) => runBranch(tid)));
-            return;
-          }
-          curId = passEdge.goto || null;
-          continue;
-        }
-
-        // Enforce join: all / join: any barrier BEFORE starting a multi-parent join step
-        const parents = incomingPassParents.get(curId) || [];
-        if (parents.length >= 2 && !retryContext) {
-          const joinMode = step.trigger?.join || "all";
-          if (joinMode === "all") {
-            const waiting = parents.filter((p) => !completedSteps.has(p));
-            if (waiting.length > 0) {
-              const names = waiting.map((id) => stepMap.get(id)?.name || id).join(", ");
-              appendLog(logStep(curId), `⏳ Waiting for join (all): ${names}`, "info");
-              cx.notify();
-              return;
-            }
-          }
-          if (startedSteps.has(curId)) return;
-          startedSteps.add(curId);
-        }
-
-        // Enforce step.bounds.max per workflow run
-        const maxStepRuns = Number(step.bounds?.max) || 0;
-        const usedRuns = stepRunCounts.get(curId) || 0;
-        if (maxStepRuns > 0 && usedRuns >= maxStepRuns) {
-          const msg = `Step "${step.name || curId}" reached bounds.max (${maxStepRuns}).`;
-          appendLog(logStep(curId), `[Bounds] ✕ ${msg}`, "error");
-          persistCheckpoint("paused");
-          cx.notify();
-          const escRes = await this.waitForHumanEscalation(cardStep(curId), logStep(curId), msg, cx);
-          if (this.abortRequested || escRes.outcome === "abort") return;
-          if (escRes.outcome !== "passed") {
-            overallOk = false;
-            lastError = msg;
-            persistCheckpoint("failed");
-            return;
-          }
-        }
-        stepRunCounts.set(curId, usedRuns + 1);
+      runStep: async (step, { retryContext }) => {
+        const curId = step.id;
+        stepRunCounts.set(curId, (stepRunCounts.get(curId) || 0) + 1);
         persistCheckpoint("running");
 
         const res = await this.runStep(curId, cx, {
@@ -1972,7 +1912,6 @@ export default class AgenticWorkflowCanvas extends View {
           stepOutputs,
           triggerPayload,
         });
-        retryContext = null;
 
         let outcome = typeof res === "string" ? res : res?.outcome || "failed";
         let failReason = typeof res === "object" ? res?.reason || "" : "";
@@ -1981,7 +1920,9 @@ export default class AgenticWorkflowCanvas extends View {
         const verificationResults = { ...((typeof res === "object" && res?.verificationResults) || {}) };
         stepOutputs[curId] = { outputs: outCtx, commits: stepCommits };
 
-        if (this.abortRequested || outcome === "abort") return;
+        if (this.abortRequested || outcome === "abort") {
+          return { outcome: "abort", reason: "Aborted", outCtx, verificationResults };
+        }
 
         let humanComment = "";
         let humanDecision = {};
@@ -2011,7 +1952,9 @@ export default class AgenticWorkflowCanvas extends View {
           if (outcome !== "passed" && humanComment && !failReason) {
             failReason = `Human rejected: ${humanComment}`;
           }
-          if (this.abortRequested || outcome === "abort") return;
+          if (this.abortRequested || outcome === "abort") {
+            return { outcome: "abort", reason: "Aborted", outCtx, verificationResults, humanComment };
+          }
         }
 
         const evalCtx = {
@@ -2021,159 +1964,194 @@ export default class AgenticWorkflowCanvas extends View {
           vars: varValues,
           decision: humanDecision,
         };
-        const extraCtx = {
-          run: { id: activeRunId },
-          workspace: doc?.workspace || {},
-          doc,
-          steps: stepOutputs,
-          trigger: { payload: triggerPayload || {} },
-          listMatches,
-          listCommits,
-        };
-
-        const advanceOnPass = async () => {
-          completedSteps.add(curId);
-          persistCheckpoint("running");
-          const { edge: passEdge, matchedBy } = await selectPassEdge(step, evalCtx);
-          if (!passEdge) {
-            curId = null;
-            return false;
-          }
-          if (Array.isArray(passEdge.parallel) && passEdge.parallel.length >= 2) {
-            if (matchedBy === "when") {
-              appendLog(logStep(curId), `↳ Condition matched (${passEdge.when}) → parallel [${passEdge.parallel.join(", ")}]`, "info");
-            }
-            appendLog(logStep(curId), `∥ Forking parallel: ${passEdge.parallel.join(", ")}`, "info");
-            cx.notify();
-            await Promise.all(passEdge.parallel.map((tid) => runBranch(tid)));
-            return true; // branch forked & finished
-          }
-          if (matchedBy === "when") {
-            appendLog(logStep(curId), `↳ Condition matched (${passEdge.when}) → ${passEdge.goto}`, "info");
-          } else if (matchedBy === "default" && getEdges(step.transitions?.on_pass).length > 1) {
-            appendLog(logStep(curId), `↳ Default branch → ${passEdge.goto}`, "info");
-          }
-          curId = passEdge.goto || null;
-          return false;
-        };
 
         if (outcome === "passed") {
-          const forked = await advanceOnPass();
-          if (forked) return;
-        } else {
-          // Conditional on_fail routing, bounds, escalation, inject, and onExhausted
-          const { edge: failEdge, matchedBy } = await selectFailEdge(step, evalCtx);
-          if (failEdge && matchedBy === "when") {
-            appendLog(logStep(curId), `↳ Fail condition matched (${failEdge.when}) → ${failEdge.goto}`, "warn");
+          completedSteps.add(curId);
+          for (const fe of getEdges(step.transitions?.on_fail)) {
+            if (fe?.bounds?.scope === "per_attempt") {
+              retryCounts.delete(fe.id || `${curId}->${fe.goto || ""}`);
+            }
           }
+          persistCheckpoint("running");
+        }
 
-          const isRetryTarget =
-            Boolean(failEdge?.goto) &&
-            failEdge.goto !== "ABORT" &&
-            failEdge.goto !== "HUMAN_ESCALATION" &&
-            failEdge.goto !== "END";
-          const maxRetries = Number(failEdge?.bounds?.max) || 0;
-          const loopKey = failEdge?.id || `${curId}->${failEdge?.goto || ""}`;
-          const used = retryCounts.get(loopKey) || 0;
+        return {
+          outcome: outcome === "passed" ? "passed" : "failed",
+          evalCtx,
+          reason: failReason,
+          verificationResults,
+          humanComment,
+          outCtx,
+        };
+      },
 
-          if (isRetryTarget && maxRetries > 0 && used < maxRetries) {
-            const nextAttempt = used + 1;
-            retryCounts.set(loopKey, nextAttempt);
-
-            const injectRes = await resolveInjectPayload(failEdge, {
-              step,
-              cwd,
-              varValues,
-              readFile: safeReadFile,
-              verificationResults,
-              humanComment,
-              extraCtx,
-            });
-
-            const curSt = getOrInitSharedState();
-            const { profile: activeProfile } = this.resolveActiveRuntime(curSt);
-            const targetStep = stepMap.get(failEdge.goto) || step;
-            const escalatedExecutor = failEdge.escalate
-              ? resolveEscalatedExecutor(targetStep, failEdge, activeProfile)
-              : null;
-
-            appendLog(logStep(curId), `↺ Retry ${nextAttempt}/${maxRetries} → ${failEdge.goto}`, "warn");
-            if (escalatedExecutor) {
-              appendLog(
-                logStep(curId),
-                `↑ Escalated executor for ${failEdge.goto}: model=${escalatedExecutor.model || "default"}, effort=${escalatedExecutor.effort || "default"}`,
-                "warn"
-              );
+      onPassSelect: async (step, evalCtx) => {
+        const sel = await selectPassEdge(step, evalCtx);
+        const passEdge = sel?.edge || null;
+        if (passEdge) {
+          if (Array.isArray(passEdge.parallel) && passEdge.parallel.length >= 2) {
+            if (sel.matchedBy === "when") {
+              appendLog(logStep(step.id), `↳ Condition matched (${passEdge.when}) → parallel [${passEdge.parallel.join(", ")}]`, "info");
             }
-            if (injectRes.lines.length > 0) {
-              appendLog(logStep(curId), `📎 ${injectRes.lines.join(" | ").slice(0, 220)}`, "info");
-            }
-            resetDownstream(failEdge.goto);
-            persistCheckpoint("running");
-            cx.notify();
-
-            retryContext = {
-              attempt: nextAttempt,
-              max: maxRetries,
-              inject: injectRes.lines,
-              injectedFiles: injectRes.injectedFiles,
-              humanComment,
-              reason: failReason,
-              fromStep: step.name || curId,
-              executorOverride: escalatedExecutor,
-            };
-            curId = failEdge.goto;
-          } else {
-            const rawExhausted = failEdge?.onExhausted;
-            const exhaustedTarget =
-              (typeof rawExhausted === "string" ? rawExhausted : rawExhausted?.goto) ||
-              (failEdge?.goto === "HUMAN_ESCALATION" ? "HUMAN_ESCALATION" : "ABORT");
-
-            const exhaustedMsg =
-              maxRetries > 0
-                ? `Retry limit (${maxRetries}) exhausted → ${exhaustedTarget}`
-                : failReason || `Step failed → ${exhaustedTarget}`;
-
-            if (exhaustedTarget === "HUMAN_ESCALATION") {
-              persistCheckpoint("paused");
-              const escRes = await this.waitForHumanEscalation(cardStep(curId), logStep(curId), exhaustedMsg, cx);
-              if (this.abortRequested || escRes.outcome === "abort") return;
-              if (escRes.outcome === "passed") {
-                const forked = await advanceOnPass();
-                if (forked) return;
-              } else {
-                overallOk = false;
-                lastError = escRes.comment ? `Human escalation aborted: ${escRes.comment}` : exhaustedMsg;
-                persistCheckpoint("failed");
-                return;
-              }
-            } else if (
-              exhaustedTarget &&
-              exhaustedTarget !== "ABORT" &&
-              exhaustedTarget !== "END" &&
-              stepMap.has(exhaustedTarget)
-            ) {
-              appendLog(logStep(curId), `↪ ${exhaustedMsg} (transitioning to ${exhaustedTarget})`, "warn");
-              resetDownstream(exhaustedTarget);
-              persistCheckpoint("running");
-              cx.notify();
-              curId = exhaustedTarget;
-            } else {
-              appendLog(logStep(curId), `✕ ${exhaustedMsg}.`, "error");
-              overallOk = false;
-              lastError = exhaustedMsg;
-              persistCheckpoint("failed");
-              return;
-            }
+          } else if (sel.matchedBy === "when") {
+            appendLog(logStep(step.id), `↳ Condition matched (${passEdge.when}) → ${passEdge.goto}`, "info");
+          } else if (sel.matchedBy === "default" && getEdges(step.transitions?.on_pass).length > 1) {
+            appendLog(logStep(step.id), `↳ Default branch → ${passEdge.goto}`, "info");
           }
         }
-      }
-    };
+        return sel;
+      },
 
-    await runBranch(steps[0].id);
-    const ok = overallOk && !this.abortRequested;
+      onFailSelect: async (step, evalCtx) => {
+        const sel = await selectFailEdge(step, evalCtx);
+        if (sel?.edge && sel.matchedBy === "when") {
+          appendLog(logStep(step.id), `↳ Fail condition matched (${sel.edge.when}) → ${sel.edge.goto}`, "warn");
+        }
+        return sel;
+      },
+
+      onFork: (fromStep, targets) => {
+        appendLog(logStep(fromStep.id), `∥ Forking parallel: ${targets.join(", ")}`, "info");
+        cx.notify();
+      },
+
+      onJoinWait: (joinStep, waitingParents) => {
+        const names = waitingParents.map((id) => stepMap.get(id)?.name || id).join(", ");
+        appendLog(logStep(joinStep.id), `⏳ Waiting for join (${joinStep.trigger?.join || "all"}): ${names}`, "info");
+        cx.notify();
+      },
+
+      onJoinReady: (joinStep, joinMode, arrivedParents) => {
+        const names = arrivedParents.map((id) => stepMap.get(id)?.name || id).join(", ");
+        appendLog(logStep(joinStep.id), `⑂ Join (${joinMode}) ready from: ${names}`, "info");
+        cx.notify();
+      },
+
+      onResetDownstream: (targetId, downstream) => {
+        for (const id of downstream) {
+          completedSteps.delete(id);
+        }
+        completedSteps.delete(targetId);
+        if (!isSub) {
+          const curSt = getOrInitSharedState();
+          const nextStatus = { ...(curSt.stepStatus || {}) };
+          for (const id of downstream) {
+            if (nextStatus[id] === "passed" || nextStatus[id] === "failed") {
+              delete nextStatus[id];
+            }
+          }
+          updateSharedState({ stepStatus: nextStatus });
+        }
+        persistCheckpoint("running");
+        cx.notify();
+      },
+
+      onRetry: async ({ fromStep, failEdge, targetStep, attempt, max, reason, humanComment, verificationResults }) => {
+        const loopKey = failEdge?.id || `${fromStep.id}->${failEdge?.goto || ""}`;
+        retryCounts.set(loopKey, attempt);
+
+        const injectRes = await resolveInjectPayload(failEdge, {
+          step: fromStep,
+          cwd,
+          varValues,
+          readFile: safeReadFile,
+          verificationResults: verificationResults || {},
+          humanComment: humanComment || "",
+          extraCtx: buildExtraCtx(),
+        });
+
+        const curSt = getOrInitSharedState();
+        const { profile: activeProfile } = this.resolveActiveRuntime(curSt);
+        const escalatedExecutor = failEdge?.escalate
+          ? resolveEscalatedExecutor(targetStep || fromStep, failEdge, activeProfile)
+          : null;
+
+        appendLog(logStep(fromStep.id), `↺ Retry ${attempt}${max ? `/${max}` : ""} → ${failEdge.goto}`, "warn");
+        if (escalatedExecutor) {
+          appendLog(
+            logStep(fromStep.id),
+            `↑ Escalated executor for ${failEdge.goto}: model=${escalatedExecutor.model || "default"}, effort=${escalatedExecutor.effort || "default"}`,
+            "warn"
+          );
+        }
+        if (injectRes.lines.length > 0) {
+          appendLog(logStep(fromStep.id), `📎 ${injectRes.lines.join(" | ").slice(0, 220)}`, "info");
+        }
+        cx.notify();
+
+        return {
+          attempt,
+          max: max ?? undefined,
+          inject: injectRes.lines,
+          injectedFiles: injectRes.injectedFiles,
+          humanComment: humanComment || "",
+          reason: reason || "",
+          fromStep: fromStep.name || fromStep.id,
+          executorOverride: escalatedExecutor,
+        };
+      },
+
+      onExhausted: async ({ fromStep, failEdge, target, max, reason }) => {
+        const exhaustedTarget =
+          target || (failEdge?.goto === "HUMAN_ESCALATION" ? "HUMAN_ESCALATION" : "ABORT");
+        const exhaustedMsg =
+          max != null && max > 0
+            ? `Retry limit (${max}) exhausted → ${exhaustedTarget}`
+            : reason || `Step failed → ${exhaustedTarget}`;
+
+        if (exhaustedTarget === "HUMAN_ESCALATION") {
+          persistCheckpoint("paused");
+          const escRes = await this.waitForHumanEscalation(cardStep(fromStep.id), logStep(fromStep.id), exhaustedMsg, cx);
+          if (this.abortRequested || escRes.outcome === "abort") return "abort";
+          if (escRes.outcome === "passed") {
+            completedSteps.add(fromStep.id);
+            persistCheckpoint("running");
+            return "continue";
+          }
+          lastError = escRes.comment ? `Human escalation aborted: ${escRes.comment}` : exhaustedMsg;
+          persistCheckpoint("failed");
+          return "abort";
+        }
+
+        if (exhaustedTarget === "END") {
+          appendLog(logStep(fromStep.id), `↪ ${exhaustedMsg} (ending branch)`, "warn");
+          cx.notify();
+          return { goto: "END" };
+        }
+
+        if (exhaustedTarget && exhaustedTarget !== "ABORT" && stepMap.has(exhaustedTarget)) {
+          appendLog(logStep(fromStep.id), `↪ ${exhaustedMsg} (transitioning to ${exhaustedTarget})`, "warn");
+          cx.notify();
+          return { goto: exhaustedTarget };
+        }
+
+        appendLog(logStep(fromStep.id), `✕ ${exhaustedMsg}.`, "error");
+        lastError = exhaustedMsg;
+        persistCheckpoint("failed");
+        return "abort";
+      },
+    });
+
+    completedSteps.clear();
+    for (const id of graphRes.completedSteps || []) completedSteps.add(id);
+    retryCounts.clear();
+    if (graphRes.retryCounts instanceof Map) {
+      for (const [k, v] of graphRes.retryCounts.entries()) retryCounts.set(k, v);
+    }
+    stepRunCounts.clear();
+    if (graphRes.stepRunCounts instanceof Map) {
+      for (const [k, v] of graphRes.stepRunCounts.entries()) stepRunCounts.set(k, v);
+    }
+
+    const aborted = Boolean(this.abortRequested || graphRes.aborted);
+    const ok = Boolean(graphRes.ok) && !aborted;
+    const finalReason = lastError || graphRes.reason || "";
+    if (!ok && !aborted && !lastError && graphRes.reason) {
+      appendLog("", `✕ ${graphRes.reason}`, "error");
+    }
+
     if (!isSub) {
-      if (this.abortRequested) {
+      if (aborted) {
         const pausedSnap = buildCheckpointPayload("paused");
         this.saveCheckpoint(cwd, pausedSnap);
         const doneSet = new Set(pausedSnap.completedSteps);
@@ -2184,7 +2162,7 @@ export default class AgenticWorkflowCanvas extends View {
       }
       this.activeRunCheckpoint = null;
     }
-    return { ok, aborted: Boolean(this.abortRequested), reason: lastError };
+    return { ok, aborted, reason: finalReason };
   }
 
   async runFullWorkflow(cx, { triggerPayload = null } = {}) {
