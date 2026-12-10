@@ -505,6 +505,25 @@ export interface StartRunParams {
   varValues?: Record<string, string>;
   startStepId?: string;
   resume?: boolean;
+  triggerPayload?: Record<string, unknown>;
+}
+
+export interface TestTriggerParams {
+  paseo: PaseoApi;
+  workspaceKey: string;
+  workspaceId?: string;
+  cwd: string;
+  filePath?: string;
+  doc?: WorkflowDoc;
+  mode?: RunMode;
+  provider?: string;
+}
+
+export interface TriggerActionResult {
+  ok: boolean;
+  autoScheduleEnabled: boolean;
+  runId?: string;
+  message?: string;
 }
 
 class WorkspaceRunController {
@@ -519,6 +538,7 @@ class WorkspaceRunController {
   private readonly doc: WorkflowDoc;
   private readonly mode: RunMode;
   private readonly selectedProvider: string | null;
+  private readonly triggerPayload: Record<string, unknown>;
   private readonly abortController = new AbortController();
   private readonly onSnapshot: (snapshot: RunSnapshot) => void;
 
@@ -556,6 +576,7 @@ class WorkspaceRunController {
     this.doc = params.doc;
     this.mode = params.mode;
     this.selectedProvider = params.provider ?? checkpoint?.selectedProvider ?? null;
+    this.triggerPayload = params.triggerPayload ? { ...params.triggerPayload } : {};
     this.onSnapshot = onSnapshot;
     this.runId =
       params.resume && checkpoint?.runId
@@ -1043,7 +1064,7 @@ class WorkspaceRunController {
     const baseExtraCtx: EngineExtraCtx = {
       run: { id: this.runId },
       workspace: { dir: this.workingDir, artifactRoot: rawArtifactRoot },
-      trigger: { payload: {} },
+      trigger: { payload: this.triggerPayload },
       doc: this.doc as unknown as EngineWorkflowDoc,
       steps: {},
       listMatches,
@@ -1058,6 +1079,14 @@ class WorkspaceRunController {
       dir: this.workingDir,
       artifactRoot: substituteVars(rawArtifactRoot, this.snapshot.varValues, baseExtraCtx),
     };
+
+    if (this.triggerPayload.test === true) {
+      this.log(
+        entryStep.id,
+        `Test ${String(this.triggerPayload.trigger || "schedule")} trigger payload injected (firedAt=${String(this.triggerPayload.firedAt || "")}).`,
+        "info",
+      );
+    }
 
     this.log(
       null,
@@ -1907,6 +1936,7 @@ export class WorkflowRunnerManager {
   private readonly lastSnapshots = new Map<string, RunSnapshot>();
   private readonly subscribers = new Map<string, Set<SubscriberEntry>>();
   private readonly trackedWorkspaces = new Map<string, { workspaceId?: string; cwd: string; paseo?: PaseoApi }>();
+  private readonly autoScheduleEnabledByWorkspace = new Map<string, boolean>();
   private readonly cronFiredBuckets = new Map<string, number>();
   private cronTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -1917,6 +1947,134 @@ export class WorkflowRunnerManager {
       cwd: path.resolve(cwd),
       paseo: paseo ?? existing?.paseo,
     });
+  }
+
+  isAutoScheduleEnabled(workspaceKey: string, cwd?: string): boolean {
+    const direct = this.autoScheduleEnabledByWorkspace.get(workspaceKey);
+    if (typeof direct === "boolean") return direct;
+
+    const resolvedCwd = cwd
+      ? path.resolve(cwd)
+      : this.trackedWorkspaces.get(workspaceKey)?.cwd;
+    if (resolvedCwd) {
+      const byCwd = this.autoScheduleEnabledByWorkspace.get(resolvedCwd);
+      if (typeof byCwd === "boolean") return byCwd;
+      for (const [k, ws] of this.trackedWorkspaces.entries()) {
+        if (ws.cwd === resolvedCwd && this.autoScheduleEnabledByWorkspace.has(k)) {
+          return this.autoScheduleEnabledByWorkspace.get(k)!;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  toggleAutoSchedule(workspaceKey: string, enabled?: boolean, cwd?: string): boolean {
+    const current = this.isAutoScheduleEnabled(workspaceKey, cwd);
+    const next = typeof enabled === "boolean" ? enabled : !current;
+    this.autoScheduleEnabledByWorkspace.set(workspaceKey, next);
+
+    const resolvedCwd = cwd
+      ? path.resolve(cwd)
+      : this.trackedWorkspaces.get(workspaceKey)?.cwd;
+    if (resolvedCwd) {
+      if (this.autoScheduleEnabledByWorkspace.has(resolvedCwd)) {
+        this.autoScheduleEnabledByWorkspace.set(resolvedCwd, next);
+      }
+      for (const [k, ws] of this.trackedWorkspaces.entries()) {
+        if (ws.cwd === resolvedCwd) {
+          this.autoScheduleEnabledByWorkspace.set(k, next);
+        }
+      }
+    }
+
+    return next;
+  }
+
+  testTrigger(params: TestTriggerParams): TriggerActionResult {
+    const resolvedCwd = path.resolve(params.cwd);
+    this.trackWorkspace(params.workspaceKey, resolvedCwd, params.workspaceId, params.paseo);
+    const autoScheduleEnabled = this.isAutoScheduleEnabled(params.workspaceKey, resolvedCwd);
+
+    let resolvedDoc: WorkflowDoc | null = params.doc ?? null;
+    let resolvedFilePath: string | undefined = params.filePath
+      ? path.resolve(params.filePath)
+      : undefined;
+
+    if (!resolvedDoc && resolvedFilePath) {
+      try {
+        resolvedDoc = loadWorkflowFile(resolvedFilePath).doc;
+      } catch (err) {
+        return {
+          ok: false,
+          autoScheduleEnabled,
+          message: `Failed to load workflow file: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (!resolvedDoc) {
+      const discovered = discoverTriggers(resolvedCwd);
+      const firstPath =
+        discovered.schedules[0]?.filePath ?? discovered.webhooks[0]?.filePath;
+      if (firstPath) {
+        try {
+          resolvedFilePath = path.resolve(firstPath);
+          resolvedDoc = loadWorkflowFile(resolvedFilePath).doc;
+        } catch (err) {
+          return {
+            ok: false,
+            autoScheduleEnabled,
+            message: `Failed to load triggered workflow: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+    }
+
+    if (!resolvedDoc || !Array.isArray(resolvedDoc.steps) || resolvedDoc.steps.length === 0) {
+      return {
+        ok: false,
+        autoScheduleEnabled,
+        message: "No workflow document with steps was found for test trigger.",
+      };
+    }
+
+    const triggerStep =
+      resolvedDoc.steps.find(
+        (s) => s.trigger?.type === "schedule" || s.trigger?.type === "webhook",
+      ) ?? resolvedDoc.steps[0];
+    const triggerKind: "schedule" | "webhook" =
+      triggerStep?.trigger?.type === "webhook" ? "webhook" : "schedule";
+    const firedAt = new Date().toISOString();
+    const syntheticPayload: Record<string, unknown> = {
+      trigger: triggerKind,
+      test: true,
+      firedAt,
+      ...(triggerStep?.trigger?.cron ? { cron: triggerStep.trigger.cron } : {}),
+      ...(triggerStep?.trigger?.path ? { path: triggerStep.trigger.path } : {}),
+      ...(triggerStep?.trigger?.event ? { event: triggerStep.trigger.event } : {}),
+    };
+    const mode: RunMode = params.mode ?? "dry-run";
+
+    const started = this.startRun({
+      paseo: params.paseo,
+      workspaceKey: params.workspaceKey,
+      workspaceId: params.workspaceId,
+      cwd: resolvedCwd,
+      filePath: resolvedFilePath,
+      doc: resolvedDoc,
+      mode,
+      provider: params.provider,
+      startStepId: triggerStep?.id,
+      triggerPayload: syntheticPayload,
+    });
+
+    return {
+      ok: true,
+      autoScheduleEnabled,
+      runId: started.runId,
+      message: `Test ${triggerKind} trigger fired (${mode}) at ${firedAt}.`,
+    };
   }
 
   getSnapshot(workspaceKey: string): RunSnapshot | null {
@@ -2039,15 +2197,26 @@ export class WorkflowRunnerManager {
       if (ts < cutoff) this.cronFiredBuckets.delete(k);
     }
 
-    for (const [workspaceKey, ws] of this.trackedWorkspaces.entries()) {
+    // Prefer entries with an explicit workspaceId so duplicate cwd registrations don't double-fire.
+    const orderedWorkspaces = Array.from(this.trackedWorkspaces.entries()).sort((a, b) => {
+      const aHasId = a[1].workspaceId ? 1 : 0;
+      const bHasId = b[1].workspaceId ? 1 : 0;
+      return bHasId - aHasId;
+    });
+    const processedCwds = new Set<string>();
+
+    for (const [workspaceKey, ws] of orderedWorkspaces) {
       if (!ws.paseo) continue;
+      if (processedCwds.has(ws.cwd)) continue;
+      processedCwds.add(ws.cwd);
+      if (!this.isAutoScheduleEnabled(workspaceKey, ws.cwd)) continue;
       const existing = this.controllers.get(workspaceKey);
       if (existing && existing.isRunning()) continue;
 
       const { schedules } = discoverTriggers(ws.cwd);
       for (const sched of schedules) {
         if (!matchesCron(sched.cron, now, sched.timezone ?? null)) continue;
-        const dedupKey = `${workspaceKey}:${sched.workflowId}:${sched.stepId}:${minuteBucket}`;
+        const dedupKey = `${ws.cwd}:${sched.workflowId}:${sched.stepId}:${minuteBucket}`;
         if (this.cronFiredBuckets.has(dedupKey)) continue;
         this.cronFiredBuckets.set(dedupKey, Date.now());
 
@@ -2062,6 +2231,12 @@ export class WorkflowRunnerManager {
             doc: loaded.doc,
             mode: "live",
             startStepId: sched.stepId,
+            triggerPayload: {
+              trigger: "schedule",
+              test: false,
+              firedAt: now.toISOString(),
+              cron: sched.cron,
+            },
           });
         } catch {
           // ignore broken scheduled yaml
@@ -2081,5 +2256,6 @@ export class WorkflowRunnerManager {
     this.controllers.clear();
     this.subscribers.clear();
     this.trackedWorkspaces.clear();
+    this.autoScheduleEnabledByWorkspace.clear();
   }
 }

@@ -460,10 +460,34 @@ export const workflowTriggersRpc = defineRpc({
   name: "workflow.triggers",
   input: z.object({
     cwd: z.string().optional(),
+    workspaceKey: z.string().optional(),
+    workspaceId: z.string().optional(),
   }),
   output: z.object({
     schedules: z.array(ScheduleTriggerInfoSchema),
     webhooks: z.array(WebhookTriggerInfoSchema),
+    autoScheduleEnabled: z.boolean().optional(),
+  }),
+});
+
+export const workflowTriggerActionRpc = defineRpc({
+  name: "workflow.trigger-action",
+  input: z.object({
+    workspaceKey: z.string(),
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    filePath: z.string().optional(),
+    action: z.enum(["toggle-schedule", "test-trigger"]),
+    enabled: z.boolean().optional(),
+    mode: RunModeSchema.optional(),
+    provider: z.string().optional(),
+    doc: WorkflowDocSchema.optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    autoScheduleEnabled: z.boolean(),
+    runId: z.string().optional(),
+    message: z.string().optional(),
   }),
 });
 

@@ -1266,11 +1266,14 @@
             <div id="runner-controls" class="flex items-center gap-1.5">
               <div role="group" aria-label="Execution Mode" class="st-seg text-[11px]">
                 <button type="button" data-run-mode="dry-run" class="run-mode-btn st-seg-btn is-active px-2 py-1" title="Simulate steps &amp; check inputs without running shell commands">Dry Run</button>
-                <button type="button" data-run-mode="live" class="run-mode-btn st-seg-btn px-2 py-1" title="Execute real shell verification commands on local server">Live</button>
+                <button type="button" data-run-mode="live" class="run-mode-btn st-seg-btn px-2 py-1" title="Execute live workflow via local workflow-runner backend (SSE)">Live</button>
               </div>
               <button id="btn-run-workflow" type="button" class="ob-run-btn ob-run-btn--primary !w-auto !h-[28px] px-3 text-[11.5px] shrink-0" title="Run the entire workflow from start to finish">
                 <span>Run workflow</span>
                 <svg class="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M5 3.5L12.5 8L5 12.5V3.5Z"/></svg>
+              </button>
+              <button id="btn-resume-workflow" type="button" class="hidden st-btn px-2.5 h-[28px] text-[11.5px] font-medium shrink-0" style="background-color: var(--action-soft); color: var(--action); border-color: var(--action);" title="Resume workflow from last saved checkpoint">
+                <span>↻ Resume</span>
               </button>
               <button id="btn-reset-run" type="button" title="Reset run status and logs" aria-label="Reset run" class="st-btn st-btn--subtle px-2 py-1 text-[11.5px]">↺</button>
               <button id="btn-toggle-run-logs" type="button" title="Toggle execution log drawer" class="st-btn st-btn--subtle flex items-center gap-1 px-2.5 py-1 text-[11.5px]">
@@ -1875,6 +1878,11 @@ steps:
       runState: {
         status: 'idle', // idle | running | paused | done
         mode: 'dry-run', // dry-run | live
+        runId: null,
+        serverRunId: null,
+        serverSubRunIds: new Set(),
+        liveEventSource: null,
+        resumableCheckpoint: null,
         stepStatus: new Map(), // stepId -> idle | running | passed | waiting_human | failed | escalated
         stepResults: new Map(), // stepId -> response object
         stepOutputs: new Map(), // stepId -> { byName, byStem }
@@ -9172,6 +9180,7 @@ steps:
 
       renderVisualBuilder();
       renderActiveDiagram();
+      maybeCheckWorkflowCheckpoint(false);
     }
 
     function loadPreset(presetKey) {
@@ -9182,6 +9191,7 @@ steps:
       state.customModelSteps.clear();
       state.promptSnapshots.clear();
       processYAML();
+      maybeCheckWorkflowCheckpoint(true);
       if (state.targetRuntime !== 'portable' && state.currentWorkflow) {
         const changed = syncWorkflowStepsToRuntime(state.currentWorkflow, getActiveRuntimeProfile());
         if (changed > 0) syncBuilderToYAML(true);
@@ -12372,6 +12382,203 @@ steps:
       });
     }
 
+    // -------------------------------------------------------------------------
+    // Checkpoint Persistence & Resume Helpers (HTTP /api/checkpoint + file:// localStorage)
+    // -------------------------------------------------------------------------
+    let lastCheckpointProbeKey = '';
+    let checkpointProbeSeq = 0;
+
+    function getActiveWorkflowId() {
+      return String(state.currentWorkflow?.metadata?.id || '').trim() || 'untitled';
+    }
+
+    function getActiveWorkingDir() {
+      return String(state.currentWorkflow?.workspace?.dir || state.currentWorkflow?.workspace?.workingDir || '').trim();
+    }
+
+    function getCheckpointStorageKey(wfId) {
+      return `awf_checkpoint_${String(wfId || 'untitled').replace(/^local:/, '').trim()}`;
+    }
+
+    function normalizeCheckpointWfId(id) {
+      return String(id || '').replace(/^local:/, '').trim();
+    }
+
+    function isCheckpointResumable(cp, doc) {
+      if (!cp || typeof cp !== 'object') return false;
+      const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+      if (steps.length === 0) return false;
+      const docWfId = normalizeCheckpointWfId(doc?.metadata?.id || '');
+      const cpWfId = normalizeCheckpointWfId(cp.workflowId || '');
+      if (docWfId && cpWfId && docWfId !== cpWfId) return false;
+      if (cp.status !== 'running' && cp.status !== 'paused') return false;
+      const stepIds = new Set(steps.map((s) => s.id));
+      const doneList = (Array.isArray(cp.completedSteps) ? cp.completedSteps : []).filter((id) => stepIds.has(id));
+      if (doneList.length === 0) return false;
+      const doneSet = new Set(doneList);
+      return steps.some((s) => !doneSet.has(s.id));
+    }
+
+    function buildCurrentCheckpoint(statusOverride = null) {
+      const wfId = getActiveWorkflowId();
+      const st =
+        statusOverride ||
+        (state.runState.status === 'done'
+          ? 'completed'
+          : state.runState.status === 'paused'
+          ? 'paused'
+          : state.runState.status === 'running'
+          ? 'running'
+          : 'idle');
+      return {
+        workflowId: wfId,
+        filePath: null,
+        runId: state.runState.serverRunId || state.runState.runId || `studio_${Date.now()}`,
+        mode: state.runState.mode === 'live' ? 'live' : 'dry-run',
+        status: st,
+        completedSteps: Array.from(state.runState.completedSteps || []),
+        stepStatus: Object.fromEntries(state.runState.stepStatus.entries()),
+        retryCounts: Object.fromEntries(state.runState.retryCounts.entries()),
+        stepRunCounts: Object.fromEntries(state.runState.stepExecCounts.entries()),
+        varValues: { ...(state.runState.varValues || {}) },
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    function persistCheckpoint(statusOverride = null) {
+      if (!state.currentWorkflow) return;
+      const cp = buildCurrentCheckpoint(statusOverride);
+      try {
+        window.localStorage.setItem(getCheckpointStorageKey(cp.workflowId), JSON.stringify(cp));
+      } catch (_) {}
+      if (window.location.protocol !== 'file:') {
+        fetch('./api/checkpoint', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...cp, dir: getActiveWorkingDir() }),
+        }).catch(() => {});
+      }
+      if (cp.status === 'completed' || cp.status === 'idle' || cp.status === 'failed') {
+        state.runState.resumableCheckpoint = null;
+      } else if (state.runState.status !== 'running' && state.runState.status !== 'paused') {
+        state.runState.resumableCheckpoint = isCheckpointResumable(cp, state.currentWorkflow) ? cp : null;
+      }
+      updateResumeWorkflowButton();
+    }
+
+    function clearStoredCheckpoint() {
+      const wfId = getActiveWorkflowId();
+      state.runState.resumableCheckpoint = null;
+      try {
+        window.localStorage.removeItem(getCheckpointStorageKey(wfId));
+      } catch (_) {}
+      if (window.location.protocol !== 'file:') {
+        fetch('./api/checkpoint', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workflowId: wfId,
+            filePath: null,
+            runId: '',
+            mode: state.runState.mode === 'live' ? 'live' : 'dry-run',
+            status: 'idle',
+            completedSteps: [],
+            stepStatus: {},
+            retryCounts: {},
+            stepRunCounts: {},
+            varValues: {},
+            updatedAt: new Date().toISOString(),
+            dir: getActiveWorkingDir(),
+          }),
+        }).catch(() => {});
+      }
+      updateResumeWorkflowButton();
+    }
+
+    function readLocalStorageCheckpoint(wfId) {
+      try {
+        const raw = window.localStorage.getItem(getCheckpointStorageKey(wfId));
+        if (!raw) return null;
+        return JSON.parse(raw);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function checkResumableCheckpoint() {
+      const doc = state.currentWorkflow;
+      if (!doc || !Array.isArray(doc.steps) || doc.steps.length === 0) {
+        state.runState.resumableCheckpoint = null;
+        updateResumeWorkflowButton();
+        return null;
+      }
+      const reqSeq = ++checkpointProbeSeq;
+      const wfId = getActiveWorkflowId();
+      const dir = getActiveWorkingDir();
+      let cp = null;
+
+      if (window.location.protocol !== 'file:') {
+        try {
+          const qs = new URLSearchParams({ workflowId: wfId });
+          if (dir) qs.set('dir', dir);
+          const res = await fetch(`./api/checkpoint?${qs.toString()}`, { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.checkpoint && typeof data.checkpoint === 'object') {
+              cp = data.checkpoint;
+            }
+          }
+        } catch (_) {
+          // Static host fallback handled below
+        }
+      }
+      if (!cp) {
+        cp = readLocalStorageCheckpoint(wfId);
+      }
+
+      if (reqSeq !== checkpointProbeSeq) return null;
+      state.runState.resumableCheckpoint = isCheckpointResumable(cp, state.currentWorkflow) ? cp : null;
+      updateResumeWorkflowButton();
+      return state.runState.resumableCheckpoint;
+    }
+
+    function maybeCheckWorkflowCheckpoint(force = false) {
+      const wfId = getActiveWorkflowId();
+      const dir = getActiveWorkingDir();
+      const probeKey = `${wfId}::${dir}`;
+      if (!force && probeKey === lastCheckpointProbeKey) return;
+      lastCheckpointProbeKey = probeKey;
+      state.runState.resumableCheckpoint = null;
+      updateResumeWorkflowButton();
+      checkResumableCheckpoint();
+    }
+
+    function syncRunVarsInputValues() {
+      const wrap = document.getElementById('run-vars-inputs');
+      if (!wrap) return;
+      wrap.querySelectorAll('input[data-run-var]').forEach((inp) => {
+        const key = inp.dataset.runVar;
+        if (key && state.runState.varValues[key] !== undefined) {
+          inp.value = String(state.runState.varValues[key]);
+        }
+      });
+    }
+
+    function updateResumeWorkflowButton() {
+      const btn = document.getElementById('btn-resume-workflow');
+      if (!btn) return;
+      const isActive = state.runState.status === 'running' || state.runState.status === 'paused';
+      const cp = state.runState.resumableCheckpoint;
+      const canResume = !isActive && isCheckpointResumable(cp, state.currentWorkflow);
+      btn.classList.toggle('hidden', !canResume);
+      if (canResume) {
+        const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
+        const stepIds = new Set(steps.map((s) => s.id));
+        const doneCount = (Array.isArray(cp.completedSteps) ? cp.completedSteps : []).filter((id) => stepIds.has(id)).length;
+        btn.title = `Resume workflow from checkpoint (${doneCount}/${steps.length} steps completed)`;
+      }
+    }
+
     function updateRunWorkflowButton() {
       const btn = document.getElementById('btn-run-workflow');
       if (!btn) return;
@@ -12385,6 +12592,7 @@ steps:
         btn.classList.remove('ob-run-btn--failed');
         btn.classList.add('ob-run-btn--primary');
       }
+      updateResumeWorkflowButton();
     }
 
     function refreshFlowCardsStatus() {
@@ -12398,8 +12606,24 @@ steps:
       renderRunLogs();
     }
 
+    function closeLiveRunEventSource() {
+      if (state.runState.liveEventSource) {
+        try {
+          state.runState.liveEventSource.close();
+        } catch (_) {}
+        state.runState.liveEventSource = null;
+      }
+    }
+
     function resetWorkflowRun(silent = false) {
       state.runState.abortRequested = true;
+      closeLiveRunEventSource();
+      if (state.runState.serverRunId && window.location.protocol !== 'file:') {
+        fetch(`./api/runs/${encodeURIComponent(state.runState.serverRunId)}/abort`, { method: 'POST' }).catch(() => {});
+      }
+      state.runState.serverRunId = null;
+      state.runState.serverSubRunIds.clear();
+      state.runState.runId = null;
       for (const entry of state.runState.pendingHumans.values()) {
         if (entry?.resolve) entry.resolve({ outcome: 'abort' });
       }
@@ -12421,6 +12645,9 @@ steps:
       state.runState.humanComments.clear();
       state.runState.logs = [];
       state.runState.abortRequested = false;
+      if (!silent) {
+        clearStoredCheckpoint();
+      }
       refreshFlowCardsStatus();
       if (!silent) showToast('Run state reset');
     }
@@ -12430,7 +12657,7 @@ steps:
         step,
         workflowMeta: state.currentWorkflow?.metadata || {},
         workspace: state.currentWorkflow?.workspace || {},
-        workingDir: state.currentWorkflow?.workspace?.workingDir || '',
+        workingDir: getActiveWorkingDir(),
         runtimeId: state.targetRuntime || 'claude-code',
         mode: state.runState.mode,
         variables: state.runState.varValues || {},
@@ -12729,7 +12956,8 @@ steps:
       );
 
       if (window.location.protocol !== 'file:') {
-        const activeRunId = state.runState.externalRunId || 'studio';
+        const activeRunId =
+          pendingEntry?.serverRunId || state.runState.serverRunId || state.runState.externalRunId || 'studio';
         fetch(`./api/runs/${encodeURIComponent(activeRunId)}/decision`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -12745,14 +12973,19 @@ steps:
 
       if (pendingEntry) {
         const resolver = pendingEntry.resolve;
+        const isServerGate = Boolean(pendingEntry.serverRunId && !resolver);
         state.runState.pendingHumans.delete(stepId);
         const stillPaused = state.runState.pendingHumans.size > 0 || state.runState.pendingEscalations.size > 0;
         state.runState.status = stillPaused ? 'paused' : 'running';
         refreshFlowCardsStatus();
-        resolver({ outcome: passed ? 'passed' : 'failed', gateId, decision, comment });
+        if (typeof resolver === 'function') {
+          resolver({ outcome: passed ? 'passed' : 'failed', gateId, decision, comment });
+        } else if (isServerGate) {
+          persistCheckpoint(stillPaused ? 'paused' : 'running');
+        }
       } else {
         const stillPaused = state.runState.pendingHumans.size > 0 || state.runState.pendingEscalations.size > 0;
-        state.runState.status = stillPaused ? 'paused' : 'done';
+        state.runState.status = stillPaused ? 'paused' : state.runState.serverRunId ? 'running' : 'done';
         refreshFlowCardsStatus();
       }
     }
@@ -12825,9 +13058,330 @@ steps:
       });
     }
 
-    async function runFullWorkflow() {
+    function restoreRunStateFromCheckpoint(cp, steps) {
+      const stepIds = new Set(steps.map((s) => s.id));
+      state.runState.stepStatus.clear();
+      state.runState.stepResults.clear();
+      state.runState.stepOutputs.clear();
+      state.runState.stepContext.clear();
+      state.runState.stepExecCounts.clear();
+      state.runState.retryCounts.clear();
+      state.runState.pendingRetries.clear();
+      state.runState.completedSteps.clear();
+      state.runState.startedSteps.clear();
+      state.runState.humanComments.clear();
+      state.runState.pendingHumans.clear();
+      state.runState.pendingEscalations.clear();
+      state.runState.logs = [];
+
+      const mergedVars = {
+        ...(cp?.varValues && typeof cp.varValues === 'object' ? cp.varValues : {}),
+        ...(state.runState.varValues || {}),
+      };
+      state.runState.varValues = mergedVars;
+      renderRunVarsBar();
+      syncRunVarsInputValues();
+
+      const doneList = (Array.isArray(cp?.completedSteps) ? cp.completedSteps : []).filter((id) => stepIds.has(id));
+      doneList.forEach((id) => {
+        state.runState.completedSteps.add(id);
+        state.runState.startedSteps.add(id);
+        state.runState.stepStatus.set(id, 'passed');
+      });
+
+      if (cp?.stepStatus && typeof cp.stepStatus === 'object') {
+        for (const [sid, st] of Object.entries(cp.stepStatus)) {
+          if (!stepIds.has(sid)) continue;
+          if (state.runState.completedSteps.has(sid) || st === 'passed') {
+            state.runState.stepStatus.set(sid, 'passed');
+          } else if (st === 'failed') {
+            state.runState.stepStatus.set(sid, 'failed');
+          }
+        }
+      }
+
+      if (cp?.retryCounts && typeof cp.retryCounts === 'object') {
+        for (const [k, v] of Object.entries(cp.retryCounts)) {
+          state.runState.retryCounts.set(k, Number(v) || 0);
+        }
+      }
+      if (cp?.stepRunCounts && typeof cp.stepRunCounts === 'object') {
+        for (const [k, v] of Object.entries(cp.stepRunCounts)) {
+          state.runState.stepExecCounts.set(k, Number(v) || 0);
+        }
+      }
+    }
+
+    async function runLiveWorkflowOnServer({ resume = false, checkpoint = null } = {}) {
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
+      if (steps.length === 0) {
+        showToast('No steps to run', true);
+        return;
+      }
+      const stepIds = new Set(steps.map((s) => s.id));
+      const wfId = getActiveWorkflowId();
+      const wfName = state.currentWorkflow?.metadata?.name || wfId;
+      const workingDir = getActiveWorkingDir();
+
+      closeLiveRunEventSource();
+      state.runState.resumableCheckpoint = null;
+      if (resume && checkpoint) {
+        restoreRunStateFromCheckpoint(checkpoint, steps);
+      } else {
+        resetWorkflowRun(true);
+      }
+
+      openRunLogDrawer(true);
+      state.runState.status = 'running';
+      state.runState.abortRequested = false;
+      state.runState.serverSubRunIds.clear();
+      refreshFlowCardsStatus();
+
+      let data;
+      try {
+        const res = await fetch('./api/workflows/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            doc: state.currentWorkflow,
+            workflowId: wfId,
+            mode: 'live',
+            variables: state.runState.varValues || {},
+            runtimeId: state.targetRuntime || 'portable',
+            workingDir,
+            resume: Boolean(resume),
+            checkpoint: resume ? checkpoint : null,
+          }),
+        });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false || !data.runId) {
+          throw new Error(data.error || `Server returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        state.runState.status = 'idle';
+        state.runState.serverRunId = null;
+        appendRunLog('error', '', `[Live Backend] Failed to start server run: ${err.message}`);
+        refreshFlowCardsStatus();
+        showToast(`Live server unavailable: ${err.message}`, true);
+        return;
+      }
+
+      const rootRunId = data.runId;
+      state.runState.serverRunId = rootRunId;
+      state.runState.runId = rootRunId;
+      state.runState.externalRunId = rootRunId;
+      appendRunLog(
+        'info',
+        '',
+        `=== ${resume ? 'Resuming' : 'Starting'} live workflow "${wfName}" on workflow-runner backend (runId=${rootRunId}${resume ? `, ${state.runState.completedSteps.size}/${steps.length} done` : ''}) ===`
+      );
+      persistCheckpoint('running');
+      refreshFlowCardsStatus();
+
+      if (typeof EventSource === 'undefined') {
+        appendRunLog('warn', '', 'Browser does not support EventSource; live status updates unavailable.');
+        return;
+      }
+
+      const seenSeqByRun = new Map();
+      const es = new EventSource(`./api/events?runId=${encodeURIComponent(rootRunId)}`);
+      state.runState.liveEventSource = es;
+
+      const handleServerEvent = (raw) => {
+        if (state.runState.serverRunId !== rootRunId) return;
+        let ev;
+        try {
+          ev = JSON.parse(raw);
+        } catch (_) {
+          return;
+        }
+        if (!ev || !SPEC_VERSION_PATTERN.test(String(ev.protocolVersion ?? ''))) return;
+
+        const evRunId = String(ev.runId || rootRunId);
+        if (evRunId !== rootRunId) {
+          state.runState.serverSubRunIds.add(evRunId);
+        }
+        let seenSet = seenSeqByRun.get(evRunId);
+        if (!seenSet) {
+          seenSet = new Set();
+          seenSeqByRun.set(evRunId, seenSet);
+        }
+        if (typeof ev.seq === 'number') {
+          if (seenSet.has(ev.seq)) return;
+          seenSet.add(ev.seq);
+        }
+
+        const isRootEvent = evRunId === rootRunId;
+        const sid = ev.stepId || '';
+        const isKnownStep = Boolean(sid && stepIds.has(sid));
+        const p = ev.payload || {};
+        const subPrefix = isRootEvent ? '' : `[sub:${ev.workflowId || evRunId}] `;
+
+        if (ev.type === 'run.started') {
+          state.runState.status = 'running';
+          appendRunLog('info', '', `${subPrefix}[Live] Started (mode=${p.mode || 'live'}, entry=${p.entryStep || '?'})`);
+        } else if (ev.type === 'step.started' && sid) {
+          state.runState.status = 'running';
+          if (isRootEvent && isKnownStep) {
+            state.runState.startedSteps.add(sid);
+            state.runState.stepStatus.set(sid, 'running');
+            state.runState.stepExecCounts.set(sid, (state.runState.stepExecCounts.get(sid) || 0) + 1);
+            scrollCanvasToStep(sid);
+          }
+          appendRunLog(
+            'info',
+            isRootEvent ? sid : '',
+            `${subPrefix}[Live] Step "${sid}" started (${p.agent || 'agent'}${p.model ? ` · ${p.model}` : ''}${p.effort ? ` · ${p.effort}` : ''})`
+          );
+          if (isRootEvent) persistCheckpoint('running');
+        } else if (ev.type === 'step.log') {
+          appendRunLog(p.level || 'info', isRootEvent ? sid : '', `${subPrefix}${p.message || ''}`);
+        } else if (ev.type === 'gate.checked') {
+          appendRunLog(
+            p.ok ? 'ok' : 'error',
+            isRootEvent ? sid : '',
+            `${subPrefix}[Gate ${p.gateId || p.gateType || 'check'}] ${p.ok ? 'PASS' : 'FAIL'}${p.exitCode != null ? ` (exit ${p.exitCode})` : ''}${p.message ? ` — ${p.message}` : ''}`
+          );
+        } else if (ev.type === 'gate.waiting_human' && sid) {
+          const gateId = p.gateId || `${sid}_approval`;
+          const message = p.message || 'Approve this step output?';
+          state.runState.status = 'paused';
+          if (isRootEvent && isKnownStep) {
+            state.runState.stepStatus.set(sid, 'waiting_human');
+            scrollCanvasToStep(sid);
+          }
+          state.runState.pendingHumans.set(sid, {
+            stepId: sid,
+            gateId,
+            message,
+            serverRunId: evRunId,
+            resolve: null,
+          });
+          appendRunLog('warn', isRootEvent ? sid : '', `${subPrefix}⏸ Waiting for Human Approval (${gateId}): ${message}`);
+          if (isRootEvent) persistCheckpoint('paused');
+          showToast(`"${sid}" waiting for Human Approval`);
+        } else if (ev.type === 'gate.human_resolved' && sid) {
+          state.runState.pendingHumans.delete(sid);
+          const stillPaused = state.runState.pendingHumans.size > 0 || state.runState.pendingEscalations.size > 0;
+          state.runState.status = stillPaused ? 'paused' : 'running';
+          appendRunLog(
+            p.decision === 'approve' ? 'ok' : 'error',
+            isRootEvent ? sid : '',
+            `${subPrefix}[Human] ${p.gateId || sid} → ${p.decision === 'approve' ? 'APPROVED' : 'REJECTED'}${p.comment ? ` ("${p.comment}")` : ''}`
+          );
+        } else if (ev.type === 'branch.forked') {
+          appendRunLog('info', isRootEvent ? sid : '', `${subPrefix}Forking parallel branches: ${(p.targets || []).join(', ')}`);
+        } else if (ev.type === 'branch.joined') {
+          appendRunLog(
+            'info',
+            isRootEvent ? sid : '',
+            `${subPrefix}Parallel join (${p.join || 'all'}) converged at "${sid}" from [${(p.branches || []).join(', ')}]`
+          );
+        } else if (ev.type === 'loop.retrying') {
+          if (isRootEvent && p.from && p.to) {
+            state.runState.retryCounts.set(`${p.from}->${p.to}`, Number(p.attempt) || 1);
+          }
+          appendRunLog(
+            'warn',
+            isRootEvent ? sid : '',
+            `${subPrefix}Retry ${p.attempt || 1}${p.max ? `/${p.max}` : ''} → ${p.to || ''}`
+          );
+          if (isRootEvent) persistCheckpoint('running');
+        } else if (ev.type === 'loop.exhausted') {
+          appendRunLog(
+            'error',
+            isRootEvent ? sid : '',
+            `${subPrefix}${p.message || `Loop exhausted on "${sid}" → ${p.terminal || 'ABORT'}`}`
+          );
+        } else if (ev.type === 'step.passed' && sid) {
+          if (isRootEvent && isKnownStep) {
+            state.runState.stepStatus.set(sid, 'passed');
+            state.runState.completedSteps.add(sid);
+            state.runState.pendingHumans.delete(sid);
+          }
+          appendRunLog('ok', isRootEvent ? sid : '', `${subPrefix}Step "${sid}" passed${p.durationMs ? ` (${p.durationMs}ms)` : ''}`);
+          if (isRootEvent) persistCheckpoint('running');
+        } else if (ev.type === 'step.failed' && sid) {
+          if (isRootEvent && isKnownStep) {
+            state.runState.stepStatus.set(sid, 'failed');
+            state.runState.pendingHumans.delete(sid);
+          }
+          appendRunLog(
+            'error',
+            isRootEvent ? sid : '',
+            `${subPrefix}Step "${sid}" failed${p.message ? `: ${p.message}` : ''}`
+          );
+          if (isRootEvent) persistCheckpoint('running');
+        } else if (ev.type === 'run.completed' || ev.type === 'run.failed' || ev.type === 'run.aborted') {
+          if (!isRootEvent) {
+            appendRunLog(
+              ev.type === 'run.completed' ? 'ok' : 'error',
+              '',
+              `${subPrefix}Sub-workflow ${ev.type.replace('run.', '')}`
+            );
+          } else {
+            closeLiveRunEventSource();
+            state.runState.serverRunId = null;
+            state.runState.serverSubRunIds.clear();
+            state.runState.pendingHumans.clear();
+            state.runState.pendingEscalations.clear();
+            state.runState.status = 'done';
+            const ok = ev.type === 'run.completed';
+            const endLabel = p.terminal || (ok ? 'END' : ev.type === 'run.aborted' ? 'ABORT' : 'FAILED');
+            appendRunLog(
+              ok ? 'ok' : 'error',
+              '',
+              `=== Live workflow finished (${endLabel})${p.durationMs ? ` in ${p.durationMs}ms` : ''}${p.message ? `: ${p.message}` : ''} ===`
+            );
+            persistCheckpoint(ok ? 'completed' : state.runState.completedSteps.size > 0 ? 'paused' : 'failed');
+            if (state.triggers.available && state.triggers.open) probeLiveTriggers();
+            showToast(`Workflow finished (${endLabel})`, !ok);
+          }
+        }
+        refreshFlowCardsStatus();
+      };
+
+      [
+        'run.started', 'run.completed', 'run.failed', 'run.aborted',
+        'step.started', 'step.log', 'step.passed', 'step.failed',
+        'branch.forked', 'branch.joined', 'gate.checked', 'gate.waiting_human',
+        'gate.human_resolved', 'loop.retrying', 'loop.exhausted',
+      ].forEach((evType) => {
+        es.addEventListener(evType, (e) => handleServerEvent(e.data));
+      });
+
+      es.onerror = () => {
+        if (state.runState.serverRunId !== rootRunId) {
+          es.close();
+          return;
+        }
+        if (es.readyState === EventSource.CLOSED) {
+          closeLiveRunEventSource();
+        }
+      };
+    }
+
+    async function resumeWorkflowFromCheckpoint() {
+      if (state.runState.status === 'running' || state.runState.status === 'paused') return;
+      const cp = state.runState.resumableCheckpoint || (await checkResumableCheckpoint());
+      if (!cp || !isCheckpointResumable(cp, state.currentWorkflow)) {
+        showToast('No resumable checkpoint found for this workflow', true);
+        updateResumeWorkflowButton();
+        return;
+      }
+      await runFullWorkflow({ resume: true, checkpoint: cp });
+    }
+
+    async function runFullWorkflow({ resume = false, checkpoint = null } = {}) {
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
         state.runState.abortRequested = true;
+        const activeServerRunId = state.runState.serverRunId;
+        closeLiveRunEventSource();
+        state.runState.serverRunId = null;
+        state.runState.serverSubRunIds.clear();
+        if (activeServerRunId && window.location.protocol !== 'file:') {
+          fetch(`./api/runs/${encodeURIComponent(activeServerRunId)}/abort`, { method: 'POST' }).catch(() => {});
+        }
         for (const entry of state.runState.pendingHumans.values()) {
           if (entry?.resolve) entry.resolve({ outcome: 'abort' });
         }
@@ -12838,7 +13392,14 @@ steps:
         state.runState.pendingEscalations.clear();
         state.runState.status = 'idle';
         appendRunLog('warn', '', 'Workflow run stopped by user.');
+        persistCheckpoint(state.runState.completedSteps.size > 0 ? 'paused' : 'idle');
         refreshFlowCardsStatus();
+        return;
+      }
+
+      // Live mode over HTTP: delegate full execution to server workflow-runner.mjs + SSE
+      if (state.runState.mode === 'live' && window.location.protocol !== 'file:') {
+        await runLiveWorkflowOnServer({ resume, checkpoint });
         return;
       }
 
@@ -12849,20 +13410,47 @@ steps:
       }
       const stepMap = new Map(steps.map((s) => [s.id, s]));
 
-      resetWorkflowRun(true);
+      state.runState.resumableCheckpoint = null;
+      if (resume && checkpoint) {
+        restoreRunStateFromCheckpoint(checkpoint, steps);
+        state.runState.runId = checkpoint.runId || `studio_${Date.now()}`;
+      } else {
+        resetWorkflowRun(true);
+        state.runState.runId = `studio_${Date.now()}`;
+      }
+
       openRunLogDrawer(true);
       state.runState.status = 'running';
       state.runState.abortRequested = false;
-      appendRunLog('info', '', `=== Starting workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}) ===`);
+      appendRunLog(
+        'info',
+        '',
+        resume && checkpoint
+          ? `=== Resuming workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}, ${state.runState.completedSteps.size}/${steps.length} done) ===`
+          : `=== Starting workflow "${state.currentWorkflow?.metadata?.name || 'Workflow'}" (${state.runState.mode}) ===`
+      );
+      persistCheckpoint('running');
       refreshFlowCardsStatus();
 
       const graphResult = await executeWorkflowGraph(state.currentWorkflow, {
         startStepId: steps[0].id,
+        initialCompletedSteps: resume && checkpoint ? new Set(state.runState.completedSteps) : undefined,
+        initialRetryCounts: resume && checkpoint ? new Map(state.runState.retryCounts) : undefined,
+        initialStepRunCounts: resume && checkpoint ? new Map(state.runState.stepExecCounts) : undefined,
         isAborted: () => state.runState.abortRequested,
+
+        onResumeSkip: async (step) => {
+          state.runState.stepStatus.set(step.id, 'passed');
+          state.runState.completedSteps.add(step.id);
+          appendRunLog('info', step.id, `[Resume] Skipping already-completed step "${step.name || step.id}"`);
+          refreshFlowCardsStatus();
+          return null;
+        },
 
         onBoundsExceeded: async ({ step, max }) => {
           appendRunLog('error', step.id, `Step "${step.id}" exceeded step.bounds.max (${max}) → ABORT`);
           state.runState.stepStatus.set(step.id, 'failed');
+          persistCheckpoint('running');
           refreshFlowCardsStatus();
           return 'abort';
         },
@@ -12874,6 +13462,7 @@ steps:
             state.runState.pendingRetries.set(curId, retryContext);
           }
 
+          persistCheckpoint('running');
           let outcome = await runSingleStep(curId, { fromWorkflow: true });
           if (outcome === 'abort' || state.runState.abortRequested) {
             return { outcome: 'abort' };
@@ -12883,6 +13472,7 @@ steps:
           let humanDecision = null;
           let humanComment = '';
           if (outcome === 'waiting_human') {
+            persistCheckpoint('paused');
             const lastRes = state.runState.stepResults.get(curId);
             const hRes = await waitForHumanGate(curId, lastRes?.waitingHuman || lastRes?.humanGate || null);
             const resolvedOutcome = typeof hRes === 'object' ? hRes.outcome : hRes;
@@ -12900,6 +13490,7 @@ steps:
 
           if (outcome === 'passed') {
             state.runState.completedSteps.add(curId);
+            persistCheckpoint('running');
             return {
               outcome: 'passed',
               evalCtx,
@@ -12908,6 +13499,7 @@ steps:
             };
           }
 
+          persistCheckpoint('running');
           const failedGate = Array.isArray(lastResult?.gateResults)
             ? lastResult.gateResults.find((g) => g && g.ok === false)
             : null;
@@ -13033,6 +13625,7 @@ steps:
           appendRunLog('error', fromStep.id, exhReason);
 
           if (exhTarget === 'HUMAN_ESCALATION') {
+            persistCheckpoint('paused');
             const action = await waitForHumanEscalation(fromStep.id, {
               edgeLabel: failEdge.id || failEdge.goto,
               maxRetries: max ?? 0,
@@ -13071,8 +13664,11 @@ steps:
           '',
           `=== Workflow finished (${endState})${graphResult.reason ? `: ${graphResult.reason}` : ''} ===`
         );
+        persistCheckpoint(graphResult.ok ? 'completed' : 'failed');
         refreshFlowCardsStatus();
         showToast(`Workflow finished (${endState})`, !graphResult.ok);
+      } else {
+        persistCheckpoint(state.runState.completedSteps.size > 0 ? 'paused' : 'idle');
       }
     }
 
@@ -13085,10 +13681,15 @@ steps:
           b.classList.toggle('is-active', b.dataset.runMode === mode);
         });
         renderRunLogs();
-        showToast(mode === 'live' ? 'Live mode: shell gates run on local server' : 'Dry Run mode: safe simulation');
+        showToast(
+          mode === 'live'
+            ? 'Live mode: runs full workflow-runner backend via SSE'
+            : 'Dry Run mode: safe simulation'
+        );
       });
     });
     document.getElementById('btn-run-workflow')?.addEventListener('click', () => runFullWorkflow());
+    document.getElementById('btn-resume-workflow')?.addEventListener('click', () => resumeWorkflowFromCheckpoint());
     document.getElementById('btn-reset-run')?.addEventListener('click', () => resetWorkflowRun(false));
     document.getElementById('btn-toggle-run-logs')?.addEventListener('click', () => {
       const drawer = document.getElementById('run-log-drawer');
@@ -13347,8 +13948,14 @@ steps:
             return;
           }
           if (!ev || !SPEC_VERSION_PATTERN.test(String(ev.protocolVersion ?? ''))) return;
-          // Ignore self-emitted studio events when local runner is already driving UI
+          // Ignore self-emitted studio events or events handled by the dedicated live run EventSource
           if (ev.runId === 'studio' && state.runState.status === 'running') return;
+          if (
+            state.runState.serverRunId &&
+            (ev.runId === state.runState.serverRunId || state.runState.serverSubRunIds.has(ev.runId))
+          ) {
+            return;
+          }
           state.runState.externalRunId = ev.runId;
           const sid = ev.stepId || '';
           const p = ev.payload || {};
@@ -13369,10 +13976,25 @@ steps:
             openRunLogDrawer(true);
             state.runState.status = 'paused';
             state.runState.stepStatus.set(sid, 'waiting_human');
+            state.runState.pendingHumans.set(sid, {
+              stepId: sid,
+              gateId: p.gateId || `${sid}_approval`,
+              message: p.message || 'Approve this step output?',
+              serverRunId: ev.runId,
+              resolve: null,
+            });
             appendRunLog('warn', sid, `[SSE ${ev.runId}] Waiting for Human Approval: ${p.message || 'Approve?'}`);
             scrollCanvasToStep(sid);
+          } else if (ev.type === 'gate.human_resolved' && sid) {
+            state.runState.pendingHumans.delete(sid);
+            appendRunLog(
+              p.decision === 'approve' ? 'ok' : 'error',
+              sid,
+              `[SSE ${ev.runId}] Human decision: ${p.decision || 'approve'}${p.comment ? ` ("${p.comment}")` : ''}`
+            );
           } else if (ev.type === 'step.passed' && sid) {
             state.runState.stepStatus.set(sid, 'passed');
+            state.runState.completedSteps.add(sid);
             appendRunLog('ok', sid, `[SSE ${ev.runId}] Step passed${p.durationMs ? ` (${p.durationMs}ms)` : ''}`);
           } else if (ev.type === 'step.failed' && sid) {
             state.runState.stepStatus.set(sid, 'failed');
@@ -13380,6 +14002,7 @@ steps:
           } else if (ev.type === 'loop.retrying' && sid) {
             appendRunLog('warn', sid, `[SSE ${ev.runId}] Retry ${p.attempt || 1}/${p.max || '?'} → ${p.to || ''}`);
           } else if (ev.type === 'run.completed' || ev.type === 'run.failed' || ev.type === 'run.aborted') {
+            state.runState.pendingHumans.clear();
             state.runState.status = 'done';
             appendRunLog(ev.type === 'run.completed' ? 'ok' : 'error', '', `[SSE ${ev.runId}] ${ev.type}`);
             if (state.triggers.available && state.triggers.open) probeLiveTriggers();

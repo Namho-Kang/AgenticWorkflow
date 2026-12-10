@@ -37,11 +37,44 @@ import {
 } from "../shared/contracts";
 import { isTrueBypass } from "../shared/flow-layout";
 import type { WorkflowPanelParams } from "./canvas";
+import {
+  getWorkspaceSync,
+  subscribeWorkspaceSync,
+  updateWorkspaceSync,
+} from "./workspace-sync";
 
 const TERMINAL_TARGETS = ["END", "HUMAN_ESCALATION", "ABORT"] as const;
 const TRIGGER_TYPES = ["manual", "after_step", "webhook", "schedule"] as const;
 const GATE_TYPES = ["deterministic", "judge", "human"] as const;
 const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const FILENAME_EXT_PRESETS = [".md", ".json", ".yaml", ".txt", ".diff", ".pptx"] as const;
+
+function splitFilenameParts(rawName: string): { base: string; ext: string } {
+  const s = String(rawName || "");
+  const dotIdx = s.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < s.length - 1 && !s.slice(dotIdx).includes("}")) {
+    return { base: s.slice(0, dotIdx), ext: s.slice(dotIdx) };
+  }
+  return { base: s, ext: "" };
+}
+
+function joinFilenameParts(base: string, ext: string): string {
+  const cleanBase = String(base || "");
+  let cleanExt = String(ext || "").trim();
+  if (cleanExt && !cleanExt.startsWith(".")) {
+    cleanExt = `.${cleanExt}`;
+  }
+  return `${cleanBase}${cleanExt}`;
+}
+
+function appendVarToFilenameBase(base: string, varName: string): string {
+  const token = `{${varName}}`;
+  if (!base) return token;
+  if (base.endsWith("_") || base.endsWith("-") || base.endsWith("/")) {
+    return `${base}${token}`;
+  }
+  return `${base}_${token}`;
+}
 
 function slugifyId(raw: string): string {
   return (
@@ -287,8 +320,24 @@ export function WorkflowBuilderCore({
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
   const [modelPickerStepId, setModelPickerStepId] = useState<string | null>(null);
+  const [extPickerTarget, setExtPickerTarget] = useState<{
+    kind: "inputs" | "outputs";
+    stepIdx: number;
+    itemIdx: number;
+    currentExt: string;
+  } | null>(null);
+  const [customExtDraft, setCustomExtDraft] = useState("");
+  const [builderDraftRev, setBuilderDraftRev] = useState(0);
 
   const parseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRef = useRef<ScrollView | null>(null);
+  const stepYOffsetsRef = useRef<Map<string, number>>(new Map());
+  const docRef = useRef<WorkflowDoc | null>(null);
+  const pendingScrollStepIdRef = useRef<string | null>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCanvasSyncRevRef = useRef<number>(-1);
+
+  docRef.current = doc;
 
   useEffect(() => {
     if (fixedFilePath) setSelectedFilePath(fixedFilePath);
@@ -315,6 +364,8 @@ export function WorkflowBuilderCore({
   });
 
   const effectiveCwd = cwd || listQuery.data?.cwd;
+  const workspaceKey = workspaceId || effectiveCwd || "default";
+  const activeFilePath = fixedFilePath ?? selectedFilePath;
 
   useEffect(() => {
     if (externalYaml) return;
@@ -391,8 +442,68 @@ export function WorkflowBuilderCore({
   useEffect(() => {
     return () => {
       if (parseTimerRef.current) clearTimeout(parseTimerRef.current);
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
     };
   }, []);
+
+  // Publish live draft mutations to open split Canvas before Save
+  useEffect(() => {
+    if (builderDraftRev === 0 || !doc) return;
+    updateWorkspaceSync(workspaceKey, {
+      doc,
+      filePath: activeFilePath,
+      focusSource: "builder",
+    });
+  }, [builderDraftRev, doc, workspaceKey, activeFilePath]);
+
+  const scrollToStepInBuilder = useCallback((stepId: string) => {
+    const y = stepYOffsetsRef.current.get(stepId);
+    if (typeof y === "number") {
+      scrollRef.current?.scrollTo({ y: Math.max(0, y - 8), animated: true });
+      pendingScrollStepIdRef.current = null;
+      return true;
+    }
+    pendingScrollStepIdRef.current = stepId;
+    return false;
+  }, []);
+
+  // Subscribe to Canvas step clicks / running step focus -> auto-expand + scroll right to step
+  useEffect(() => {
+    const handleSync = (syncState: ReturnType<typeof getWorkspaceSync>) => {
+      if (syncState.revision === lastCanvasSyncRevRef.current) return;
+      if (syncState.focusSource !== "canvas" || !syncState.selectedStepId) return;
+      lastCanvasSyncRevRef.current = syncState.revision;
+
+      const targetId = syncState.selectedStepId;
+      const currentDoc = docRef.current;
+      if (currentDoc && !currentDoc.steps.some((s) => s.id === targetId)) return;
+
+      setExpandedSteps((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
+      if (modeTab !== "builder") {
+        pendingScrollStepIdRef.current = targetId;
+        return;
+      }
+
+      const scrolledNow = scrollToStepInBuilder(targetId);
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = setTimeout(() => {
+        const latestY = stepYOffsetsRef.current.get(targetId);
+        if (typeof latestY === "number") {
+          scrollRef.current?.scrollTo({ y: Math.max(0, latestY - 8), animated: true });
+          pendingScrollStepIdRef.current = null;
+        } else if (!scrolledNow) {
+          pendingScrollStepIdRef.current = targetId;
+        }
+      }, 80);
+    };
+
+    const initial = getWorkspaceSync(workspaceKey);
+    if (initial.focusSource === "canvas" && initial.selectedStepId) {
+      handleSync(initial);
+    }
+
+    return subscribeWorkspaceSync(workspaceKey, handleSync);
+  }, [workspaceKey, modeTab, scrollToStepInBuilder]);
 
   const updateDoc = useCallback((updater: (prev: WorkflowDoc) => WorkflowDoc) => {
     setDoc((prev) => {
@@ -401,6 +512,7 @@ export function WorkflowBuilderCore({
       setDirty(true);
       return next;
     });
+    setBuilderDraftRev((r) => r + 1);
   }, []);
 
   const updateStep = useCallback(
@@ -436,6 +548,7 @@ export function WorkflowBuilderCore({
             if (res.doc) {
               setDoc(res.doc);
               setYamlError(null);
+              setBuilderDraftRev((r) => r + 1);
             } else {
               setYamlError(res.error || "Invalid YAML");
             }
@@ -498,6 +611,7 @@ export function WorkflowBuilderCore({
       setServerDiagnostics(res.diagnostics ?? []);
       setYamlError(null);
       setDirty(false);
+      setBuilderDraftRev((r) => r + 1);
       toast.show("Workflow saved", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["agenticworkflow"] });
     },
@@ -512,6 +626,7 @@ export function WorkflowBuilderCore({
     lastLoadedPathRef.current = undefined;
     setDoc(starter);
     setDirty(true);
+    setBuilderDraftRev((r) => r + 1);
     setModeTab("builder");
     setExpandedSteps({ [starter.steps[0].id]: true });
     toast.show("Created new workflow draft", { variant: "info" });
@@ -650,6 +765,168 @@ export function WorkflowBuilderCore({
 
   const stepIds = (doc?.steps ?? []).map((s) => s.id);
   const allTargets = [...stepIds, ...TERMINAL_TARGETS];
+  const declaredVars = doc?.workspace?.variables ?? [];
+
+  const applyArtifactExt = useCallback(
+    (kind: "inputs" | "outputs", stepIdx: number, itemIdx: number, nextExt: string) => {
+      updateStep(stepIdx, (s) => {
+        if (kind === "inputs") {
+          return {
+            ...s,
+            inputs: (s.inputs ?? []).map((x, j) => {
+              if (j !== itemIdx) return x;
+              const parts = splitFilenameParts(x.name);
+              return { ...x, name: joinFilenameParts(parts.base, nextExt) };
+            }),
+          };
+        }
+        return {
+          ...s,
+          outputs: (s.outputs ?? []).map((x, j) => {
+            if (j !== itemIdx) return x;
+            const parts = splitFilenameParts(x.name);
+            return { ...x, name: joinFilenameParts(parts.base, nextExt) };
+          }),
+        };
+      });
+    },
+    [updateStep],
+  );
+
+  const renderSplitFilenameEditor = (
+    kind: "inputs" | "outputs",
+    stepIdx: number,
+    itemIdx: number,
+    rawName: string,
+    onChangeName: (nextName: string) => void,
+  ) => {
+    const parts = splitFilenameParts(rawName);
+    const missingExt = Boolean(parts.base.trim()) && !parts.ext;
+
+    return (
+      <View style={{ flex: 1, minWidth: 160, gap: 5 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <TextInput
+            value={parts.base}
+            onChangeText={(text) => {
+              if (!parts.ext) {
+                const autoExt = text.match(/^(.+?)(\.[a-zA-Z0-9]{1,8})$/);
+                if (autoExt && !autoExt[2].includes("}")) {
+                  onChangeName(joinFilenameParts(autoExt[1], autoExt[2]));
+                  return;
+                }
+              }
+              onChangeName(joinFilenameParts(text, parts.ext));
+            }}
+            autoCapitalize="none"
+            placeholder={kind === "inputs" ? "file_name" : "artifact_name"}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={{ ...inputStyle, flex: 1, minWidth: 96 }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Select file extension"
+            onPress={() => {
+              setCustomExtDraft(parts.ext);
+              setExtPickerTarget({
+                kind,
+                stepIdx,
+                itemIdx,
+                currentExt: parts.ext,
+              });
+            }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              paddingHorizontal: 8,
+              paddingVertical: compact ? 5 : 6,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: missingExt
+                ? theme.colors.statusDanger
+                : parts.ext
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+              minWidth: 62,
+              justifyContent: "space-between",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "700",
+                fontFamily: "monospace",
+                color: missingExt
+                  ? theme.colors.statusDanger
+                  : parts.ext
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted,
+              }}
+            >
+              {parts.ext || ".ext"}
+            </Text>
+            <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+
+        {declaredVars.length > 0 && (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+            <Text
+              style={{
+                fontSize: 10,
+                fontWeight: "600",
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              + var:
+            </Text>
+            {declaredVars.map((v) => {
+              const used = parts.base.includes(`{${v}}`);
+              return (
+                <Pressable
+                  key={`${kind}-${stepIdx}-${itemIdx}-var-${v}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Append variable ${v}`}
+                  onPress={() =>
+                    onChangeName(
+                      joinFilenameParts(appendVarToFilenameBase(parts.base, v), parts.ext),
+                    )
+                  }
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 99,
+                    backgroundColor: theme.colors.surface2,
+                    borderWidth: 1,
+                    borderColor: used ? theme.colors.accent : theme.colors.border,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "700",
+                      fontFamily: "monospace",
+                      color: used ? theme.colors.accent : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {`_{${v}}`}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+
+        {missingExt && (
+          <Text style={{ fontSize: 10, color: theme.colors.statusDanger }}>
+            Select a file extension (e.g. .md, .json, .yaml)
+          </Text>
+        )}
+      </View>
+    );
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -899,6 +1176,7 @@ export function WorkflowBuilderCore({
         </View>
       ) : (
         <ScrollView
+          ref={scrollRef}
           style={{ flex: 1 }}
           contentContainerStyle={{
             padding: compact ? 10 : 16,
@@ -1083,7 +1361,18 @@ export function WorkflowBuilderCore({
             const failEdges = asArray(step.transitions?.on_fail);
 
             return (
-              <View key={`${step.id}-${idx}`} style={{ gap: 6 }}>
+              <View
+                key={`${step.id}-${idx}`}
+                onLayout={(e) => {
+                  const y = e.nativeEvent.layout.y;
+                  stepYOffsetsRef.current.set(step.id, y);
+                  if (pendingScrollStepIdRef.current === step.id) {
+                    pendingScrollStepIdRef.current = null;
+                    scrollRef.current?.scrollTo({ y: Math.max(0, y - 8), animated: true });
+                  }
+                }}
+                style={{ gap: 6 }}
+              >
                 <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
                   {/* Left True-Bypass Skip Gutter */}
                   {!compact && (
@@ -1115,9 +1404,16 @@ export function WorkflowBuilderCore({
                     {/* Step Header */}
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() =>
-                        setExpandedSteps((prev) => ({ ...prev, [step.id]: !prev[step.id] }))
-                      }
+                      onPress={() => {
+                        const willExpand = !expandedSteps[step.id];
+                        setExpandedSteps((prev) => ({ ...prev, [step.id]: willExpand }));
+                        if (willExpand) {
+                          updateWorkspaceSync(workspaceKey, {
+                            selectedStepId: step.id,
+                            focusSource: "builder",
+                          });
+                        }
+                      }}
                       style={{
                         flexDirection: "row",
                         alignItems: "center",
@@ -1709,68 +2005,86 @@ export function WorkflowBuilderCore({
                             <View
                               key={`in-${iIdx}`}
                               style={{
-                                flexDirection: "row",
-                                flexWrap: "wrap",
-                                alignItems: "center",
+                                padding: 8,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
                                 gap: 6,
                               }}
                             >
-                              <TextInput
-                                value={inp.name}
-                                onChangeText={(text) =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    inputs: (s.inputs ?? []).map((x, j) =>
-                                      j === iIdx ? { ...x, name: text } : x,
-                                    ),
-                                  }))
-                                }
-                                placeholder="file.md"
-                                placeholderTextColor={theme.colors.foregroundMuted}
-                                style={{ ...inputStyle, flex: 1, minWidth: 110 }}
-                              />
-                              <TextInput
-                                value={inp.from ?? ""}
-                                onChangeText={(text) =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    inputs: (s.inputs ?? []).map((x, j) =>
-                                      j === iIdx ? { ...x, from: text || undefined } : x,
-                                    ),
-                                  }))
-                                }
-                                placeholder="from step"
-                                placeholderTextColor={theme.colors.foregroundMuted}
-                                style={{ ...inputStyle, width: 100 }}
-                              />
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    inputs: (s.inputs ?? []).map((x, j) =>
-                                      j === iIdx ? { ...x, required: x.required === false } : x,
-                                    ),
-                                  }))
-                                }
-                                style={btnStyle({ active: inp.required !== false })}
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "flex-start",
+                                  gap: 6,
+                                }}
                               >
-                                <Text style={btnTextStyle({ active: inp.required !== false })}>
-                                  {inp.required === false ? "Optional" : "Required"}
-                                </Text>
-                              </Pressable>
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    inputs: (s.inputs ?? []).filter((_, j) => j !== iIdx),
-                                  }))
-                                }
-                                style={btnStyle()}
+                                {renderSplitFilenameEditor(
+                                  "inputs",
+                                  idx,
+                                  iIdx,
+                                  inp.name,
+                                  (nextName) =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      inputs: (s.inputs ?? []).map((x, j) =>
+                                        j === iIdx ? { ...x, name: nextName } : x,
+                                      ),
+                                    })),
+                                )}
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      inputs: (s.inputs ?? []).filter((_, j) => j !== iIdx),
+                                    }))
+                                  }
+                                  style={btnStyle()}
+                                >
+                                  <Text style={btnTextStyle()}>✕</Text>
+                                </Pressable>
+                              </View>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  flexWrap: "wrap",
+                                  alignItems: "center",
+                                  gap: 6,
+                                }}
                               >
-                                <Text style={btnTextStyle()}>✕</Text>
-                              </Pressable>
+                                <TextInput
+                                  value={inp.from ?? ""}
+                                  onChangeText={(text) =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      inputs: (s.inputs ?? []).map((x, j) =>
+                                        j === iIdx ? { ...x, from: text || undefined } : x,
+                                      ),
+                                    }))
+                                  }
+                                  placeholder="from step"
+                                  placeholderTextColor={theme.colors.foregroundMuted}
+                                  style={{ ...inputStyle, flex: 1, minWidth: 100 }}
+                                />
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      inputs: (s.inputs ?? []).map((x, j) =>
+                                        j === iIdx ? { ...x, required: x.required === false } : x,
+                                      ),
+                                    }))
+                                  }
+                                  style={btnStyle({ active: inp.required !== false })}
+                                >
+                                  <Text style={btnTextStyle({ active: inp.required !== false })}>
+                                    {inp.required === false ? "Optional" : "Required"}
+                                  </Text>
+                                </Pressable>
+                              </View>
                             </View>
                           ))}
                         </View>
@@ -1804,50 +2118,64 @@ export function WorkflowBuilderCore({
                           {(step.outputs ?? []).map((out: WorkflowOutputArtifact, oIdx) => (
                             <View
                               key={`out-${oIdx}`}
-                              style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+                              style={{
+                                padding: 8,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                gap: 6,
+                              }}
                             >
-                              <TextInput
-                                value={out.name}
-                                onChangeText={(text) =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    outputs: (s.outputs ?? []).map((x, j) =>
-                                      j === oIdx ? { ...x, name: text } : x,
-                                    ),
-                                  }))
-                                }
-                                placeholder="artifact.md"
-                                placeholderTextColor={theme.colors.foregroundMuted}
-                                style={{ ...inputStyle, flex: 1 }}
-                              />
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    outputs: (s.outputs ?? []).map((x, j) =>
-                                      j === oIdx
-                                        ? { ...x, mode: x.mode === "update" ? "create" : "update" }
-                                        : x,
-                                    ),
-                                  }))
-                                }
-                                style={btnStyle()}
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "flex-start",
+                                  gap: 6,
+                                }}
                               >
-                                <Text style={btnTextStyle()}>{out.mode || "create"}</Text>
-                              </Pressable>
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() =>
-                                  updateStep(idx, (s) => ({
-                                    ...s,
-                                    outputs: (s.outputs ?? []).filter((_, j) => j !== oIdx),
-                                  }))
-                                }
-                                style={btnStyle()}
-                              >
-                                <Text style={btnTextStyle()}>✕</Text>
-                              </Pressable>
+                                {renderSplitFilenameEditor(
+                                  "outputs",
+                                  idx,
+                                  oIdx,
+                                  out.name,
+                                  (nextName) =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      outputs: (s.outputs ?? []).map((x, j) =>
+                                        j === oIdx ? { ...x, name: nextName } : x,
+                                      ),
+                                    })),
+                                )}
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      outputs: (s.outputs ?? []).map((x, j) =>
+                                        j === oIdx
+                                          ? { ...x, mode: x.mode === "update" ? "create" : "update" }
+                                          : x,
+                                      ),
+                                    }))
+                                  }
+                                  style={btnStyle()}
+                                >
+                                  <Text style={btnTextStyle()}>{out.mode || "create"}</Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() =>
+                                    updateStep(idx, (s) => ({
+                                      ...s,
+                                      outputs: (s.outputs ?? []).filter((_, j) => j !== oIdx),
+                                    }))
+                                  }
+                                  style={btnStyle()}
+                                >
+                                  <Text style={btnTextStyle()}>✕</Text>
+                                </Pressable>
+                              </View>
                             </View>
                           ))}
                         </View>
@@ -2820,6 +3148,100 @@ export function WorkflowBuilderCore({
                 </Text>
               </Pressable>
             ))}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* File Extension Picker Modal */}
+      <Modal
+        title="File Extension"
+        open={Boolean(extPickerTarget)}
+        onOpenChange={(open) => {
+          if (!open) setExtPickerTarget(null);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <View style={{ gap: 6 }}>
+              <Text style={labelStyle}>Common Extensions</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {FILENAME_EXT_PRESETS.map((ext) => {
+                  const active = extPickerTarget?.currentExt === ext;
+                  return (
+                    <Pressable
+                      key={ext}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        if (!extPickerTarget) return;
+                        applyArtifactExt(
+                          extPickerTarget.kind,
+                          extPickerTarget.stepIdx,
+                          extPickerTarget.itemIdx,
+                          ext,
+                        );
+                        setExtPickerTarget(null);
+                      }}
+                      style={btnStyle({ active })}
+                    >
+                      <Text
+                        style={{
+                          ...btnTextStyle({ active }),
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        {ext}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={labelStyle}>Custom Extension</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <TextInput
+                  value={customExtDraft}
+                  onChangeText={setCustomExtDraft}
+                  autoCapitalize="none"
+                  placeholder=".csv, .ts, .html"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{ ...inputStyle, flex: 1, fontFamily: "monospace" }}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (!extPickerTarget) return;
+                    applyArtifactExt(
+                      extPickerTarget.kind,
+                      extPickerTarget.stepIdx,
+                      extPickerTarget.itemIdx,
+                      customExtDraft,
+                    );
+                    setExtPickerTarget(null);
+                  }}
+                  style={btnStyle({ primary: true })}
+                >
+                  <Text style={btnTextStyle({ primary: true })}>Apply</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (!extPickerTarget) return;
+                    applyArtifactExt(
+                      extPickerTarget.kind,
+                      extPickerTarget.stepIdx,
+                      extPickerTarget.itemIdx,
+                      "",
+                    );
+                    setExtPickerTarget(null);
+                  }}
+                  style={btnStyle()}
+                >
+                  <Text style={btnTextStyle()}>Clear</Text>
+                </Pressable>
+              </View>
+            </View>
           </View>
         </Modal.Content>
       </Modal>

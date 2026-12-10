@@ -390,7 +390,25 @@ const VALID_EVENT_TYPES = new Set([
 
 const sseClients = new Set(); // { res, runId }
 const runSeqCounters = new Map(); // runId -> integer
+const runEventHistory = new Map(); // runId -> envelope[] (capped replay buffer for SSE subscribers)
+const runParentMap = new Map(); // subRunId -> rootRunId
 const humanDecisions = new Map(); // `${runId}:${stepId}` -> { decision, comment, gateId, timestamp }
+const pendingServerHumans = new Map(); // `${runId}:${stepId}` -> { resolve, gateId, workflowId, rootRunId }
+
+function appendRunEventHistory(targetRunId, envelope) {
+  if (!targetRunId || targetRunId === 'studio') return;
+  let list = runEventHistory.get(targetRunId);
+  if (!list) {
+    list = [];
+    runEventHistory.set(targetRunId, list);
+    if (runEventHistory.size > 50) {
+      const oldestKey = runEventHistory.keys().next().value;
+      if (oldestKey) runEventHistory.delete(oldestKey);
+    }
+  }
+  list.push(envelope);
+  if (list.length > 500) list.splice(0, list.length - 500);
+}
 
 function emitProtocolEvent({ runId = 'studio', workflowId = '', stepId, type, payload = {} }) {
   if (!VALID_EVENT_TYPES.has(type)) return null;
@@ -406,9 +424,14 @@ function emitProtocolEvent({ runId = 'studio', workflowId = '', stepId, type, pa
     type,
     payload,
   };
+  appendRunEventHistory(runId, envelope);
+  const parentRunId = runParentMap.get(runId);
+  if (parentRunId && parentRunId !== runId) {
+    appendRunEventHistory(parentRunId, envelope);
+  }
   const frame = `event: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`;
   for (const client of sseClients) {
-    if (client.runId && client.runId !== runId) continue;
+    if (client.runId && client.runId !== runId && parentRunId !== client.runId) continue;
     try {
       client.res.write(frame);
     } catch (_) {
@@ -428,6 +451,15 @@ function handleEventsSseApi(rawUrl, req, res) {
     'X-Accel-Buffering': 'no',
   });
   res.write(`: AgenticWorkflow Runtime Event Protocol v${SPEC_VERSION}\n\n`);
+  if (runId && runEventHistory.has(runId)) {
+    for (const ev of runEventHistory.get(runId)) {
+      try {
+        res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      } catch (_) {
+        return;
+      }
+    }
+  }
   const client = { res, runId };
   sseClients.add(client);
   const heartbeat = setInterval(() => {
@@ -498,7 +530,29 @@ async function handleRunDecisionApi(runId, rawUrl, req, res) {
       comment: String(body.comment || ''),
       timestamp: new Date().toISOString(),
     };
-    humanDecisions.set(`${runId}:${stepId}`, record);
+    const key = `${runId}:${stepId}`;
+    humanDecisions.set(key, record);
+    const pending = pendingServerHumans.get(key);
+    if (pending) {
+      pendingServerHumans.delete(key);
+      // Resolve server-side onHumanGate; workflow-runner emits gate.human_resolved via onEvent
+      pending.resolve({
+        decision: record.decision,
+        comment: record.comment,
+        input: { comment: record.comment },
+      });
+      const event = {
+        protocolVersion: SPEC_VERSION,
+        runId,
+        timestamp: record.timestamp,
+        ...(body.workflowId || pending.workflowId ? { workflowId: body.workflowId || pending.workflowId } : {}),
+        stepId,
+        type: 'gate.human_resolved',
+        payload: { gateId: record.gateId, gateType: 'human', decision: record.decision, comment: record.comment },
+      };
+      sendJson(res, 200, { ok: true, resumed: true, event });
+      return;
+    }
     const event = emitProtocolEvent({
       runId,
       workflowId: body.workflowId || '',
@@ -506,10 +560,110 @@ async function handleRunDecisionApi(runId, rawUrl, req, res) {
       type: 'gate.human_resolved',
       payload: { gateId: record.gateId, gateType: 'human', decision: record.decision, comment: record.comment },
     });
-    sendJson(res, 200, { ok: true, event });
+    sendJson(res, 200, { ok: true, resumed: false, event });
   } catch (err) {
     sendJson(res, 400, { error: err.message });
   }
+}
+
+function handleRunAbortApi(runId, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+  let released = 0;
+  for (const [key, entry] of pendingServerHumans.entries()) {
+    if (key.startsWith(`${runId}:`) || entry.rootRunId === runId) {
+      pendingServerHumans.delete(key);
+      try {
+        entry.resolve({ decision: 'reject', comment: 'Aborted by user', input: { comment: 'Aborted by user' } });
+      } catch (_) {}
+      released += 1;
+    }
+  }
+  sendJson(res, 200, { ok: true, runId, released });
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint Persistence (<dir>/.agenticWorkflows/.runs/latest.json)
+// ---------------------------------------------------------------------------
+
+function resolveCheckpointDir(rawDir) {
+  const trimmed = String(rawDir || '').trim();
+  if (!trimmed) return ROOT;
+  const homeDir = os.homedir();
+  const expanded = trimmed === '~' ? homeDir : trimmed.startsWith('~/') ? path.join(homeDir, trimmed.slice(2)) : trimmed;
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(ROOT, expanded);
+}
+
+function getCheckpointFilePath(dir) {
+  return path.join(dir, '.agenticWorkflows', '.runs', 'latest.json');
+}
+
+function normalizeWorkflowIdForMatch(id) {
+  return String(id || '').replace(/^local:/, '').trim();
+}
+
+function readCheckpoint(dir, workflowId = '') {
+  const cpPath = getCheckpointFilePath(dir);
+  try {
+    if (!fs.existsSync(cpPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const targetId = normalizeWorkflowIdForMatch(workflowId);
+    if (targetId && normalizeWorkflowIdForMatch(parsed.workflowId) !== targetId) {
+      return null;
+    }
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeCheckpointAtomic(dir, payload) {
+  const target = getCheckpointFilePath(dir);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const checkpoint = {
+    workflowId: String(payload?.workflowId || ''),
+    filePath: payload?.filePath ?? null,
+    runId: String(payload?.runId || ''),
+    mode: payload?.mode === 'live' ? 'live' : 'dry-run',
+    status: String(payload?.status || 'running'),
+    completedSteps: Array.isArray(payload?.completedSteps) ? payload.completedSteps.map(String) : [],
+    stepStatus: payload?.stepStatus && typeof payload.stepStatus === 'object' ? payload.stepStatus : {},
+    retryCounts: payload?.retryCounts && typeof payload.retryCounts === 'object' ? payload.retryCounts : {},
+    stepRunCounts: payload?.stepRunCounts && typeof payload.stepRunCounts === 'object' ? payload.stepRunCounts : {},
+    varValues: payload?.varValues && typeof payload.varValues === 'object' ? payload.varValues : {},
+    updatedAt: payload?.updatedAt || new Date().toISOString(),
+  };
+  const tmpPath = `${target}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(checkpoint, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmpPath, target);
+  return checkpoint;
+}
+
+async function handleCheckpointApi(rawUrl, req, res) {
+  const parsed = new URL(rawUrl, 'http://localhost');
+  if (req.method === 'GET') {
+    const workflowId = (parsed.searchParams.get('workflowId') || '').trim();
+    const dir = resolveCheckpointDir(parsed.searchParams.get('dir') || '');
+    const checkpoint = readCheckpoint(dir, workflowId);
+    sendJson(res, 200, { checkpoint: checkpoint || null });
+    return;
+  }
+  if (req.method === 'POST') {
+    try {
+      const raw = await readRequestBody(req);
+      const body = raw ? JSON.parse(raw) : {};
+      const dir = resolveCheckpointDir(body.dir || body.workingDir || '');
+      const checkpoint = writeCheckpointAtomic(dir, body);
+      sendJson(res, 200, { ok: true, checkpoint });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+  sendJson(res, 405, { error: 'Method not allowed' });
 }
 
 // ---------------------------------------------------------------------------
@@ -572,8 +726,62 @@ function resolveWorkflowById(id) {
   return null;
 }
 
+function resolveResumeStartStep(doc, checkpoint) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+  if (steps.length === 0 || !checkpoint || typeof checkpoint !== 'object') return null;
+  const completedSet = new Set(Array.isArray(checkpoint.completedSteps) ? checkpoint.completedSteps : []);
+  if (completedSet.size === 0) return null;
+
+  const stepMap = new Map(steps.map((s) => [s.id, s]));
+  const cpStatus = checkpoint.stepStatus && typeof checkpoint.stepStatus === 'object' ? checkpoint.stepStatus : {};
+
+  // 1. Prefer an incomplete step explicitly marked paused/running/failed in checkpoint
+  for (const s of steps) {
+    if (completedSet.has(s.id)) continue;
+    const st = cpStatus[s.id];
+    if (st === 'waiting_human' || st === 'running' || st === 'failed' || st === 'escalated') {
+      return s.id;
+    }
+  }
+
+  // 2. Walk on_pass graph from entry step skipping completed steps
+  const entry =
+    steps.find((s) => ['manual', 'schedule', 'webhook'].includes(s.trigger?.type)) ||
+    steps[0];
+  const visited = new Set();
+  const queue = [entry.id];
+  while (queue.length > 0) {
+    const curId = queue.shift();
+    if (!curId || visited.has(curId) || !stepMap.has(curId)) continue;
+    visited.add(curId);
+    if (!completedSet.has(curId)) return curId;
+    const step = stepMap.get(curId);
+    const rawPass = step.transitions?.on_pass;
+    const passEdges = Array.isArray(rawPass) ? rawPass : rawPass && typeof rawPass === 'object' ? [rawPass] : [];
+    for (const edge of passEdges) {
+      if (!edge || typeof edge !== 'object') continue;
+      if (Array.isArray(edge.parallel)) {
+        for (const t of edge.parallel) {
+          if (typeof t === 'string' && stepMap.has(t) && !visited.has(t)) queue.push(t);
+        }
+      }
+      if (typeof edge.goto === 'string' && stepMap.has(edge.goto) && !visited.has(edge.goto)) {
+        queue.push(edge.goto);
+      }
+    }
+  }
+
+  // 3. Fallback to first incomplete step in definition order
+  const firstIncomplete = steps.find((s) => !completedSet.has(s.id));
+  return firstIncomplete ? firstIncomplete.id : null;
+}
+
 function launchWorkflowAsync({
-  workflow,
+  workflow = null,
+  doc = null,
+  workflowId = null,
+  workflowName = null,
+  filePath = null,
   triggerType,
   mode,
   variables = {},
@@ -582,15 +790,36 @@ function launchWorkflowAsync({
   cwd = ROOT,
   startStepId = null,
   useHerdr = true,
+  resume = false,
+  checkpoint = null,
+  waitForHumanGate = false,
+  persistCheckpoint = false,
 }) {
+  const targetDoc = doc || workflow?.doc || null;
+  const targetInput = doc ? doc : workflow?.filePath;
+  const wfId = String(workflowId || workflow?.id || targetDoc?.metadata?.id || 'workflow').trim();
+  const wfName = String(workflowName || workflow?.name || targetDoc?.metadata?.name || wfId).trim();
+  const wfFilePath = filePath || workflow?.filePath || null;
+  const effectiveCwd = resolveCheckpointDir(cwd && cwd !== ROOT ? cwd : targetDoc?.workspace?.dir || '');
+
+  const resumeCp = resume
+    ? (checkpoint && typeof checkpoint === 'object' ? checkpoint : readCheckpoint(effectiveCwd, wfId))
+    : null;
+  const mergedVariables = {
+    ...(resumeCp?.varValues && typeof resumeCp.varValues === 'object' ? resumeCp.varValues : {}),
+    ...(variables && typeof variables === 'object' ? variables : {}),
+  };
+  const effectiveStartStepId = startStepId || (resumeCp ? resolveResumeStartStep(targetDoc, resumeCp) : null);
+
   const runId = `${triggerType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const record = {
     runId,
-    workflowId: workflow.id,
-    workflowName: workflow.name,
-    stepId: startStepId || workflow.doc?.steps?.[0]?.id || null,
+    workflowId: wfId,
+    workflowName: wfName,
+    stepId: effectiveStartStepId || targetDoc?.steps?.[0]?.id || null,
     trigger: triggerType,
     mode,
+    resumed: Boolean(resumeCp),
     startedAt: new Date().toISOString(),
     finishedAt: null,
     status: 'running',
@@ -599,18 +828,111 @@ function launchWorkflowAsync({
   };
   recordRecentRun(record);
 
-  executeWorkflowHeadless(workflow.filePath, {
+  const cpState = {
+    completedSteps: new Set(Array.isArray(resumeCp?.completedSteps) ? resumeCp.completedSteps : []),
+    stepStatus: { ...(resumeCp?.stepStatus && typeof resumeCp.stepStatus === 'object' ? resumeCp.stepStatus : {}) },
+    retryCounts: { ...(resumeCp?.retryCounts && typeof resumeCp.retryCounts === 'object' ? resumeCp.retryCounts : {}) },
+    stepRunCounts: { ...(resumeCp?.stepRunCounts && typeof resumeCp.stepRunCounts === 'object' ? resumeCp.stepRunCounts : {}) },
+  };
+
+  const saveRunCheckpointSafe = (status) => {
+    if (!persistCheckpoint) return;
+    try {
+      writeCheckpointAtomic(effectiveCwd, {
+        workflowId: wfId,
+        filePath: wfFilePath,
+        runId,
+        mode,
+        status,
+        completedSteps: Array.from(cpState.completedSteps),
+        stepStatus: cpState.stepStatus,
+        retryCounts: cpState.retryCounts,
+        stepRunCounts: cpState.stepRunCounts,
+        varValues: mergedVariables,
+      });
+    } catch (_) {
+      // non-fatal checkpoint write failure
+    }
+  };
+
+  const onEvent = (envelope) => {
+    if (!envelope || !envelope.type) return;
+    if (envelope.runId && envelope.runId !== runId && !runParentMap.has(envelope.runId)) {
+      runParentMap.set(envelope.runId, runId);
+    }
+    forwardProtocolEvent(envelope);
+
+    // Track root workflow events for server-side checkpoint persistence
+    if (envelope.runId === runId) {
+      const sid = envelope.stepId || '';
+      const p = envelope.payload || {};
+      if (envelope.type === 'run.started') {
+        saveRunCheckpointSafe('running');
+      } else if (envelope.type === 'step.started' && sid) {
+        cpState.stepStatus[sid] = 'running';
+        cpState.stepRunCounts[sid] = (Number(cpState.stepRunCounts[sid]) || 0) + 1;
+        saveRunCheckpointSafe('running');
+      } else if (envelope.type === 'gate.waiting_human' && sid) {
+        cpState.stepStatus[sid] = 'waiting_human';
+        saveRunCheckpointSafe('paused');
+      } else if (envelope.type === 'step.passed' && sid) {
+        cpState.stepStatus[sid] = 'passed';
+        cpState.completedSteps.add(sid);
+        saveRunCheckpointSafe('running');
+      } else if (envelope.type === 'step.failed' && sid) {
+        cpState.stepStatus[sid] = 'failed';
+        saveRunCheckpointSafe('running');
+      } else if (envelope.type === 'loop.retrying' && p.from && p.to) {
+        cpState.retryCounts[`${p.from}->${p.to}`] = Number(p.attempt) || 1;
+        saveRunCheckpointSafe('running');
+      } else if (envelope.type === 'run.completed') {
+        saveRunCheckpointSafe('completed');
+      } else if (envelope.type === 'run.failed' || envelope.type === 'run.aborted') {
+        saveRunCheckpointSafe(cpState.completedSteps.size > 0 ? 'paused' : 'failed');
+      }
+    }
+  };
+
+  const onHumanGate = waitForHumanGate
+    ? ({ runId: gateRunId, workflowId: gateWfId, step, gate }) => {
+        const effectiveGateRunId = gateRunId || runId;
+        if (effectiveGateRunId !== runId && !runParentMap.has(effectiveGateRunId)) {
+          runParentMap.set(effectiveGateRunId, runId);
+        }
+        const key = `${effectiveGateRunId}:${step.id}`;
+        return new Promise((resolve) => {
+          pendingServerHumans.set(key, {
+            resolve,
+            gateId: gate?.id || `${step.id}_approval`,
+            workflowId: gateWfId || wfId,
+            rootRunId: runId,
+          });
+        });
+      }
+    : null;
+
+  const cleanupRunHumans = () => {
+    for (const [k, entry] of pendingServerHumans.entries()) {
+      if (k.startsWith(`${runId}:`) || entry.rootRunId === runId) {
+        pendingServerHumans.delete(k);
+      }
+    }
+  };
+
+  executeWorkflowHeadless(targetInput, {
     mode,
-    variables,
+    variables: mergedVariables,
     payload,
     runtimeId,
-    cwd,
+    cwd: effectiveCwd,
     useHerdr,
     runId,
-    startStepId,
-    onEvent: forwardProtocolEvent,
+    startStepId: effectiveStartStepId,
+    onEvent,
+    onHumanGate,
   })
     .then((result) => {
+      cleanupRunHumans();
       record.finishedAt = new Date().toISOString();
       record.status = result.status;
       record.ok = result.ok;
@@ -618,13 +940,14 @@ function launchWorkflowAsync({
       record.durationMs = result.durationMs;
     })
     .catch((err) => {
+      cleanupRunHumans();
       record.finishedAt = new Date().toISOString();
       record.status = 'failed';
       record.ok = false;
       record.error = err.message;
     });
 
-  return { runId, record };
+  return { runId, workflowId: wfId, resumed: Boolean(resumeCp), record };
 }
 
 function handleTriggersApi(res) {
@@ -638,29 +961,91 @@ function handleTriggersApi(res) {
   });
 }
 
-async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
+async function handleInlineWorkflowRunApi(rawUrl, req, res) {
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed' });
-    return;
-  }
-  const workflow = resolveWorkflowById(workflowIdParam);
-  if (!workflow) {
-    sendJson(res, 404, { ok: false, error: `Workflow not found: ${workflowIdParam}` });
     return;
   }
   try {
     const raw = await readRequestBody(req);
     const body = raw ? JSON.parse(raw) : {};
     const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const inlineDoc = body.doc && typeof body.doc === 'object' && Array.isArray(body.doc.steps) && body.doc.steps.length > 0
+      ? body.doc
+      : null;
+    const workflow = !inlineDoc && body.workflowId ? resolveWorkflowById(body.workflowId) : null;
+    if (!inlineDoc && !workflow) {
+      sendJson(res, 400, { ok: false, error: 'Missing workflow doc (with steps) or resolvable workflowId' });
+      return;
+    }
+
     const requestedMode = body.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
     const mode = requestedMode === 'live' ? 'live' : requestedMode === 'dry-run' ? 'dry-run' : args.mode;
     const variables = body.variables && typeof body.variables === 'object' ? body.variables : {};
     const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
     const runtimeId = body.runtimeId || null;
-    const cwd = body.workingDir ? path.resolve(body.workingDir) : ROOT;
+    const cwd = body.workingDir ? resolveCheckpointDir(body.workingDir) : ROOT;
 
-    const { runId } = launchWorkflowAsync({
+    const launched = launchWorkflowAsync({
       workflow,
+      doc: inlineDoc,
+      workflowId: body.workflowId || inlineDoc?.metadata?.id || workflow?.id || 'workflow',
+      workflowName: inlineDoc?.metadata?.name || workflow?.name || null,
+      triggerType: 'studio',
+      mode,
+      variables,
+      payload,
+      runtimeId,
+      cwd,
+      startStepId: body.startStepId || null,
+      useHerdr: body.useHerdr !== false,
+      resume: Boolean(body.resume),
+      checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
+      waitForHumanGate: body.autoApproveHuman !== true,
+      persistCheckpoint: body.persistCheckpoint !== false,
+    });
+
+    sendJson(res, 202, {
+      ok: true,
+      runId: launched.runId,
+      workflowId: launched.workflowId,
+      mode,
+      resumed: launched.resumed,
+    });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+}
+
+async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+  try {
+    const raw = await readRequestBody(req);
+    const body = raw ? JSON.parse(raw) : {};
+    const inlineDoc = body.doc && typeof body.doc === 'object' && Array.isArray(body.doc.steps) && body.doc.steps.length > 0
+      ? body.doc
+      : null;
+    const workflow = resolveWorkflowById(workflowIdParam);
+    if (!workflow && !inlineDoc) {
+      sendJson(res, 404, { ok: false, error: `Workflow not found: ${workflowIdParam}` });
+      return;
+    }
+
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const requestedMode = body.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
+    const mode = requestedMode === 'live' ? 'live' : requestedMode === 'dry-run' ? 'dry-run' : args.mode;
+    const variables = body.variables && typeof body.variables === 'object' ? body.variables : {};
+    const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
+    const runtimeId = body.runtimeId || null;
+    const cwd = body.workingDir ? resolveCheckpointDir(body.workingDir) : ROOT;
+
+    const launched = launchWorkflowAsync({
+      workflow,
+      doc: inlineDoc,
+      workflowId: body.workflowId || workflow?.id || inlineDoc?.metadata?.id || workflowIdParam,
       triggerType: 'api',
       mode,
       variables,
@@ -669,13 +1054,18 @@ async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
       cwd,
       startStepId: body.startStepId || null,
       useHerdr: body.useHerdr !== false,
+      resume: Boolean(body.resume),
+      checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
+      waitForHumanGate: body.autoApproveHuman !== true,
+      persistCheckpoint: body.persistCheckpoint !== false,
     });
 
     sendJson(res, 202, {
       ok: true,
-      runId,
-      workflowId: workflow.id,
+      runId: launched.runId,
+      workflowId: launched.workflowId,
       mode,
+      resumed: launched.resumed,
     });
   } catch (err) {
     sendJson(res, 400, { ok: false, error: err.message });
@@ -799,8 +1189,16 @@ const server = http.createServer((req, res) => {
     sendJson(res, 200, getHerdrStatus({ session }));
     return;
   }
+  if (urlPath === '/api/checkpoint') {
+    handleCheckpointApi(rawUrl, req, res);
+    return;
+  }
   if (urlPath === '/api/triggers') {
     handleTriggersApi(res);
+    return;
+  }
+  if (urlPath === '/api/workflows/run') {
+    handleInlineWorkflowRunApi(rawUrl, req, res);
     return;
   }
   const workflowRunMatch = urlPath.match(/^\/api\/workflows\/([^/]+)\/run$/);
@@ -837,6 +1235,11 @@ const server = http.createServer((req, res) => {
   const runDecisionMatch = urlPath.match(/^\/api\/runs\/([^/]+)\/decision$/);
   if (runDecisionMatch) {
     handleRunDecisionApi(runDecisionMatch[1], rawUrl, req, res);
+    return;
+  }
+  const runAbortMatch = urlPath.match(/^\/api\/runs\/([^/]+)\/abort$/);
+  if (runAbortMatch) {
+    handleRunAbortApi(runAbortMatch[1], req, res);
     return;
   }
   if (urlPath === '/api/fs') {

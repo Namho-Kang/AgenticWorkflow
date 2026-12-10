@@ -13,6 +13,7 @@ import {
   workflowSaveRpc,
   workflowStopRpc,
   workflowStringifyRpc,
+  workflowTriggerActionRpc,
   workflowTriggersRpc,
   type WorkflowDoc,
 } from "./shared/contracts";
@@ -179,10 +180,54 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(workflowTriggersRpc, async (input, ctx) => {
-    const cwd = await resolveWorkspaceCwd(ctx.paseo, { cwd: input.cwd });
-    const workspaceKey = deriveWorkspaceKey({ cwd });
-    runner.trackWorkspace(workspaceKey, cwd, undefined, ctx.paseo);
-    return discoverTriggers(cwd);
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    const workspaceKey =
+      input.workspaceKey || deriveWorkspaceKey({ workspaceId: input.workspaceId, cwd });
+    runner.trackWorkspace(workspaceKey, cwd, input.workspaceId, ctx.paseo);
+    const discovered = discoverTriggers(cwd);
+    return {
+      ...discovered,
+      autoScheduleEnabled: runner.isAutoScheduleEnabled(workspaceKey, cwd),
+    };
+  });
+
+  server.handle(workflowTriggerActionRpc, async (input, ctx) => {
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    const workspaceKey =
+      input.workspaceKey || deriveWorkspaceKey({ workspaceId: input.workspaceId, cwd });
+    runner.trackWorkspace(workspaceKey, cwd, input.workspaceId, ctx.paseo);
+
+    if (input.action === "toggle-schedule") {
+      const autoScheduleEnabled = runner.toggleAutoSchedule(
+        workspaceKey,
+        input.enabled,
+        cwd,
+      );
+      return {
+        ok: true,
+        autoScheduleEnabled,
+        message: autoScheduleEnabled
+          ? "Auto-schedule enabled for this workspace."
+          : "Auto-schedule paused for this workspace.",
+      };
+    }
+
+    return runner.testTrigger({
+      paseo: ctx.paseo,
+      workspaceKey,
+      workspaceId: input.workspaceId,
+      cwd,
+      filePath: input.filePath,
+      doc: input.doc,
+      mode: input.mode,
+      provider: input.provider,
+    });
   });
 
   // Non-async handler returning void keeps the subscription open until ctx.signal aborts.

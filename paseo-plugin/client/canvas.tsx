@@ -42,6 +42,7 @@ import {
   workflowRunRpc,
   workflowRunStateRpc,
   workflowStopRpc,
+  workflowTriggerActionRpc,
   workflowTriggersRpc,
 } from "../shared/contracts";
 import {
@@ -57,6 +58,11 @@ import {
   type FlowVLine,
 } from "../shared/flow-layout";
 import { WorkflowBuilderCore } from "./builder";
+import {
+  getWorkspaceSync,
+  subscribeWorkspaceSync,
+  updateWorkspaceSync,
+} from "./workspace-sync";
 
 export const workflowPanelParamsSchema = z.object({
   filePath: z.string().optional(),
@@ -377,6 +383,7 @@ export function WorkflowCanvasCore({
   const loadWorkflow = useRpc(workflowLoadRpc);
   const fetchProviders = useRpc(workflowProvidersRpc);
   const fetchTriggers = useRpc(workflowTriggersRpc);
+  const runTriggerAction = useRpc(workflowTriggerActionRpc);
   const fetchRunState = useRpc(workflowRunStateRpc);
   const runWorkflow = useRpc(workflowRunRpc);
   const stopWorkflow = useRpc(workflowStopRpc);
@@ -386,6 +393,10 @@ export function WorkflowCanvasCore({
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
     fixedFilePath || initialFilePath,
   );
+  const [syncedDraft, setSyncedDraft] = useState<{
+    doc: WorkflowDoc;
+    filePath?: string;
+  } | null>(null);
   const [viewMode, setViewMode] = useState<CanvasViewMode>("flow");
   const [direction, setDirection] = useState<FlowDirection>("TD");
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
@@ -394,11 +405,29 @@ export function WorkflowCanvasCore({
   const [varValues, setVarValues] = useState<Record<string, string>>({});
   const [rejectComments, setRejectComments] = useState<Record<string, string>>({});
   const [liveSnapshot, setLiveSnapshot] = useState<RunSnapshot | null>(null);
+  const [autoScheduleEnabled, setAutoScheduleEnabled] = useState<boolean>(true);
   const [logsExpanded, setLogsExpanded] = useState<boolean>(!compact);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [triggersModalOpen, setTriggersModalOpen] = useState(false);
   const [inlineAgentId, setInlineAgentId] = useState<string | null>(null);
+  const [autoScrollRequest, setAutoScrollRequest] = useState<{
+    stepId: string;
+    seq: number;
+  } | null>(null);
+
+  const hScrollRef = useRef<ScrollView | null>(null);
+  const vScrollRef = useRef<ScrollView | null>(null);
+  const flowViewportRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const autoScrollSeqRef = useRef(0);
+  const lastBuilderScrollStepRef = useRef<string | null>(null);
+  const prevStepStatusRef = useRef<Record<string, StepStatus>>({});
+  const prevRunIdRef = useRef<string | undefined>(undefined);
+
+  const requestFlowScroll = useCallback((stepId: string) => {
+    autoScrollSeqRef.current += 1;
+    setAutoScrollRequest({ stepId, seq: autoScrollSeqRef.current });
+  }, []);
 
   useEffect(() => {
     if (fixedFilePath) {
@@ -439,10 +468,16 @@ export function WorkflowCanvasCore({
   });
 
   const triggersQuery = useQuery({
-    queryKey: ["agenticworkflow", "triggers", effectiveCwd ?? ""],
-    queryFn: () => fetchTriggers({ cwd: effectiveCwd }),
-    enabled: Boolean(effectiveCwd),
+    queryKey: ["agenticworkflow", "triggers", workspaceKey, effectiveCwd ?? ""],
+    queryFn: () => fetchTriggers({ cwd: effectiveCwd, workspaceKey, workspaceId }),
+    enabled: Boolean(effectiveCwd || workspaceId),
   });
+
+  useEffect(() => {
+    if (typeof triggersQuery.data?.autoScheduleEnabled === "boolean") {
+      setAutoScheduleEnabled(triggersQuery.data.autoScheduleEnabled);
+    }
+  }, [triggersQuery.data?.autoScheduleEnabled]);
 
   const runStateQuery = useQuery({
     queryKey: ["agenticworkflow", "runState", workspaceKey],
@@ -467,8 +502,67 @@ export function WorkflowCanvasCore({
     if (available) setSelectedProvider(available.id);
   }, [providers, selectedProvider]);
 
-  const doc: WorkflowDoc | null = fixedDoc ?? loadQuery.data?.doc ?? null;
-  const activeFilePath = fixedFilePath ?? loadQuery.data?.filePath ?? selectedFilePath;
+  // Subscribe to real-time Builder <-> Canvas workspace draft & selection sync
+  useEffect(() => {
+    const applySyncState = (syncState: ReturnType<typeof getWorkspaceSync>, isInitial: boolean) => {
+      if (!fixedDoc && syncState.doc !== undefined) {
+        if (syncState.doc === null) {
+          setSyncedDraft(null);
+        } else if (syncState.focusSource === "builder" || isInitial) {
+          setSyncedDraft({ doc: syncState.doc, filePath: syncState.filePath });
+          if (syncState.filePath && !fixedFilePath) {
+            setSelectedFilePath((prev) =>
+              syncState.focusSource === "builder" ? syncState.filePath : prev ?? syncState.filePath,
+            );
+          }
+        }
+      }
+      if (syncState.focusSource === "builder" && syncState.selectedStepId) {
+        setSelectedStepId(syncState.selectedStepId);
+        if (lastBuilderScrollStepRef.current !== syncState.selectedStepId) {
+          lastBuilderScrollStepRef.current = syncState.selectedStepId;
+          requestFlowScroll(syncState.selectedStepId);
+        }
+      }
+    };
+
+    const current = getWorkspaceSync(workspaceKey);
+    if (!fixedDoc && !current.doc) {
+      setSyncedDraft(null);
+    }
+    applySyncState(current, true);
+
+    return subscribeWorkspaceSync(workspaceKey, (nextState) => {
+      applySyncState(nextState, false);
+    });
+  }, [workspaceKey, fixedDoc, fixedFilePath, requestFlowScroll]);
+
+  const effectiveSyncedDraft = useMemo(() => {
+    if (fixedDoc || !syncedDraft) return null;
+    if (syncedDraft.filePath && selectedFilePath && syncedDraft.filePath !== selectedFilePath) {
+      return null;
+    }
+    return syncedDraft;
+  }, [fixedDoc, syncedDraft, selectedFilePath]);
+
+  const doc: WorkflowDoc | null = fixedDoc ?? effectiveSyncedDraft?.doc ?? loadQuery.data?.doc ?? null;
+  const activeFilePath =
+    fixedFilePath ??
+    effectiveSyncedDraft?.filePath ??
+    loadQuery.data?.filePath ??
+    selectedFilePath;
+
+  const handleSelectStep = useCallback(
+    (stepId: string) => {
+      setSelectedStepId(stepId);
+      lastBuilderScrollStepRef.current = stepId;
+      updateWorkspaceSync(workspaceKey, {
+        selectedStepId: stepId,
+        focusSource: "canvas",
+      });
+    },
+    [workspaceKey],
+  );
 
   useEffect(() => {
     if (!onTabTitleChange) return;
@@ -591,6 +685,41 @@ export function WorkflowCanvasCore({
     },
   });
 
+  const triggerActionMutation = useMutation({
+    mutationFn: (input: { action: "toggle-schedule" | "test-trigger"; enabled?: boolean }) =>
+      runTriggerAction({
+        workspaceKey,
+        workspaceId,
+        cwd: effectiveCwd,
+        filePath: activeFilePath,
+        action: input.action,
+        enabled: input.enabled,
+        mode: runMode,
+        provider: selectedProvider,
+        doc: doc ?? undefined,
+      }),
+    onSuccess: (res, vars) => {
+      setAutoScheduleEnabled(res.autoScheduleEnabled);
+      void queryClient.invalidateQueries({ queryKey: ["agenticworkflow", "triggers"] });
+      if (vars.action === "test-trigger") {
+        setLogsExpanded(true);
+        void queryClient.invalidateQueries({
+          queryKey: ["agenticworkflow", "runState", workspaceKey],
+        });
+        toast.show(res.message || "Test trigger fired", { variant: "success" });
+      } else {
+        toast.show(
+          res.message ||
+            (res.autoScheduleEnabled ? "Auto-schedule enabled" : "Auto-schedule paused"),
+          { variant: "info" },
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Trigger action failed");
+    },
+  });
+
   const handleOpenAgent = useCallback(
     (agentId: string) => {
       if (navigation?.openAgent) {
@@ -620,6 +749,61 @@ export function WorkflowCanvasCore({
       setSelectedStepId(null);
     }
   }, [doc, selectedStepId]);
+
+  // Detect step transitions to "running" -> notify Builder sync & trigger single-axis Flow auto-scroll
+  useEffect(() => {
+    const runId = activeSnapshot?.runId;
+    if (runId !== prevRunIdRef.current) {
+      prevRunIdRef.current = runId;
+      prevStepStatusRef.current = {};
+    }
+    const statusMap = activeSnapshot?.stepStatus ?? {};
+    let newlyRunningStepId: string | null = null;
+    for (const [stepId, st] of Object.entries(statusMap)) {
+      if (st === "running" && prevStepStatusRef.current[stepId] !== "running") {
+        newlyRunningStepId = stepId;
+        break;
+      }
+    }
+    prevStepStatusRef.current = { ...statusMap };
+
+    if (newlyRunningStepId) {
+      setSelectedStepId(newlyRunningStepId);
+      lastBuilderScrollStepRef.current = newlyRunningStepId;
+      updateWorkspaceSync(workspaceKey, {
+        selectedStepId: newlyRunningStepId,
+        focusSource: "canvas",
+      });
+      requestFlowScroll(newlyRunningStepId);
+    }
+  }, [activeSnapshot?.runId, activeSnapshot?.stepStatus, workspaceKey, requestFlowScroll]);
+
+  // Single-axis auto-scroll in Flow view (TD -> vertical ONLY, LR -> horizontal ONLY)
+  useEffect(() => {
+    if (!autoScrollRequest || viewMode !== "flow") return;
+    const node = flowLayout.nodes.find((n) => n.id === autoScrollRequest.stepId);
+    if (!node) return;
+    const pad = compact ? 8 : 16;
+    const { width: viewW, height: viewH } = flowViewportRef.current;
+
+    if (direction === "TD") {
+      const rawY =
+        viewH > 0
+          ? pad + node.y - Math.max(24, (viewH - node.h) / 3)
+          : pad + node.y - 24;
+      const maxY = viewH > 0 ? Math.max(0, flowLayout.totalHeight + 32 - viewH) : rawY;
+      const targetY = Math.max(0, Math.min(rawY, maxY));
+      vScrollRef.current?.scrollTo({ y: targetY, animated: true });
+    } else {
+      const rawX =
+        viewW > 0
+          ? pad + node.x - Math.max(24, (viewW - node.w) / 3)
+          : pad + node.x - 24;
+      const maxX = viewW > 0 ? Math.max(0, flowLayout.totalWidth + 32 - viewW) : rawX;
+      const targetX = Math.max(0, Math.min(rawX, maxX));
+      hScrollRef.current?.scrollTo({ x: targetX, animated: true });
+    }
+  }, [autoScrollRequest, viewMode, direction, flowLayout, compact]);
 
   const kanbanColumns = useMemo(() => {
     const planned: Array<{ step: WorkflowStep; index: number }> = [];
@@ -1112,7 +1296,7 @@ export function WorkflowCanvasCore({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Select step ${step.name || step.id}`}
-                  onPress={() => setSelectedStepId(step.id)}
+                  onPress={() => handleSelectStep(step.id)}
                   style={{ gap: 6 }}
                 >
                   {/* Header: Step # + Kicker + Status Badge */}
@@ -1453,6 +1637,150 @@ export function WorkflowCanvasCore({
           </Pressable>
         )}
 
+        {/* Entry Trigger Controls Pill (Schedule Auto ON/OFF + Test, or Webhook Test) */}
+        {doc?.steps?.[0]?.trigger?.type === "schedule" && (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 7,
+              paddingVertical: 3,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: autoScheduleEnabled
+                ? theme.colors.statusSuccess
+                : theme.colors.border,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: compact ? 10 : 11,
+                fontWeight: "700",
+                color: theme.colors.statusWarning,
+                fontFamily: "monospace",
+                maxWidth: compact ? 84 : 124,
+              }}
+            >
+              {`⏱ ${doc.steps[0].trigger.cron || "* * * * *"}`}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Toggle auto-schedule"
+              onPress={() =>
+                triggerActionMutation.mutate({
+                  action: "toggle-schedule",
+                  enabled: !autoScheduleEnabled,
+                })
+              }
+              disabled={triggerActionMutation.isPending}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: 5,
+                backgroundColor: autoScheduleEnabled
+                  ? theme.colors.statusSuccess
+                  : theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: autoScheduleEnabled
+                  ? theme.colors.statusSuccess
+                  : theme.colors.border,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: "700",
+                  color: autoScheduleEnabled
+                    ? theme.colors.accentForeground
+                    : theme.colors.foregroundMuted,
+                }}
+              >
+                {autoScheduleEnabled ? "Auto ON" : "Auto OFF"}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Test schedule trigger"
+              onPress={() => triggerActionMutation.mutate({ action: "test-trigger" })}
+              disabled={isRunning || triggerActionMutation.isPending}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: 5,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                opacity: isRunning ? 0.5 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: "700",
+                  color: theme.colors.accent,
+                }}
+              >
+                Test
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {doc?.steps?.[0]?.trigger?.type === "webhook" && (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 7,
+              paddingVertical: 3,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: compact ? 10 : 11,
+                fontWeight: "700",
+                color: theme.colors.accent,
+                fontFamily: "monospace",
+                maxWidth: compact ? 96 : 140,
+              }}
+            >
+              {`⚡ ${doc.steps[0].trigger.path || `/webhooks/${doc.metadata?.id || "workflow"}`}`}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Test webhook trigger"
+              onPress={() => triggerActionMutation.mutate({ action: "test-trigger" })}
+              disabled={isRunning || triggerActionMutation.isPending}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: 5,
+                backgroundColor: theme.colors.accent,
+                opacity: isRunning ? 0.5 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: "700",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                Test
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="View discovered triggers"
@@ -1661,12 +1989,18 @@ export function WorkflowCanvasCore({
           )
         ) : (
           <ScrollView
+            ref={hScrollRef}
             horizontal
             showsHorizontalScrollIndicator
             contentContainerStyle={{ flexGrow: 1 }}
             style={{ flex: 1 }}
+            onLayout={(e) => {
+              const { width, height } = e.nativeEvent.layout;
+              flowViewportRef.current = { width, height };
+            }}
           >
             <ScrollView
+              ref={vScrollRef}
               nestedScrollEnabled
               showsVerticalScrollIndicator
               contentContainerStyle={{
@@ -1867,7 +2201,7 @@ export function WorkflowCanvasCore({
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`Select step ${step.name || step.id}`}
-                        onPress={() => setSelectedStepId(step.id)}
+                        onPress={() => handleSelectStep(step.id)}
                         style={{ gap: 6 }}
                       >
                         {/* Header: Kicker + Status */}
@@ -2117,6 +2451,7 @@ export function WorkflowCanvasCore({
                     key={wf.filePath}
                     accessibilityRole="button"
                     onPress={() => {
+                      setSyncedDraft(null);
                       setSelectedFilePath(wf.filePath);
                       setFilePickerOpen(false);
                     }}

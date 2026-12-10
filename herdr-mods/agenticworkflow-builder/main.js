@@ -205,6 +205,18 @@ function serializeYaml(doc) {
       out.push(`      agent: ${s.executor.agent || "orchestrator"}`);
       out.push(`      model: ${s.executor.model || "orchestrator"}`);
       out.push(`      effort: ${s.executor.effort || "medium"}`);
+      const budget = s.executor.budget;
+      if (budget && typeof budget === "object") {
+        const timeoutSec = Math.floor(Number(budget.timeoutSec));
+        const maxTokens = Math.floor(Number(budget.maxTokens));
+        const hasTimeout = Number.isFinite(timeoutSec) && timeoutSec > 0;
+        const hasMaxTokens = Number.isFinite(maxTokens) && maxTokens > 0;
+        if (hasTimeout || hasMaxTokens) {
+          out.push(`      budget:`);
+          if (hasTimeout) out.push(`        timeoutSec: ${timeoutSec}`);
+          if (hasMaxTokens) out.push(`        maxTokens: ${maxTokens}`);
+        }
+      }
     }
     if (s.execution?.mode === "for_each") {
       out.push(`    execution:`);
@@ -422,6 +434,16 @@ export default class AgenticWorkflowBuilder extends View {
           s.uses = val;
         } else if (kind === "custom_exec") {
           s.executor = { ...(s.executor || {}), [field]: val };
+        } else if (kind === "timeout_sec") {
+          const trimmed = String(val ?? "").trim();
+          const n = trimmed === "" ? 0 : Math.max(0, Math.floor(Number(trimmed)));
+          if (Number.isFinite(n) && n > 0) {
+            s.executor = { ...(s.executor || {}) };
+            s.executor.budget = { ...(s.executor.budget || {}), timeoutSec: n };
+          } else if (s.executor?.budget) {
+            delete s.executor.budget.timeoutSec;
+            if (Object.keys(s.executor.budget).length === 0) delete s.executor.budget;
+          }
         } else if (kind === "pass_when") {
           const edges = getEdges(s.transitions?.on_pass);
           if (edges[idx]) edges[idx].when = val;
@@ -1752,6 +1774,7 @@ export default class AgenticWorkflowBuilder extends View {
                               .child(div().size(7).rounded_full().bg(status === "running" ? "#60a5fa" : status === "passed" ? "#34d399" : status === "waiting_human" ? "#fbbf24" : status === "failed" ? "#f87171" : "#4b5563"))
                               .child(div().text_size(13).text_color("#f3f4f6").truncate().child(step.name || step.id))
                               .child(div().px(6).py(1).rounded(5).bg("#3b82f622").text_size(10).text_color("#93c5fd").child(isSubworkflow ? "Sub-workflow" : `${step.executor?.agent || "orchestrator"} · ${step.executor?.effort || "medium"}`))
+                              .when(!isSubworkflow && step.executor?.budget?.timeoutSec > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#f59e0b22").text_size(10).text_color("#fbbf24").child(`⏱ ${step.executor.budget.timeoutSec}s`)))
                               .when(isForEach, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("⚡ for_each")))
                               .when(parallelPeers.size > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("∥ Parallel")))
                               .when(failList.length > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#dc262626").text_size(10).text_color("#fca5a5").child(`↺ ${failList.length} loop`)))
@@ -2096,6 +2119,41 @@ export default class AgenticWorkflowBuilder extends View {
                                           this.dropdown(`ef-${step.id}`, step.executor?.effort || "medium", effortOpts, (val, cx) => {
                                             this.mutateDoc((d) => { d.steps[idx].executor = { ...(d.steps[idx].executor || {}), effort: val }; }, cx);
                                           }, { fullWidth: true })
+                                        )
+                                    )
+                                )
+                                .child(
+                                  v_flex().gap(3)
+                                    .child(this.subLabel("Timeout (sec)"))
+                                    .child(
+                                      h_flex().gap(5).items_center()
+                                        .child(
+                                          div().w(160).child(
+                                            this.inlineField(
+                                              `tout-${step.id}`,
+                                              "timeout_sec",
+                                              step.id,
+                                              0,
+                                              step.executor?.budget?.timeoutSec > 0 ? String(step.executor.budget.timeoutSec) : "",
+                                              "none (default)"
+                                            )
+                                          )
+                                        )
+                                        .when(step.executor?.budget?.timeoutSec > 0, (r) =>
+                                          r.child(
+                                            this.pill(`tout-clr-${step.id}`, "✕", false, (_, cx) => {
+                                              if (this.activeEdit?.kind === "timeout_sec" && this.activeEdit.stepId === step.id) {
+                                                this.activeEdit = null;
+                                              }
+                                              this.mutateDoc((d) => {
+                                                const b = d.steps[idx]?.executor?.budget;
+                                                if (b) {
+                                                  delete b.timeoutSec;
+                                                  if (Object.keys(b).length === 0) delete d.steps[idx].executor.budget;
+                                                }
+                                              }, cx);
+                                            })
+                                          )
                                         )
                                     )
                                 )
