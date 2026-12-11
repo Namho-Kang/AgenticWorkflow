@@ -712,27 +712,7 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   newBlankWorkflow(cx) {
-    const doc = {
-      specVersion: SPEC_VERSION,
-      kind: "AgenticWorkflow",
-      orchestration: "orchestrator",
-      metadata: { id: "new-workflow", name: "Untitled Workflow", version: "0.1.0" },
-      workspace: { dir: "", variables: [] },
-      steps: [
-        {
-          id: "step_1",
-          name: "Step 1",
-          trigger: { type: "manual" },
-          inputs: [],
-          executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
-          verification: [],
-          outputs: [],
-          transitions: { on_pass: { goto: "END" } },
-          custom_instructions: "",
-          instructions: "",
-        },
-      ],
-    };
+    const doc = createBlankWorkflow(SPEC_VERSION, this.workspaceLists);
     doc.steps[0].instructions = buildFullStepInstructions(doc.steps[0], doc);
     this.expanded = new Set(["step_1"]);
     this.activeEdit = null;
@@ -3131,6 +3111,13 @@ export default class AgenticWorkflowBuilder extends View {
                     )
                     .child(
                       h_flex().justify_end().gap(8)
+                        .when(tab === "runtime", (r) =>
+                          r.child(
+                            div().id("b-exp-install").px(12).py(6).rounded(7).bg("#10b981").text_size(11).text_color("#ffffff").cursor_pointer()
+                              .on_click((_, cx) => cx.spawn((cx) => this.installToProject(doc, activeRuntimeId, cx)))
+                              .child("Install to Project")
+                          )
+                        )
                         .child(
                           div().id("b-exp-save").px(12).py(6).rounded(7).bg("#3b82f6").text_size(11).text_color("#ffffff").cursor_pointer()
                             .on_click((_, cx) => cx.spawn((cx) => this.exportToFile(doc, activeRuntimeId, cx)))
@@ -3160,6 +3147,46 @@ export default class AgenticWorkflowBuilder extends View {
       notify({ title: "AgenticWorkflow", body: "YAML formatted." });
       cx.notify();
     }
+  }
+
+  async installToProject(doc, runtimeId, cx) {
+    if (checking()) return;
+    const st = getState();
+    let targetDir = String(doc?.workspace?.dir || st.loadedFolder || "").trim();
+    if (!targetDir) {
+      targetDir = String((await pickFolder({ prompt: "Choose project directory to install workflow & per-step commands" })) || "").trim();
+    }
+    if (!targetDir) return;
+    targetDir = targetDir.replace(/\/+$/, "");
+    if (targetDir.endsWith("/.agenticWorkflows") || targetDir.endsWith("/local-workflows")) {
+      targetDir = targetDir.replace(/\/(\.agenticWorkflows|local-workflows)$/, "");
+    }
+    const wfId = slugify(doc?.metadata?.id || "workflow").replace(/_/g, "-");
+    const yamlText = serializeYaml(doc);
+    const wfPath = `${targetDir}/.agenticWorkflows/${wfId}.yaml`;
+    const wr = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "write", wfPath, yamlText]);
+    if (wr.code !== 0) {
+      notify({ title: "AgenticWorkflow", body: `Failed to write ${wfPath}: ${wr.stderr || wr.stdout}` });
+      return;
+    }
+    const rt = runtimeId && runtimeId !== "portable" ? runtimeId : "claude-code";
+    const inst = await exec(NODE_BIN, [
+      `${REPO_ROOT}/scripts/install-workflow.mjs`,
+      "--runtime", rt,
+      "--workflow", wfPath,
+      "--target", targetDir,
+      "--skip-validate",
+    ]);
+    if (inst.code !== 0) {
+      notify({ title: "AgenticWorkflow", body: `Install failed: ${inst.stderr || inst.stdout}` });
+      return;
+    }
+    if (["claude-code", "codex", "antigravity", "opencode", "hermes", "kiro"].includes(rt)) {
+      await exec(NODE_BIN, [`${REPO_ROOT}/scripts/install-skill.mjs`, "--provider", rt, "--target", targetDir]);
+    }
+    notify({ title: "AgenticWorkflow", body: `Installed "${doc?.metadata?.name || wfId}" + per-step commands for ${rt} into ${targetDir}` });
+    this.exportModalOpen = false;
+    cx.notify();
   }
 
   async exportToFile(doc, runtimeId, cx) {

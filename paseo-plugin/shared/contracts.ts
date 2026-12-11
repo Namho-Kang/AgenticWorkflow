@@ -572,6 +572,24 @@ export const workflowFsListRpc = defineRpc({
   }),
 });
 
+export const workflowInstallRpc = defineRpc({
+  name: "workflow.install",
+  input: z.object({
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    runtimeId: z.string().optional(),
+    doc: WorkflowDocSchema,
+    yaml: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    runtimeId: z.string(),
+    targetDir: z.string(),
+    filesWritten: z.array(z.string()),
+    error: z.string().optional(),
+  }),
+});
+
 export const workflowEventsSub = defineSubscription({
   name: "workflow.events",
   input: z.object({

@@ -30,6 +30,7 @@ import {
   type WorkflowStep,
   type WorkflowTrigger,
   workflowFsListRpc,
+  workflowInstallRpc,
   workflowListRpc,
   workflowLoadRpc,
   workflowParseRpc,
@@ -145,6 +146,7 @@ export function WorkflowBuilderCore({
   const parseYamlRpc = useRpc(workflowParseRpc);
   const stringifyDocRpc = useRpc(workflowStringifyRpc);
   const fetchProviders = useRpc(workflowProvidersRpc);
+  const installWorkflowRpc = useRpc(workflowInstallRpc);
   const listFs = useRpc(workflowFsListRpc);
 
   const [modeTab, setModeTab] = useState<"builder" | "yaml">("builder");
@@ -599,7 +601,7 @@ export function WorkflowBuilderCore({
   });
 
   const handleNewWorkflow = useCallback(() => {
-    const starter = createBlankWorkflow();
+    const starter = createBlankWorkflow(undefined, workspaceLists);
     setSelectedFilePath(undefined);
     lastLoadedPathRef.current = undefined;
     setDoc(starter);
@@ -615,7 +617,7 @@ export function WorkflowBuilderCore({
     setModeTab("builder");
     setExpandedSteps({ [starter.steps[0].id]: true });
     toast.show("Created new workflow draft", { variant: "info" });
-  }, [toast, workspaceKey]);
+  }, [toast, workspaceKey, workspaceLists]);
 
   const localDiagnostics = useMemo(() => computeLocalDiagnostics(doc), [doc]);
   const allDiagnostics = useMemo(() => {
@@ -744,7 +746,10 @@ export function WorkflowBuilderCore({
 
   const stepIds = (doc?.steps ?? []).map((s) => s.id);
   const allTargets = [...stepIds, ...TERMINAL_TARGETS];
-  const declaredVars = doc?.workspace?.variables ?? [];
+  const declaredVars = normalizeVariableNames([
+    ...(doc?.workspace?.variables ?? []),
+    ...(workspaceLists?.variables ?? []),
+  ]);
 
   const applyArtifactExt = useCallback(
     (kind: "inputs" | "outputs", stepIdx: number, itemIdx: number, nextExt: string) => {
@@ -868,11 +873,27 @@ export function WorkflowBuilderCore({
                   key={`${kind}-${stepIdx}-${itemIdx}-var-${v}`}
                   accessibilityRole="button"
                   accessibilityLabel={`Append variable ${v}`}
-                  onPress={() =>
+                  onPress={() => {
                     onChangeName(
                       joinFilenameParts(appendVarToFilenameBase(parts.base, v), parts.ext),
-                    )
-                  }
+                    );
+                    if (!(doc?.workspace?.variables ?? []).includes(v)) {
+                      const catalogOpts = normalizeVariableOptions(workspaceLists?.variableOptions ?? {});
+                      updateDoc((prev) => {
+                        const nextVars = normalizeVariableNames([
+                          ...(prev.workspace?.variables ?? []),
+                          v,
+                        ]);
+                        const nextOpts = normalizeVariableOptions(prev.workspace?.variableOptions);
+                        if (catalogOpts[v]?.length) {
+                          nextOpts[v] = normalizeAssignees([...(nextOpts[v] ?? []), ...catalogOpts[v]]);
+                        }
+                        const ws = { ...(prev.workspace ?? {}), variables: nextVars };
+                        if (Object.keys(nextOpts).length > 0) ws.variableOptions = nextOpts;
+                        return { ...prev, workspace: ws };
+                      });
+                    }
+                  }}
                   style={{
                     paddingHorizontal: 6,
                     paddingVertical: 2,
@@ -5408,8 +5429,43 @@ export function WorkflowBuilderCore({
               ))}
             </View>
             <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-              Select and copy the generated output below.
+              {exportTab === "runtime"
+                ? "Install workflow YAML and per-step chat commands directly into this workspace, or copy the guide below."
+                : "Select and copy the generated output below."}
             </Text>
+            {exportTab === "runtime" && (
+              <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={async () => {
+                    if (!doc) return;
+                    try {
+                      const res = await installWorkflowRpc({
+                        workspaceId,
+                        cwd: effectiveCwd,
+                        runtimeId: selectedProvider || "claude-code",
+                        doc,
+                        yaml: exportYamlText || undefined,
+                      });
+                      if (!res.ok) {
+                        toast.error(res.error || "Install failed");
+                        return;
+                      }
+                      toast.show(
+                        `Installed ${res.filesWritten.length} file(s) for ${res.runtimeId} into ${res.targetDir}`,
+                        { variant: "info" },
+                      );
+                      setExportModalOpen(false);
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : "Install failed");
+                    }
+                  }}
+                  style={btnStyle({ active: true })}
+                >
+                  <Text style={btnTextStyle({ active: true })}>Install to Project</Text>
+                </Pressable>
+              </View>
+            )}
             <ScrollView
               style={{
                 maxHeight: 280,

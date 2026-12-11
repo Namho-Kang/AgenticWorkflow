@@ -2188,7 +2188,13 @@ test("scanWorkspaceLists & variableOptions/assignee catalog helpers work consist
       filePath: ".agents/workflows/wf-demo-plan.md",
     });
 
-    const { generateInstallPlan } = await import("./install-workflow.mjs");
+    const { generateInstallPlan, installWorkflowToTarget } = await import("./install-workflow.mjs");
+    const { createBlankWorkflow } = await import("../core/builder-core.js");
+    const seeded = createBlankWorkflow("0.4", lists);
+    assert.deepEqual(seeded.workspace.assignees, ["Alice", "Bob", "QA Lead", "Global Ops"]);
+    assert.deepEqual(seeded.workspace.variables, ["ticket_id", "env", "region", "release_tag"]);
+    assert.deepEqual(seeded.workspace.variableOptions.env, ["dev", "staging", "prod"]);
+
     const registry = JSON.parse(fs.readFileSync(path.resolve("spec/runtime-profiles.json"), "utf8"));
     const kiroPlan = generateInstallPlan(doc, "specVersion: '0.4'\n", registry.runtimes.kiro);
     const kiroPaths = kiroPlan.files.map((f) => f.path);
@@ -2198,6 +2204,17 @@ test("scanWorkspaceLists & variableOptions/assignee catalog helpers work consist
     const claudePaths = claudePlan.files.map((f) => f.path);
     assert.ok(claudePaths.includes(".claude/commands/wf-demo.md"));
     assert.ok(claudePaths.includes(".claude/commands/wf-demo-plan.md"));
+
+    // 1-click installWorkflowToTarget writes workflow + steering + per-step commands
+    const installOutDir = path.join(tmpRoot, "installed-target");
+    const installed = installWorkflowToTarget({
+      doc,
+      rawYaml: "specVersion: '0.4'\nkind: AgenticWorkflow\n",
+      runtimeId: "kiro",
+      targetDir: installOutDir,
+    });
+    assert.ok(installed.filesWritten.includes(".kiro/prompts/wf-demo-plan.md"));
+    assert.ok(fs.existsSync(path.join(installOutDir, ".kiro/prompts/wf-demo-plan.md")));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

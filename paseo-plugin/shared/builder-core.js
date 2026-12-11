@@ -506,8 +506,21 @@ export function createEmptyStep(index, prevStepId) {
   };
 }
 
-export function createBlankWorkflow(specVersion = "0.4") {
+export function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) {
   const step1 = createEmptyStep(0);
+  const seedVars = normalizeVariableNames(workspaceLists?.variables);
+  const seedVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions);
+  const seedAssignees = normalizeAssignees(workspaceLists?.assignees);
+  const workspace = {
+    dir: "",
+    variables: seedVars,
+  };
+  if (Object.keys(seedVarOpts).length > 0) {
+    workspace.variableOptions = seedVarOpts;
+  }
+  if (seedAssignees.length > 0) {
+    workspace.assignees = seedAssignees;
+  }
   const doc = {
     specVersion: String(specVersion || "0.4"),
     kind: "AgenticWorkflow",
@@ -517,10 +530,7 @@ export function createBlankWorkflow(specVersion = "0.4") {
       name: "Untitled Workflow",
       version: "0.1.0",
     },
-    workspace: {
-      dir: "",
-      variables: [],
-    },
+    workspace,
     steps: [step1],
   };
   return syncAutoStepInstructions(doc);

@@ -84,7 +84,14 @@ export declare function generateStructuredStepPrompt(
 export declare function buildFullStepInstructions(step: WorkflowStep, doc: WorkflowDoc): string;
 export declare function syncAutoStepInstructions(doc: WorkflowDoc): WorkflowDoc;
 export declare function createEmptyStep(index: number, prevStepId?: string): WorkflowStep;
-export declare function createBlankWorkflow(specVersion?: string): WorkflowDoc;
+export declare function createBlankWorkflow(
+  specVersion?: string,
+  workspaceLists?: {
+    assignees?: string[];
+    variables?: string[];
+    variableOptions?: Record<string, string[]>;
+  } | null,
+): WorkflowDoc;
 export declare function computeBuilderGraph(steps?: WorkflowStep[]): {
   incomingByStep: Map<string, Array<{ stepId: string; stepName: string; kind: "pass" | "fail" }>>;
   parallelPeersByStep: Map<string, Set<string>>;

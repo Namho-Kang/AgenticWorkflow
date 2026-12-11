@@ -386,11 +386,30 @@ export default class AgenticWorkflowCanvas extends View {
         logs: [],
       });
       this.syncVarInputs(parsed, nextVarValues, cx, { syncValues: true, prune: true });
+      this.refreshWorkspaceLists(this.resolveWorkingDir(nextSt), cx);
       await this.checkResumableCheckpoint(parsed, fp, this.resolveWorkingDir(nextSt), cx);
       cx.notify();
     } catch (err) {
       notify({ title: "AgenticWorkflow", body: String(err) });
     }
+  }
+
+  refreshWorkspaceLists(rawDir, cx) {
+    if (checking()) return;
+    const dir = String(rawDir || "").trim();
+    if (!dir) return;
+    const seq = (this.listScanSeq = (this.listScanSeq || 0) + 1);
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/detect-env.mjs`, "--agents-only", "--project", dir]);
+        if (seq !== this.listScanSeq || res.code !== 0 || !res.stdout) return;
+        const parsed = JSON.parse(res.stdout);
+        if (parsed?.workspaceLists && typeof parsed.workspaceLists === "object") {
+          updateSharedState({ workspaceLists: parsed.workspaceLists });
+          cx.notify();
+        }
+      } catch (_) {}
+    });
   }
 
   async openYamlFile(cx) {

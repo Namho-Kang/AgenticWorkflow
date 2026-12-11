@@ -598,7 +598,7 @@ function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { hea
     else argv.push('--prompt', prompt);
   } else if (kind === 'kiro') {
     argv.push('chat');
-    if (headlessDirect) argv.push('--no-interactive');
+    if (headlessDirect) argv.push('--no-interactive', '--trust-all-tools');
     if (model) argv.push('--model', model);
     if (effort) argv.push('--effort', effort);
     if (agent) argv.push('--agent', agent);

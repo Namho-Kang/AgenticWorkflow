@@ -20,6 +20,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
 import { scanAllRuntimeAgents } from './detect-env.mjs';
+import { installWorkflowToTarget } from './install-workflow.mjs';
 import { SPEC_VERSION } from './spec-version.mjs';
 import {
   discoverTriggerableWorkflows,
@@ -267,6 +268,53 @@ function handleAgentsApi(reqUrl, res) {
     sendJson(res, 200, { ok: true, ...scanned });
   } catch (err) {
     sendJson(res, 500, { ok: false, error: err.message, runtimes: {} });
+  }
+}
+
+async function handleWorkflowInstallApi(req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+    return;
+  }
+  try {
+    const raw = await readRequestBody(req);
+    const body = raw ? JSON.parse(raw) : {};
+    const yamlText = typeof body.yaml === 'string' ? body.yaml : '';
+    const runtimeId = String(body.runtimeId || 'claude-code').trim();
+    if (!yamlText.trim()) {
+      sendJson(res, 400, { ok: false, error: 'Missing workflow YAML content' });
+      return;
+    }
+    const rawTarget = expandUserPath(body.targetDir || '');
+    let targetDir = rawTarget ? path.resolve(rawTarget) : ROOT;
+    const baseName = path.basename(targetDir);
+    if (baseName === '.agenticWorkflows' || baseName === 'local-workflows') {
+      targetDir = path.dirname(targetDir);
+    }
+    const result = installWorkflowToTarget({
+      doc: body.doc && typeof body.doc === 'object' ? body.doc : null,
+      rawYaml: yamlText,
+      runtimeId,
+      targetDir,
+    });
+    // Also ensure author & runner skills are installed for this runtime in targetDir (best-effort)
+    const skillProviders = new Set(['claude-code', 'codex', 'antigravity', 'opencode', 'hermes', 'kiro']);
+    let skillsInstalled = false;
+    if (skillProviders.has(runtimeId)) {
+      try {
+        const resSkill = spawnSync(
+          process.execPath,
+          [path.join(ROOT, 'scripts', 'install-skill.mjs'), '--provider', runtimeId, '--target', targetDir],
+          { encoding: 'utf8', timeout: 8000 }
+        );
+        skillsInstalled = resSkill.status === 0;
+      } catch {
+        // ignore best-effort skill install
+      }
+    }
+    sendJson(res, 200, { ok: true, ...result, skillsInstalled });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message });
   }
 }
 
@@ -1459,6 +1507,10 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath === '/api/workflows/save') {
     handleWorkflowSaveApi(req, res);
+    return;
+  }
+  if (urlPath === '/api/workflows/install') {
+    handleWorkflowInstallApi(req, res);
     return;
   }
   if (urlPath === '/api/run-step') {

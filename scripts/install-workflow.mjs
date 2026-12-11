@@ -706,7 +706,7 @@ export function generateInstallPlan(doc, rawYaml, profile) {
   return { wfId, wfName, workflowPath, stepResolutions, files };
 }
 
-function mergeMarkedSection(existingContent, markerId, sectionContent) {
+export function mergeMarkedSection(existingContent, markerId, sectionContent) {
   const startTag = `<!-- ${markerId}:start -->`;
   const endTag = `<!-- ${markerId}:end -->`;
   const block = `${startTag}\n${sectionContent.trim()}\n${endTag}`;
@@ -720,6 +720,45 @@ function mergeMarkedSection(existingContent, markerId, sectionContent) {
   }
   const trimmed = existingContent.trimEnd();
   return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+}
+
+export function installWorkflowToTarget({
+  doc,
+  rawYaml,
+  runtimeId,
+  targetDir,
+  profilesPath = DEFAULT_PROFILES_PATH,
+}) {
+  const registry = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+  const profile = registry.runtimes?.[runtimeId];
+  if (!profile) {
+    throw new Error(`Unknown runtime "${runtimeId}". Available: ${Object.keys(registry.runtimes || {}).join(', ')}`);
+  }
+  const parsedDoc = doc || parseYaml(rawYaml);
+  if (!parsedDoc || !Array.isArray(parsedDoc.steps) || parsedDoc.steps.length === 0) {
+    throw new Error('Workflow must define at least one step.');
+  }
+  const plan = generateInstallPlan(parsedDoc, rawYaml, profile);
+  const targetRoot = path.resolve(targetDir || '.');
+  const filesWritten = [];
+  for (const file of plan.files) {
+    const dest = path.join(targetRoot, file.path);
+    let finalContent = file.content;
+    if (file.mode === 'merge-section') {
+      const existing = fs.existsSync(dest) ? fs.readFileSync(dest, 'utf8') : '';
+      finalContent = mergeMarkedSection(existing, file.markerId, file.content);
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, finalContent, 'utf8');
+    filesWritten.push(file.path);
+  }
+  return {
+    wfId: plan.wfId,
+    wfName: plan.wfName,
+    runtimeId: profile.id,
+    targetDir: targetRoot,
+    filesWritten,
+  };
 }
 
 // ---------------------------------------------------------------------------

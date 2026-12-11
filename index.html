@@ -966,8 +966,9 @@
           <select id="install-runtime-select" class="st-input px-3 py-1.5 text-xs font-semibold" style="background-color: var(--panel); border-color: var(--line);"></select>
         </div>
         <div class="flex items-center gap-2">
+          <button id="btn-install-to-project" type="button" class="st-btn st-btn--primary px-3.5 py-1.5 text-xs" title="Write workflow YAML, per-step chat commands, and skills directly into project folder">Install to Project</button>
           <button id="btn-copy-install-sh" type="button" class="st-btn px-3 py-1.5 text-xs">Copy .sh script</button>
-          <button id="btn-download-install-sh" type="button" class="st-btn st-btn--primary px-3.5 py-1.5 text-xs">Download install.sh</button>
+          <button id="btn-download-install-sh" type="button" class="st-btn px-3 py-1.5 text-xs">Download install.sh</button>
         </div>
       </div>
 
@@ -1865,8 +1866,21 @@
         };
       }
 
-      function createBlankWorkflow(specVersion = "0.4") {
+      function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) {
         const step1 = createEmptyStep(0);
+        const seedVars = normalizeVariableNames(workspaceLists?.variables);
+        const seedVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions);
+        const seedAssignees = normalizeAssignees(workspaceLists?.assignees);
+        const workspace = {
+          dir: "",
+          variables: seedVars,
+        };
+        if (Object.keys(seedVarOpts).length > 0) {
+          workspace.variableOptions = seedVarOpts;
+        }
+        if (seedAssignees.length > 0) {
+          workspace.assignees = seedAssignees;
+        }
         const doc = {
           specVersion: String(specVersion || "0.4"),
           kind: "AgenticWorkflow",
@@ -1876,10 +1890,7 @@
             name: "Untitled Workflow",
             version: "0.1.0",
           },
-          workspace: {
-            dir: "",
-            variables: [],
-          },
+          workspace,
           steps: [step1],
         };
         return syncAutoStepInstructions(doc);
@@ -11642,7 +11653,7 @@ steps:
       const renderFilenamePartsRow = ({ kind, stepIdx, itemIdx, fullName, deleteBtnHtml }) => {
         const parts = splitArtifactFilename(fullName);
         const missingExt = !parts.ext;
-        const allVars = uniqueStringList([...wfVariables, ...(parts.varName ? [parts.varName] : [])]);
+        const allVars = uniqueStringList([...wfVariables, ...catalogVars, ...(parts.varName ? [parts.varName] : [])]);
         return `
           <div class="flex items-center gap-1">
             <input type="text" data-kind="${kind}" data-step-idx="${stepIdx}" data-item-idx="${itemIdx}" data-part="stem" value="${escapeHtml(parts.stem)}" class="vb-file-part st-input flex-1 min-w-0 px-2 py-1.5 text-xs font-mono" style="background-color: var(--panel);" placeholder="analysis" title="File name (typing analysis.md auto-splits .md)" />
@@ -14675,7 +14686,7 @@ steps:
 
     function startBlankWorkflow({ focusName = true, toastMsg = 'Started a new blank workflow' } = {}) {
       const profile = getActiveRuntimeProfile();
-      const blank = AWF_BUILDER_CORE.createBlankWorkflow(SPEC_VERSION);
+      const blank = AWF_BUILDER_CORE.createBlankWorkflow(SPEC_VERSION, state.workspaceLists);
       if (blank.steps?.[0]?.executor) {
         blank.steps[0].executor.agent = profile.agents?.[0] || 'orchestrator';
         blank.steps[0].executor.model = profile.defaultModel || 'orchestrator';
@@ -15245,18 +15256,30 @@ steps:
       });
 
       const hasUltracode = stepResolutions.some((r) => r.effort.value === 'ultracode');
+      const fullChatCmd = AWF_BUILDER_CORE.getStepChatCommand(wfId, '', profile.id);
+      const stepCmdRows = stepResolutions.map(({ step }) => {
+        const info = AWF_BUILDER_CORE.getStepChatCommand(wfId, step.id, profile.id);
+        return `| \`${step.id}\` | ${step.name || step.id} | \`${info.command}\` | \`${info.filePath}\` |`;
+      });
       const overviewLines = [
         `## AgenticWorkflow: ${wfName} (\`${wfId}\`)`,
         '',
         `- Source of truth: \`${workflowPath}\``,
         `- Runtime profile: **${profile.name}** (\`${profile.id}\`)`,
+        `- Full workflow command: \`${fullChatCmd.command}\``,
         '',
         '| Step ID | Name | Model | Effort | On Pass | On Fail |',
         '| :--- | :--- | :--- | :--- | :--- | :--- |',
         ...rows,
         '',
+        '### Per-Step Execution Commands (Single Step Only)',
+        '| Step ID | Name | Chat Command | Prompt File |',
+        '| :--- | :--- | :--- | :--- |',
+        ...stepCmdRows,
+        '',
         '### Execution Rules',
         '- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.',
+        '- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.',
         '- On `on_fail`, inject failure artifacts into the target step\'s `required: false` slots and never exceed `bounds.max`.',
         '- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).',
       ];
@@ -15328,6 +15351,73 @@ steps:
             '',
           ].join('\n'),
         });
+      }
+
+      if (strategy !== 'bot-adapter') {
+        const wfVars = AWF_BUILDER_CORE.getWorkflowVariables(doc);
+        const wfVarOpts = AWF_BUILDER_CORE.normalizeVariableOptions(doc.workspace?.variableOptions);
+        const varSummary = wfVars
+          .map((v) => `\`{${v}}\`${wfVarOpts[v]?.length ? ` (options: ${wfVarOpts[v].join(', ')})` : ''}`)
+          .join(', ');
+        if (strategy !== 'hermes') {
+          files.push({
+            path: fullChatCmd.filePath,
+            mode: 'write',
+            content: [
+              '---',
+              `description: ${escapeYamlScalar(`Run the full "${wfName}" AgenticWorkflow (${workflowPath}).`)}`,
+              '---',
+              '',
+              `# Run Workflow: ${wfName} (\`${wfId}\`)`,
+              '',
+              `Read \`${workflowPath}\` in full and execute it strictly using the \`agenticworkflow-runner\` rules.`,
+              '',
+              '- If `$ARGUMENTS` contains `step=<id>` (or a single step ID), run ONLY that step and stop.',
+              '- If `$ARGUMENTS` contains `from=<id>`, start from step `<id>` and continue to `END`.',
+              '- Parse any `key=value` variable pairs from `$ARGUMENTS`.',
+              ...(wfVars.length > 0 ? [`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`] : []),
+              '',
+              '## Steps',
+              ...stepResolutions.map(({ step }) => {
+                const info = AWF_BUILDER_CORE.getStepChatCommand(wfId, step.id, profile.id);
+                return `- \`${step.id}\` (${step.name || step.id}) — single-step command: \`${info.command}\``;
+              }),
+              '',
+            ].join('\n'),
+          });
+        }
+        for (const { step, model, effort } of stepResolutions) {
+          const info = AWF_BUILDER_CORE.getStepChatCommand(wfId, step.id, profile.id);
+          files.push({
+            path: info.filePath,
+            mode: 'write',
+            content: [
+              '---',
+              `description: ${escapeYamlScalar(`Run ONLY step "${step.name || step.id}" (${step.id}) from ${wfName} (${wfId}).`)}`,
+              '---',
+              '',
+              `# Run Single Step: ${step.name || step.id} (\`${step.id}\`)`,
+              '',
+              `Execute **ONLY** step \`${step.id}\` from \`${workflowPath}\` (workflow: **${wfName}**).`,
+              '',
+              '## Single-Step Rules',
+              `1. Load \`${workflowPath}\` and locate step \`${step.id}\`.`,
+              '2. If the user passed arguments (`$ARGUMENTS`), parse any `key=value` variable overrides from them.',
+              wfVars.length > 0
+                ? `3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`
+                : '3. No dynamic workspace variables are required for this workflow.',
+              ...(step.assignee ? [`4. Step assignee: \`${step.assignee}\`.`] : []),
+              '5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.',
+              '6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).',
+              '7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.',
+              '',
+              '---',
+              '',
+              summarizeStepContractForInstall(step, model, effort, workflowPath),
+              '',
+            ].join('\n'),
+          });
+        }
       }
 
       return { wfId, wfName, workflowPath, stepResolutions, files };
@@ -15739,6 +15829,44 @@ steps:
 
     document.getElementById('btn-copy-cli-cmd').addEventListener('click', () => {
       copyTextToClipboard(el.installCliCmd.textContent, 'Copied CLI installer commands');
+    });
+
+    document.getElementById('btn-install-to-project')?.addEventListener('click', async () => {
+      if (!state.currentWorkflow || !state.lastInstallPlan) return;
+      if (window.location.protocol === 'file:') {
+        showToast('Direct project install requires local server (node scripts/serve.mjs). Use Download install.sh instead.', true);
+        return;
+      }
+      const profile = getActiveRuntimeProfile();
+      const rawDir =
+        state.currentWorkflow?.workspace?.dir ||
+        (state.currentFilePath ? state.currentFilePath.replace(/[\\/][^\\/]+$/, '') : '') ||
+        state.loadedFolderPath ||
+        '';
+      const btn = document.getElementById('btn-install-to-project');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('./api/workflows/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            runtimeId: profile.id,
+            yaml: el.yamlInput.value,
+            doc: state.currentWorkflow,
+            targetDir: rawDir,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          showToast(data?.error || 'Project install failed (local serve.mjs required)', true);
+          return;
+        }
+        showToast(`Installed ${data.filesWritten?.length || 0} file(s) for ${profile.name} → ${data.targetDir}${data.skillsInstalled ? ' (+ skills)' : ''}`);
+      } catch (err) {
+        showToast(`Install failed: ${err?.message || err}`, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     });
 
     document.getElementById('btn-copy-install-sh').addEventListener('click', () => {

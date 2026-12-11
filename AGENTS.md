@@ -42,6 +42,7 @@ scripts/
   install-workflow.mjs             Installs a specific workflow YAML into a target project
   install-skill.mjs                Installs author & runner skills into provider directories
   install-herdr-mods.mjs           Installs Herdr GPUI mods into ~/.config/herdr-app/mods/
+  setup.mjs                        One-shot setup (core sync + env detect + skills + Herdr + Paseo)
   export-ui.mjs                    Converts a workflow YAML to Google A2UI or Thesys OpenUI
 docs/
   environment-install-guide.md     Runtime capability matrix and manual setup notes
