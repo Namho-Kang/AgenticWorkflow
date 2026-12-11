@@ -3439,14 +3439,44 @@ export default class AgenticWorkflowCanvas extends View {
             .children(
               docVars.map((v) => {
                 const inp = this.varInputs.get(v);
-                return h_flex().id(`rv-${v}`).items_center().gap(5).px(6).py(2).rounded(6).bg("#181b22").border_1().border_color("#2d323e")
+                const rawOpts = [
+                  ...(Array.isArray(doc.workspace?.variableOptions?.[v]) ? doc.workspace.variableOptions[v] : []),
+                  ...(Array.isArray(st.workspaceLists?.variableOptions?.[v]) ? st.workspaceLists.variableOptions[v] : []),
+                ];
+                const opts = [...new Set(rawOpts.map((o) => String(o || "").trim()).filter(Boolean))];
+                const curVal = String(st.varValues?.[v] || "");
+                return h_flex().id(`rv-${v}`).items_center().gap(5).px(6).py(2).rounded(6).bg("#181b22").border_1().border_color("#2d323e").flex_wrap()
                   .child(div().text_size(10.5).text_color("#93c5fd").flex_none().child(`{${v}}`))
+                  .when(opts.length > 0, (r) =>
+                    r.children(
+                      opts.map((opt, oIdx) => {
+                        const active = curVal === opt;
+                        return div()
+                          .id(`rv-opt-${v}-${oIdx}`)
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(active ? "#3b82f6" : "#111318")
+                          .border_1()
+                          .border_color(active ? "#60a5fa" : "#2d323e")
+                          .text_size(10)
+                          .text_color(active ? "#ffffff" : "#cbd5e1")
+                          .cursor_pointer()
+                          .on_click((_, cx) => {
+                            if (inp) inp.set_value(opt);
+                            setState({ varValues: { ...(getState().varValues || {}), [v]: opt } });
+                            cx.notify();
+                          })
+                          .child(opt);
+                      })
+                    )
+                  )
                   .child(
                     inp
                       ? div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5)
                           .child(Input.new(inp))
                       : div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5).text_color("#64748b").truncate()
-                          .child(st.varValues?.[v] || "…")
+                          .child(curVal || "…")
                   );
               })
             )

@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getStepChatCommand } from '../core/builder-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -437,18 +438,30 @@ function buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepResolutio
   });
 
   const hasUltracode = stepResolutions.some((r) => r.effort.value === 'ultracode');
+  const fullChatCmd = getStepChatCommand(wfId, '', profile.id);
+  const stepCmdRows = stepResolutions.map(({ step }) => {
+    const cmdInfo = getStepChatCommand(wfId, step.id, profile.id);
+    return `| \`${step.id}\` | ${step.name || step.id} | \`${cmdInfo.command}\` | \`${cmdInfo.filePath}\` |`;
+  });
   const lines = [
     `## AgenticWorkflow: ${wfName} (\`${wfId}\`)`,
     '',
     `- Source of truth: \`${workflowPath}\``,
     `- Runtime profile: **${profile.name}** (\`${profile.id}\`)`,
+    `- Full workflow command: \`${fullChatCmd.command}\``,
     '',
     '| Step ID | Name | Model | Effort | On Pass | On Fail |',
     '| :--- | :--- | :--- | :--- | :--- | :--- |',
     ...rows,
     '',
+    '### Per-Step Execution Commands (Single Step Only)',
+    '| Step ID | Name | Chat Command | Prompt File |',
+    '| :--- | :--- | :--- | :--- |',
+    ...stepCmdRows,
+    '',
     '### Execution Rules',
     '- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.',
+    '- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.',
     '- On `on_fail`, inject failure artifacts into the target step\'s `required: false` slots and never exceed `bounds.max`.',
     '- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).',
   ];
@@ -468,6 +481,93 @@ function escapeYamlScalar(str) {
     return JSON.stringify(s);
   }
   return s;
+}
+
+function buildSingleStepCommandMarkdown(doc, stepResolution, profile, workflowPath) {
+  const { step, model, effort } = stepResolution;
+  const wfId = doc.metadata?.id || 'workflow';
+  const wfName = doc.metadata?.name || wfId;
+  const wfDir = doc.workspace?.dir || '';
+  const vars = Array.isArray(doc.workspace?.variables) ? doc.workspace.variables.filter(Boolean) : [];
+  const varOpts = doc.workspace?.variableOptions && typeof doc.workspace.variableOptions === 'object'
+    ? doc.workspace.variableOptions
+    : {};
+  const desc = `Run ONLY step "${step.name || step.id}" (${step.id}) from ${wfName} (${wfId}).`;
+  const lines = [
+    '---',
+    `description: ${escapeYamlScalar(desc)}`,
+    '---',
+    '',
+    `# Run Single Step: ${step.name || step.id} (\`${step.id}\`)`,
+    '',
+    `Execute **ONLY** step \`${step.id}\` from \`${workflowPath}\` (workflow: **${wfName}**).`,
+    '',
+    '## Single-Step Rules',
+    `1. Load \`${workflowPath}\` and locate step \`${step.id}\`.`,
+    '2. If the user passed arguments (`$ARGUMENTS`), parse any `key=value` variable overrides from them.',
+  ];
+  if (vars.length > 0) {
+    const varSummary = vars.map((v) => {
+      const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(', ')})` : '';
+      return `\`{${v}}\`${opts}`;
+    }).join(', ');
+    lines.push(`3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`);
+  } else {
+    lines.push('3. No dynamic workspace variables are required for this workflow.');
+  }
+  if (step.assignee) {
+    lines.push(`4. Step assignee: \`${step.assignee}\`.`);
+  }
+  lines.push(
+    '5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.',
+    '6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).',
+    '7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.',
+    '',
+    '---',
+    '',
+    summarizeStepContract(step, model, effort, workflowPath, wfDir),
+    '',
+  );
+  return lines.join('\n');
+}
+
+function buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, stepResolutions) {
+  const wfId = doc.metadata?.id || 'workflow';
+  const wfName = doc.metadata?.name || wfId;
+  const vars = Array.isArray(doc.workspace?.variables) ? doc.workspace.variables.filter(Boolean) : [];
+  const varOpts = doc.workspace?.variableOptions && typeof doc.workspace.variableOptions === 'object'
+    ? doc.workspace.variableOptions
+    : {};
+  const lines = [
+    '---',
+    `description: ${escapeYamlScalar(`Run the full "${wfName}" AgenticWorkflow (${workflowPath}).`)}`,
+    '---',
+    '',
+    `# Run Workflow: ${wfName} (\`${wfId}\`)`,
+    '',
+    `Read \`${workflowPath}\` in full and execute it strictly using the \`agenticworkflow-runner\` rules.`,
+    '',
+    '- If `$ARGUMENTS` contains `step=<id>` (or a single step ID), run ONLY that step and stop.',
+    '- If `$ARGUMENTS` contains `from=<id>`, start from step `<id>` and continue to `END`.',
+    '- Parse any `key=value` variable pairs from `$ARGUMENTS`.',
+  ];
+  if (vars.length > 0) {
+    const varSummary = vars.map((v) => {
+      const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(', ')})` : '';
+      return `\`{${v}}\`${opts}`;
+    }).join(', ');
+    lines.push(`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`);
+  }
+  lines.push(
+    '',
+    '## Steps',
+    ...stepResolutions.map(({ step }) => {
+      const cmd = getStepChatCommand(wfId, step.id, profile.id);
+      return `- \`${step.id}\` (${step.name || step.id}) — single-step command: \`${cmd.command}\``;
+    }),
+    '',
+  );
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +682,25 @@ export function generateInstallPlan(doc, rawYaml, profile) {
       mode: 'write',
       content: adapterYaml,
     });
+  }
+
+  if (strategy !== 'bot-adapter') {
+    const fullCmdInfo = getStepChatCommand(wfId, '', profile.id);
+    if (strategy !== 'hermes') {
+      files.push({
+        path: fullCmdInfo.filePath,
+        mode: 'write',
+        content: buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, stepResolutions),
+      });
+    }
+    for (const sr of stepResolutions) {
+      const stepCmdInfo = getStepChatCommand(wfId, sr.step.id, profile.id);
+      files.push({
+        path: stepCmdInfo.filePath,
+        mode: 'write',
+        content: buildSingleStepCommandMarkdown(doc, sr, profile, workflowPath),
+      });
+    }
   }
 
   return { wfId, wfName, workflowPath, stepResolutions, files };

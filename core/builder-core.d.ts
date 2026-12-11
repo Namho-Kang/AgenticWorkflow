@@ -5,10 +5,29 @@ export declare const DEFAULT_RETRY_INSTRUCTION: string;
 
 export declare function slugifyId(raw: string): string;
 export declare function normalizeAssignees(raw: string[] | string | null | undefined): string[];
+export declare function normalizeVariableNames(raw: string[] | string | null | undefined): string[];
+export declare function normalizeVariableOptions(
+  raw: Record<string, string[] | string> | null | undefined,
+): Record<string, string[]>;
+export declare function getWorkflowVariables(doc: WorkflowDoc | null | undefined): string[];
+export declare function getWorkflowVariableOptions(
+  doc: WorkflowDoc | null | undefined,
+  catalogOptions?: Record<string, string[] | string> | null,
+): Record<string, string[]>;
+export declare function getVariableValueOptions(
+  doc: WorkflowDoc | null | undefined,
+  varName: string,
+  catalogOptions?: Record<string, string[] | string> | null,
+): string[];
 export declare function getWorkflowAssignees(doc: WorkflowDoc | null | undefined): string[];
+export declare function getMergedAssigneeCatalog(
+  doc: WorkflowDoc | null | undefined,
+  catalogAssignees?: string[] | string | null,
+): string[];
 export declare function getStepAssigneeOptions(
   doc: WorkflowDoc | null | undefined,
   step: WorkflowStep | null | undefined,
+  catalogAssignees?: string[] | string | null,
 ): Array<{ value: string; label: string }>;
 export declare function formatStepAssigneeBadge(step: WorkflowStep | null | undefined): string;
 export declare function asArray<T>(val: T | T[] | undefined | null): T[];
@@ -139,6 +158,11 @@ export interface BranchTone {
 export declare const BRANCH_TONES: BranchTone[];
 export declare function compileWorkflowToA2UI(doc: WorkflowDoc | null | undefined): string;
 export declare function compileWorkflowToOpenUI(doc: WorkflowDoc | null | undefined): string;
+export declare function getStepChatCommand(
+  wfId: string,
+  stepId: string,
+  runtimeId?: string,
+): { command: string; filePath: string };
 export declare function buildRuntimeInstallSummary(
   doc: WorkflowDoc | null | undefined,
   runtimeId?: string,

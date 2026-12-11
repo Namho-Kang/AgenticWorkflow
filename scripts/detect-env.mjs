@@ -710,6 +710,180 @@ function parseOpenCodeJsonAgents(configPaths) {
   return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
 }
 
+export function scanWorkspaceLists(projectDir, home = os.homedir()) {
+  const rawProject = projectDir ? path.resolve(projectDir) : process.cwd();
+  const baseName = path.basename(rawProject);
+  const projectDirs =
+    baseName === '.agenticWorkflows' || baseName === 'local-workflows'
+      ? [path.dirname(rawProject), rawProject]
+      : [rawProject];
+
+  const assignees = [];
+  const variables = [];
+  const variableOptions = {};
+  const sources = [];
+
+  const cleanVarName = (raw) =>
+    String(raw ?? '')
+      .trim()
+      .replace(/^\{+|\}+$/g, '')
+      .replace(/[^a-zA-Z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+
+  const addAssignee = (raw) => {
+    const s = String(raw ?? '').trim();
+    if (s) assignees.push(s);
+  };
+
+  const addVar = (rawName, rawOpts = null) => {
+    const k = cleanVarName(rawName);
+    if (!k) return;
+    variables.push(k);
+    if (rawOpts) {
+      const list = Array.isArray(rawOpts)
+        ? rawOpts
+        : typeof rawOpts === 'string'
+          ? rawOpts.split(',')
+          : [];
+      const cleaned = uniqueStrings(list.map((v) => String(v ?? '').trim()).filter(Boolean));
+      if (cleaned.length > 0) {
+        variableOptions[k] = uniqueStrings([...(variableOptions[k] || []), ...cleaned]);
+      }
+    }
+  };
+
+  const mergeVarMap = (mapObj) => {
+    if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
+    for (const [k, v] of Object.entries(mapObj)) {
+      addVar(k, v);
+    }
+  };
+
+  const ingestConfigJson = (filePath) => {
+    const data = readJsonSafe(filePath);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    let touched = false;
+    if (Array.isArray(data.assignees)) {
+      data.assignees.forEach(addAssignee);
+      touched = true;
+    }
+    if (Array.isArray(data.variables)) {
+      data.variables.forEach((v) => addVar(v));
+      touched = true;
+    } else if (data.variables && typeof data.variables === 'object') {
+      mergeVarMap(data.variables);
+      touched = true;
+    }
+    if (data.variableOptions && typeof data.variableOptions === 'object') {
+      mergeVarMap(data.variableOptions);
+      touched = true;
+    }
+    if (data.variable_options && typeof data.variable_options === 'object') {
+      mergeVarMap(data.variable_options);
+      touched = true;
+    }
+    if (touched) sources.push(filePath);
+  };
+
+  const ingestAssigneesFile = (filePath) => {
+    if (!fs.existsSync(filePath)) return;
+    if (filePath.endsWith('.json')) {
+      const data = readJsonSafe(filePath);
+      const list = Array.isArray(data) ? data : Array.isArray(data?.assignees) ? data.assignees : null;
+      if (list) {
+        list.forEach(addAssignee);
+        sources.push(filePath);
+      }
+      return;
+    }
+    const text = readTextSafe(filePath);
+    if (!text) return;
+    let found = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, '').trim();
+      if (!line) continue;
+      for (const part of line.split(',')) {
+        const s = part.trim();
+        if (s) {
+          addAssignee(s);
+          found = true;
+        }
+      }
+    }
+    if (found) sources.push(filePath);
+  };
+
+  const ingestVariablesFile = (filePath) => {
+    if (!fs.existsSync(filePath)) return;
+    if (filePath.endsWith('.json')) {
+      const data = readJsonSafe(filePath);
+      if (!data) return;
+      let touched = false;
+      if (Array.isArray(data)) {
+        data.forEach((v) => addVar(v));
+        touched = true;
+      } else if (typeof data === 'object') {
+        if (Array.isArray(data.variables) || data.variableOptions || data.variable_options) {
+          if (Array.isArray(data.variables)) data.variables.forEach((v) => addVar(v));
+          if (data.variableOptions) mergeVarMap(data.variableOptions);
+          if (data.variable_options) mergeVarMap(data.variable_options);
+          touched = true;
+        } else {
+          mergeVarMap(data);
+          touched = true;
+        }
+      }
+      if (touched) sources.push(filePath);
+      return;
+    }
+    const text = readTextSafe(filePath);
+    if (!text) return;
+    let found = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, '').trim();
+      if (!line) continue;
+      const kv = line.match(/^([a-zA-Z0-9_{}]+)\s*[:=]\s*(.+)$/);
+      if (kv) {
+        addVar(kv[1], kv[2]);
+        found = true;
+      } else {
+        for (const part of line.split(',')) {
+          if (part.trim()) {
+            addVar(part.trim());
+            found = true;
+          }
+        }
+      }
+    }
+    if (found) sources.push(filePath);
+  };
+
+  // Project-level files first (higher priority)
+  const rootDir = projectDirs[0];
+  ingestConfigJson(path.join(rootDir, 'agenticworkflow.config.json'));
+  ingestConfigJson(path.join(rootDir, '.agenticWorkflows', 'config.json'));
+  ingestAssigneesFile(path.join(rootDir, '.agenticWorkflows', 'assignees.json'));
+  ingestAssigneesFile(path.join(rootDir, '.agenticWorkflows', 'assignees.txt'));
+  ingestVariablesFile(path.join(rootDir, '.agenticWorkflows', 'variables.json'));
+  ingestVariablesFile(path.join(rootDir, '.agenticWorkflows', 'variables.txt'));
+
+  // Global user defaults fallback
+  const globalDir = path.join(home, '.agenticworkflow');
+  ingestConfigJson(path.join(globalDir, 'config.json'));
+  ingestAssigneesFile(path.join(globalDir, 'assignees.json'));
+  ingestAssigneesFile(path.join(globalDir, 'assignees.txt'));
+  ingestVariablesFile(path.join(globalDir, 'variables.json'));
+  ingestVariablesFile(path.join(globalDir, 'variables.txt'));
+
+  return {
+    projectDir: rootDir,
+    assignees: uniqueStrings(assignees),
+    variables: uniqueStrings(variables),
+    variableOptions,
+    sources: uniqueStrings(sources),
+  };
+}
+
 export function scanAllRuntimeAgents(projectDir, home = os.homedir()) {
   const rawProject = projectDir ? path.resolve(projectDir) : process.cwd();
   const baseName = path.basename(rawProject);
@@ -772,7 +946,9 @@ export function scanAllRuntimeAgents(projectDir, home = os.homedir()) {
     models: uniqueStrings(Object.values(runtimes).flatMap((r) => r.models || [])),
   };
 
-  return { projectDir: projectDirs[0], runtimes };
+  const workspaceLists = scanWorkspaceLists(projectDirs[0], home);
+
+  return { projectDir: projectDirs[0], runtimes, workspaceLists };
 }
 
 function scanSkillDirs(dirs) {
@@ -827,7 +1003,9 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   const ollamaModels = noOllama ? [] : scanOllamaModels();
   const ollamaPrefixed = ollamaModels.map((m) => `ollama/${m}`);
-  const scannedAgentsByRuntime = scanAllRuntimeAgents(projectDir, home).runtimes;
+  const scannedAll = scanAllRuntimeAgents(projectDir, home);
+  const scannedAgentsByRuntime = scannedAll.runtimes;
+  const workspaceLists = scannedAll.workspaceLists;
 
   const runtimes = {};
   const detectedRuntimes = [];
@@ -1154,6 +1332,7 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     localModels: {
       ollama: ollamaModels,
     },
+    workspaceLists,
     runtimes,
   };
 }

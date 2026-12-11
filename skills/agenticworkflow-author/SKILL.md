@@ -22,6 +22,9 @@ workspace:
   dir: "" # Optional default directory for step inputs/outputs
   variables:
     - ticket_id # Dynamic {ticket_id} placeholders used in filenames
+    - env
+  variableOptions:
+    env: [dev, staging, prod] # Optional selectable candidate value list per variable
   assignees:
     - Alice # Optional team roster selectable as step.assignee
 steps:
@@ -66,6 +69,7 @@ steps:
    - `id`: lowercase snake_case (`^[a-z0-9][a-z0-9_-]*$`), derived from `name` (e.g. `Design Proposal` -> `design_proposal`). Must be unique.
    - Do not include step numbers in `name` (use `Implement`, not `1. Implement`).
    - To assign human/team owners per step, define the team roster in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
+   - To provide selectable candidate lists for variables in Run UIs, add `workspace.variableOptions: { env: [dev, staging, prod] }`. Shared project lists can also be auto-loaded from `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/assignees.txt|json`, or `.agenticWorkflows/variables.txt|json`.
 2. **Orchestration mode (`orchestration`)**:
    - `orchestrator` (default): Allows `agent: orchestrator`, `model: orchestrator`, `effort: orchestrator`, and `type: judge` (AI Review) gates.
    - `dashboard`: Every step MUST specify a concrete `agent`, `model`, and `effort` (no `orchestrator` values), and `type: judge` gates are disallowed.

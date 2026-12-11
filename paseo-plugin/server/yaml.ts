@@ -71,7 +71,7 @@ const TOP_KEY_ORDER = [
   "steps",
 ];
 const METADATA_KEY_ORDER = ["id", "name", "version", "description"];
-const WORKSPACE_KEY_ORDER = ["dir", "variables", "assignees", "artifactRoot"];
+const WORKSPACE_KEY_ORDER = ["dir", "variables", "variableOptions", "assignees", "artifactRoot"];
 const STEP_KEY_ORDER = [
   "id",
   "name",
@@ -590,6 +590,33 @@ export function validateWorkflowDoc(doc: unknown, cwd?: string): WorkflowDiagnos
     d.workspace && typeof d.workspace === "object" && !Array.isArray(d.workspace)
       ? (d.workspace as Record<string, unknown>)
       : null;
+  const declaredVars = new Set<string>(
+    Array.isArray(wsObj?.variables)
+      ? wsObj.variables.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+      : [],
+  );
+  if (wsObj && wsObj.variableOptions !== undefined) {
+    const vo = wsObj.variableOptions;
+    if (!vo || typeof vo !== "object" || Array.isArray(vo)) {
+      add("error", "workspace.variableOptions", "workspace.variableOptions must be a mapping of variable names to string arrays.");
+    } else {
+      for (const [vKey, vList] of Object.entries(vo as Record<string, unknown>)) {
+        if (!Array.isArray(vList)) {
+          add("error", `workspace.variableOptions.${vKey}`, `workspace.variableOptions.${vKey} must be an array of non-empty strings.`);
+          continue;
+        }
+        vList.forEach((opt, idx) => {
+          if (typeof opt !== "string" || !opt.trim()) {
+            add("error", `workspace.variableOptions.${vKey}[${idx}]`, "Variable option entries must be non-empty strings.");
+          }
+        });
+        if (declaredVars.size > 0 && !declaredVars.has(vKey)) {
+          add("warning", `workspace.variableOptions.${vKey}`, `Variable "${vKey}" in variableOptions is not declared in workspace.variables.`);
+        }
+      }
+    }
+  }
+
   const declaredAssignees = new Set<string>();
   if (wsObj && wsObj.assignees !== undefined) {
     if (!Array.isArray(wsObj.assignees)) {

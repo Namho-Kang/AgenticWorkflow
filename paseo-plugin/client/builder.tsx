@@ -55,6 +55,9 @@ import {
   compileWorkflowToOpenUI,
   buildRuntimeInstallSummary,
   normalizeAssignees,
+  normalizeVariableNames,
+  normalizeVariableOptions,
+  getWorkflowVariables,
   getWorkflowAssignees,
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
@@ -328,6 +331,7 @@ export function WorkflowBuilderCore({
   });
 
   const providers: ProviderSummary[] = providersQuery.data?.providers ?? [];
+  const workspaceLists = providersQuery.data?.workspaceLists;
   useEffect(() => {
     if (providers.length === 0) return;
     const syncedProvider = getWorkspaceSync(workspaceKey).selectedProvider;
@@ -1424,151 +1428,314 @@ export function WorkflowBuilderCore({
             {/* Dynamic Variables */}
             <View style={{ gap: 6 }}>
               <Text style={labelStyle}>Dynamic Variables</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                {(doc.workspace?.variables ?? []).map((v) => (
-                  <View
-                    key={v}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 99,
-                      backgroundColor: theme.colors.surface2,
-                      borderWidth: 1,
-                      borderColor: theme.colors.accent,
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
-                      {`{${v}}`}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove variable ${v}`}
-                      onPress={() =>
-                        updateDoc((prev) => ({
-                          ...prev,
-                          workspace: {
-                            ...(prev.workspace ?? {}),
-                            variables: (prev.workspace?.variables ?? []).filter((x) => x !== v),
-                          },
-                        }))
-                      }
-                    >
-                      <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
-                        ✕
-                      </Text>
-                    </Pressable>
+              {(() => {
+                const wfVars = getWorkflowVariables(doc);
+                const wfVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
+                const catalogVars = normalizeVariableNames(workspaceLists?.variables ?? []);
+                const catalogVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions ?? {});
+                const missingCatalogVars = catalogVars.filter((v) => !wfVars.includes(v));
+                return (
+                  <View style={{ gap: 6 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      {wfVars.map((v) => {
+                        const opts = wfVarOpts[v] ?? [];
+                        const inherited = opts.length === 0 ? (catalogVarOpts[v] ?? []) : [];
+                        return (
+                          <View
+                            key={v}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 6,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 8,
+                              backgroundColor: theme.colors.surface2,
+                              borderWidth: 1,
+                              borderColor: theme.colors.accent,
+                            }}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
+                              {`{${v}}`}
+                            </Text>
+                            <TextInput
+                              value={opts.join(", ")}
+                              onChangeText={(txt) => {
+                                const nextOpts = normalizeAssignees(txt);
+                                updateDoc((prev) => {
+                                  const nextMap = normalizeVariableOptions(prev.workspace?.variableOptions);
+                                  if (nextOpts.length > 0) nextMap[v] = nextOpts;
+                                  else delete nextMap[v];
+                                  const ws = { ...(prev.workspace ?? {}) };
+                                  if (Object.keys(nextMap).length > 0) ws.variableOptions = nextMap;
+                                  else delete ws.variableOptions;
+                                  return { ...prev, workspace: ws };
+                                });
+                              }}
+                              placeholder={inherited.length > 0 ? `list: ${inherited.join(", ")}` : "options: a, b"}
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              style={{
+                                ...inputStyle,
+                                minWidth: 96,
+                                paddingVertical: 2,
+                                paddingHorizontal: 6,
+                                fontSize: 11,
+                              }}
+                            />
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Remove variable ${v}`}
+                              onPress={() =>
+                                updateDoc((prev) => {
+                                  const nextMap = normalizeVariableOptions(prev.workspace?.variableOptions);
+                                  delete nextMap[v];
+                                  const ws = {
+                                    ...(prev.workspace ?? {}),
+                                    variables: (prev.workspace?.variables ?? []).filter((x) => x !== v),
+                                  };
+                                  if (Object.keys(nextMap).length > 0) ws.variableOptions = nextMap;
+                                  else delete ws.variableOptions;
+                                  return { ...prev, workspace: ws };
+                                })
+                              }
+                            >
+                              <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
+                                ✕
+                              </Text>
+                            </Pressable>
+                          </View>
+                        );
+                      })}
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <TextInput
+                          value={newVarName}
+                          onChangeText={setNewVarName}
+                          placeholder="var_name"
+                          autoCapitalize="none"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={{ ...inputStyle, minWidth: 100 }}
+                        />
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            const clean = slugifyId(newVarName);
+                            if (!clean) return;
+                            updateDoc((prev) => {
+                              const vars = prev.workspace?.variables ?? [];
+                              if (vars.includes(clean)) return prev;
+                              return {
+                                ...prev,
+                                workspace: { ...(prev.workspace ?? {}), variables: [...vars, clean] },
+                              };
+                            });
+                            setNewVarName("");
+                          }}
+                          style={btnStyle()}
+                        >
+                          <Text style={btnTextStyle()}>+ Add</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                    {catalogVars.length > 0 && (
+                      <View style={{ maxWidth: 260 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setSelectModal({
+                              title: "Load Variable from Project List",
+                              currentValue: "",
+                              options: [
+                                ...(missingCatalogVars.length > 0
+                                  ? [{ value: "__ALL__", label: `+ Load all missing (${missingCatalogVars.length})` }]
+                                  : [{ value: "__SYNC_OPTS__", label: "↻ Sync option lists" }]),
+                                ...catalogVars.map((v) => ({
+                                  value: v,
+                                  label: `${wfVars.includes(v) ? "✓ " : "+ "}{${v}}${catalogVarOpts[v]?.length ? ` [${catalogVarOpts[v].slice(0, 3).join(", ")}${catalogVarOpts[v].length > 3 ? "…" : ""}]` : ""}`,
+                                })),
+                              ],
+                              onSelect: (picked: string) => {
+                                if (!picked) return;
+                                const toAdd = picked === "__ALL__" || picked === "__SYNC_OPTS__" ? catalogVars : [picked];
+                                updateDoc((prev) => {
+                                  const nextVars = normalizeVariableNames([
+                                    ...(prev.workspace?.variables ?? []),
+                                    ...toAdd,
+                                  ]);
+                                  const nextOpts = normalizeVariableOptions(prev.workspace?.variableOptions);
+                                  for (const v of toAdd) {
+                                    if (catalogVarOpts[v]?.length) {
+                                      nextOpts[v] = normalizeAssignees([...(nextOpts[v] ?? []), ...catalogVarOpts[v]]);
+                                    }
+                                  }
+                                  const ws = { ...(prev.workspace ?? {}), variables: nextVars };
+                                  if (Object.keys(nextOpts).length > 0) ws.variableOptions = nextOpts;
+                                  return { ...prev, workspace: ws };
+                                });
+                              },
+                            })
+                          }
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            gap: 6,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                            {`Load list (${catalogVars.length})…`}
+                          </Text>
+                          <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+                      </View>
+                    )}
                   </View>
-                ))}
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <TextInput
-                    value={newVarName}
-                    onChangeText={setNewVarName}
-                    placeholder="var_name"
-                    autoCapitalize="none"
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={{ ...inputStyle, minWidth: 100 }}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      const clean = slugifyId(newVarName);
-                      if (!clean) return;
-                      updateDoc((prev) => {
-                        const vars = prev.workspace?.variables ?? [];
-                        if (vars.includes(clean)) return prev;
-                        return {
-                          ...prev,
-                          workspace: { ...(prev.workspace ?? {}), variables: [...vars, clean] },
-                        };
-                      });
-                      setNewVarName("");
-                    }}
-                    style={btnStyle()}
-                  >
-                    <Text style={btnTextStyle()}>+ Add</Text>
-                  </Pressable>
-                </View>
-              </View>
+                );
+              })()}
             </View>
 
             <View style={{ gap: 6 }}>
               <Text style={labelStyle}>Assignees (Team Roster)</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                {getWorkflowAssignees(doc).map((member) => (
-                  <View
-                    key={member}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 99,
-                      backgroundColor: theme.colors.surface2,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                    }}
-                  >
-                    <Icon name="User" size={11} color={theme.colors.foregroundMuted} />
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
-                      {member}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove assignee ${member}`}
-                      onPress={() =>
-                        updateDoc((prev) => {
-                          const next = getWorkflowAssignees(prev).filter((x) => x !== member);
-                          const ws = { ...(prev.workspace ?? {}) };
-                          if (next.length > 0) ws.assignees = next;
-                          else delete ws.assignees;
-                          return {
-                            ...prev,
-                            workspace: Object.keys(ws).length > 0 ? ws : undefined,
-                          };
-                        })
-                      }
-                    >
-                      <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
-                        ✕
-                      </Text>
-                    </Pressable>
+              {(() => {
+                const wfAssignees = getWorkflowAssignees(doc);
+                const catalogAssignees = normalizeAssignees(workspaceLists?.assignees ?? []);
+                const missingCatalogAssignees = catalogAssignees.filter((m) => !wfAssignees.includes(m));
+                return (
+                  <View style={{ gap: 6 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      {wfAssignees.map((member) => (
+                        <View
+                          key={member}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 99,
+                            backgroundColor: theme.colors.surface2,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                          }}
+                        >
+                          <Icon name="User" size={11} color={theme.colors.foregroundMuted} />
+                          <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                            {member}
+                          </Text>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove assignee ${member}`}
+                            onPress={() =>
+                              updateDoc((prev) => {
+                                const next = getWorkflowAssignees(prev).filter((x) => x !== member);
+                                const ws = { ...(prev.workspace ?? {}) };
+                                if (next.length > 0) ws.assignees = next;
+                                else delete ws.assignees;
+                                return {
+                                  ...prev,
+                                  workspace: Object.keys(ws).length > 0 ? ws : undefined,
+                                };
+                              })
+                            }
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}>
+                              ✕
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ))}
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <TextInput
+                          value={newAssigneeName}
+                          onChangeText={setNewAssigneeName}
+                          placeholder="Alice, QA"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={{ ...inputStyle, minWidth: 110 }}
+                        />
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            const incoming = normalizeAssignees(newAssigneeName);
+                            if (incoming.length === 0) return;
+                            updateDoc((prev) => {
+                              const next = normalizeAssignees([
+                                ...getWorkflowAssignees(prev),
+                                ...incoming,
+                              ]);
+                              return {
+                                ...prev,
+                                workspace: { ...(prev.workspace ?? {}), assignees: next },
+                              };
+                            });
+                            setNewAssigneeName("");
+                          }}
+                          style={btnStyle()}
+                        >
+                          <Text style={btnTextStyle()}>+ Add</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                    {catalogAssignees.length > 0 && (
+                      <View style={{ maxWidth: 260 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setSelectModal({
+                              title: "Load Assignee from Project List",
+                              currentValue: "",
+                              options: [
+                                ...(missingCatalogAssignees.length > 0
+                                  ? [{ value: "__ALL__", label: `+ Load all (${missingCatalogAssignees.length})` }]
+                                  : []),
+                                ...catalogAssignees.map((m) => ({
+                                  value: m,
+                                  label: `${wfAssignees.includes(m) ? "✓ " : "+ "}${m}`,
+                                })),
+                              ],
+                              onSelect: (picked: string) => {
+                                if (!picked) return;
+                                const incoming = picked === "__ALL__" ? catalogAssignees : [picked];
+                                updateDoc((prev) => {
+                                  const next = normalizeAssignees([
+                                    ...getWorkflowAssignees(prev),
+                                    ...incoming,
+                                  ]);
+                                  return {
+                                    ...prev,
+                                    workspace: { ...(prev.workspace ?? {}), assignees: next },
+                                  };
+                                });
+                              },
+                            })
+                          }
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            gap: 6,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                            {`Load list (${catalogAssignees.length})…`}
+                          </Text>
+                          <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+                      </View>
+                    )}
                   </View>
-                ))}
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <TextInput
-                    value={newAssigneeName}
-                    onChangeText={setNewAssigneeName}
-                    placeholder="Alice, QA"
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={{ ...inputStyle, minWidth: 110 }}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      const incoming = normalizeAssignees(newAssigneeName);
-                      if (incoming.length === 0) return;
-                      updateDoc((prev) => {
-                        const next = normalizeAssignees([
-                          ...getWorkflowAssignees(prev),
-                          ...incoming,
-                        ]);
-                        return {
-                          ...prev,
-                          workspace: { ...(prev.workspace ?? {}), assignees: next },
-                        };
-                      });
-                      setNewAssigneeName("");
-                    }}
-                    style={btnStyle()}
-                  >
-                    <Text style={btnTextStyle()}>+ Add</Text>
-                  </Pressable>
-                </View>
-              </View>
+                );
+              })()}
             </View>
           </View>
 
@@ -1940,20 +2107,33 @@ export function WorkflowBuilderCore({
                           />
                         </View>
 
-                        {/* Assignee dropdown (selected from workspace.assignees roster) */}
+                        {/* Assignee dropdown (selected from workspace.assignees + project roster) */}
                         <View style={{ gap: 4 }}>
                           <Text style={labelStyle}>Assignee</Text>
                           {renderDropdown(
                             "Step Assignee",
                             formatStepAssigneeBadge(step),
-                            getStepAssigneeOptions(doc, step),
+                            getStepAssigneeOptions(doc, step, workspaceLists?.assignees),
                             (val) => {
                               const clean = String(val || "").trim();
-                              updateStep(idx, (s) => {
-                                if (clean) return { ...s, assignee: clean };
-                                const next = { ...s };
-                                delete next.assignee;
-                                return next;
+                              updateDoc((prev) => {
+                                const nextSteps = prev.steps.map((s, sIdx) => {
+                                  if (sIdx !== idx) return s;
+                                  if (clean) return { ...s, assignee: clean };
+                                  const nextStep = { ...s };
+                                  delete nextStep.assignee;
+                                  return nextStep;
+                                });
+                                if (!clean) return { ...prev, steps: nextSteps };
+                                const existingRoster = getWorkflowAssignees(prev);
+                                const nextRoster = existingRoster.includes(clean)
+                                  ? existingRoster
+                                  : normalizeAssignees([...existingRoster, clean]);
+                                return {
+                                  ...prev,
+                                  workspace: { ...(prev.workspace ?? {}), assignees: nextRoster },
+                                  steps: nextSteps,
+                                };
                               });
                             },
                             "Unassigned",

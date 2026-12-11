@@ -53,7 +53,10 @@ import {
   RUNNING_BORDER_ANIM,
   stepCardRunActionMeta,
 } from "../shared/live-engine";
-import { formatStepAssigneeBadge } from "../shared/builder-core";
+import {
+  formatStepAssigneeBadge,
+  getVariableValueOptions,
+} from "../shared/builder-core";
 import {
   buildFlowLayout,
   type FlowArrow,
@@ -692,6 +695,7 @@ export function WorkflowCanvasCore({
   }, [workspaceKey, viewMode, direction, zoom, runMode, varValues, rejectComments]);
 
   const providers = providersQuery.data?.providers ?? [];
+  const workspaceLists = providersQuery.data?.workspaceLists;
   useEffect(() => {
     if (providers.length === 0) return;
     const syncedProvider = getWorkspaceSync(workspaceKey).selectedProvider;
@@ -2239,50 +2243,92 @@ export function WorkflowCanvasCore({
           >
             Variables:
           </Text>
-          {declaredVars.map((varName) => (
-            <View
-              key={varName}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                borderRadius: 6,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-              }}
-            >
-              <Text
+          {declaredVars.map((varName) => {
+            const opts = getVariableValueOptions(doc, varName, workspaceLists?.variableOptions);
+            const curVal = varValues[varName] ?? "";
+            return (
+              <View
+                key={varName}
                 style={{
-                  fontSize: 11,
-                  fontWeight: "600",
-                  color: theme.colors.accent,
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 6,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
                 }}
               >
-                {`{${varName}}`}
-              </Text>
-              <TextInput
-                value={varValues[varName] ?? ""}
-                onChangeText={(text) =>
-                  setVarValues((prev) => ({
-                    ...prev,
-                    [varName]: text,
-                  }))
-                }
-                placeholder="value"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  minWidth: compact ? 74 : 110,
-                  paddingVertical: 2,
-                  paddingHorizontal: 4,
-                  fontSize: 12,
-                  color: theme.colors.foreground,
-                }}
-              />
-            </View>
-          ))}
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color: theme.colors.accent,
+                  }}
+                >
+                  {`{${varName}}`}
+                </Text>
+                {opts.length > 0 && (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                    {opts.map((opt) => {
+                      const active = curVal === opt;
+                      return (
+                        <Pressable
+                          key={opt}
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setVarValues((prev) => ({
+                              ...prev,
+                              [varName]: opt,
+                            }))
+                          }
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderRadius: 4,
+                            borderWidth: 1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                            backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? "700" : "500",
+                              color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                            }}
+                          >
+                            {opt}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+                <TextInput
+                  value={curVal}
+                  onChangeText={(text) =>
+                    setVarValues((prev) => ({
+                      ...prev,
+                      [varName]: text,
+                    }))
+                  }
+                  placeholder={opts.length > 0 ? "or custom…" : "value"}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    minWidth: compact ? 74 : 110,
+                    paddingVertical: 2,
+                    paddingHorizontal: 4,
+                    fontSize: 12,
+                    color: theme.colors.foreground,
+                  }}
+                />
+              </View>
+            );
+          })}
         </View>
       )}
 

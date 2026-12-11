@@ -194,6 +194,7 @@ export const WorkflowWorkspaceSchema = z
   .object({
     dir: z.string().optional(),
     variables: z.array(z.string()).optional(),
+    variableOptions: z.record(z.string(), z.array(z.string())).optional(),
     assignees: z.array(z.string()).optional(),
     artifactRoot: z.string().optional(),
   })
@@ -415,6 +416,15 @@ export const workflowStringifyRpc = defineRpc({
   }),
 });
 
+export const WorkspaceListsSchema = z.object({
+  projectDir: z.string().optional(),
+  assignees: z.array(z.string()),
+  variables: z.array(z.string()),
+  variableOptions: z.record(z.string(), z.array(z.string())),
+  sources: z.array(z.string()),
+});
+export type WorkspaceLists = z.infer<typeof WorkspaceListsSchema>;
+
 export const workflowProvidersRpc = defineRpc({
   name: "workflow.providers",
   input: z.object({
@@ -423,6 +433,7 @@ export const workflowProvidersRpc = defineRpc({
   }),
   output: z.object({
     providers: z.array(ProviderSummarySchema),
+    workspaceLists: WorkspaceListsSchema.optional(),
   }),
 });
 

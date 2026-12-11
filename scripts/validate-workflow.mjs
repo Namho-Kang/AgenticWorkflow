@@ -93,6 +93,35 @@ export function validateWorkflowDoc(doc, { registry = null, runtimeId = null } =
     }
   }
 
+  // Validate workspace.variableOptions (optional candidate value lists per variable)
+  const declaredVarSet = new Set(
+    Array.isArray(doc.workspace?.variables)
+      ? doc.workspace.variables.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim())
+      : []
+  );
+  if (doc.workspace?.variableOptions !== undefined) {
+    const vo = doc.workspace.variableOptions;
+    if (!vo || typeof vo !== 'object' || Array.isArray(vo)) {
+      add('error', 'E_WORKSPACE_VARIABLE_OPTIONS', 'workspace.variableOptions', 'workspace.variableOptions must be a mapping of variable names to string arrays.');
+    } else {
+      for (const [vKey, vList] of Object.entries(vo)) {
+        if (!Array.isArray(vList)) {
+          add('error', 'E_WORKSPACE_VARIABLE_OPTIONS', `workspace.variableOptions.${vKey}`, `workspace.variableOptions.${vKey} must be an array of non-empty strings.`);
+          continue;
+        }
+        vList.forEach((opt, idx) => {
+          const s = typeof opt === 'string' ? opt.trim() : '';
+          if (!s) {
+            add('error', 'E_WORKSPACE_VARIABLE_OPTION_EMPTY', `workspace.variableOptions.${vKey}[${idx}]`, 'Variable option entries must be non-empty strings.');
+          }
+        });
+        if (declaredVarSet.size > 0 && !declaredVarSet.has(vKey)) {
+          add('warning', 'W_VARIABLE_OPTION_UNDECLARED', `workspace.variableOptions.${vKey}`, `Variable "${vKey}" in variableOptions is not declared in workspace.variables.`);
+        }
+      }
+    }
+  }
+
   // 2. First pass: step structure, duplicates, executor, verification, outputs
   doc.steps.forEach((step, idx) => {
     const prefix = `steps[${idx}]`;

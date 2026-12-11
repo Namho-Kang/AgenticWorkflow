@@ -2086,6 +2086,123 @@ test("parseKiroListModelsOutput parses plain-text and JSON outputs from `kiro-cl
   assert.equal(empty.defaultModel, null);
 });
 
+test("scanWorkspaceLists & variableOptions/assignee catalog helpers work consistently", async () => {
+  const { scanWorkspaceLists } = await import("./detect-env.mjs");
+  const {
+    getVariableValueOptions,
+    getStepAssigneeOptions,
+    getStepChatCommand,
+    normalizeVariableOptions,
+  } = await import("../core/builder-core.js");
+  const { validateWorkflowDoc } = await import("./validate-workflow.mjs");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "awf-lists-test-"));
+  const fakeHome = path.join(tmpRoot, "home");
+  const projDir = path.join(tmpRoot, "proj");
+  try {
+    fs.mkdirSync(path.join(projDir, ".agenticWorkflows"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".agenticworkflow"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projDir, "agenticworkflow.config.json"),
+      JSON.stringify({
+        assignees: ["Alice", "Bob"],
+        variables: ["ticket_id", "env"],
+        variableOptions: { env: ["dev", "staging", "prod"] },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(projDir, ".agenticWorkflows", "assignees.txt"),
+      "# Team QA\nQA Lead\nBob\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(projDir, ".agenticWorkflows", "variables.txt"),
+      "region=us-east,ap-northeast\nrelease_tag\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".agenticworkflow", "assignees.txt"),
+      "Global Ops\n",
+      "utf8",
+    );
+
+    const lists = scanWorkspaceLists(path.join(projDir, ".agenticWorkflows"), fakeHome);
+    assert.deepEqual(lists.assignees, ["Alice", "Bob", "QA Lead", "Global Ops"]);
+    assert.deepEqual(lists.variables, ["ticket_id", "env", "region", "release_tag"]);
+    assert.deepEqual(lists.variableOptions.env, ["dev", "staging", "prod"]);
+    assert.deepEqual(lists.variableOptions.region, ["us-east", "ap-northeast"]);
+    assert.ok(lists.sources.length >= 3);
+
+    const doc = {
+      specVersion: "0.4",
+      kind: "AgenticWorkflow",
+      metadata: { id: "demo", name: "Demo" },
+      workspace: {
+        dir: ".",
+        variables: ["env", "ticket_id"],
+        variableOptions: { env: ["local", "dev"] },
+        assignees: ["Alice"],
+      },
+      steps: [
+        {
+          id: "plan",
+          name: "Plan",
+          assignee: "Alice",
+          trigger: { type: "manual" },
+          executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+          instructions: "Plan it.",
+          outputs: [{ name: "plan_{env}.md" }],
+          transitions: { on_pass: { goto: "END" } },
+        },
+      ],
+    };
+
+    assert.deepEqual(normalizeVariableOptions(doc.workspace.variableOptions), { env: ["local", "dev"] });
+    assert.deepEqual(getVariableValueOptions(doc, "env", lists.variableOptions), ["local", "dev", "staging", "prod"]);
+    const asgOpts = getStepAssigneeOptions(doc, doc.steps[0], lists.assignees).map((o) => o.value);
+    assert.deepEqual(asgOpts, ["", "Alice", "Bob", "QA Lead", "Global Ops"]);
+
+    const diagsOk = validateWorkflowDoc(doc, { strict: true });
+    assert.equal(diagsOk.filter((d) => d.severity === "error").length, 0);
+
+    const badDoc = {
+      ...doc,
+      workspace: { ...doc.workspace, variableOptions: { ghost_var: ["x"] } },
+    };
+    const diagsWarn = validateWorkflowDoc(badDoc, { strict: true });
+    assert.ok(diagsWarn.some((d) => d.code === "W_VARIABLE_OPTION_UNDECLARED"));
+
+    // Per-step chat commands & install-workflow generation
+    assert.deepEqual(getStepChatCommand("demo", "plan", "claude-code"), {
+      command: "/wf-demo-plan",
+      filePath: ".claude/commands/wf-demo-plan.md",
+    });
+    assert.deepEqual(getStepChatCommand("demo", "plan", "kiro"), {
+      command: "@wf-demo-plan",
+      filePath: ".kiro/prompts/wf-demo-plan.md",
+    });
+    assert.deepEqual(getStepChatCommand("demo", "plan", "antigravity"), {
+      command: "/wf-demo-plan",
+      filePath: ".agents/workflows/wf-demo-plan.md",
+    });
+
+    const { generateInstallPlan } = await import("./install-workflow.mjs");
+    const registry = JSON.parse(fs.readFileSync(path.resolve("spec/runtime-profiles.json"), "utf8"));
+    const kiroPlan = generateInstallPlan(doc, "specVersion: '0.4'\n", registry.runtimes.kiro);
+    const kiroPaths = kiroPlan.files.map((f) => f.path);
+    assert.ok(kiroPaths.includes(".kiro/prompts/wf-demo.md"));
+    assert.ok(kiroPaths.includes(".kiro/prompts/wf-demo-plan.md"));
+    const claudePlan = generateInstallPlan(doc, "specVersion: '0.4'\n", registry.runtimes["claude-code"]);
+    const claudePaths = claudePlan.files.map((f) => f.path);
+    assert.ok(claudePaths.includes(".claude/commands/wf-demo.md"));
+    assert.ok(claudePaths.includes(".claude/commands/wf-demo-plan.md"));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {
   const res = syncCore({ checkOnly: true, quiet: true });
   assert.equal(res.ok, true, `Out-of-sync targets: ${res.drifted.join(", ")}. Run node scripts/sync-core.mjs`);

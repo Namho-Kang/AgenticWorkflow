@@ -21,6 +21,7 @@ import type {
   StepTerminalRef,
   WorkflowDoc,
   WorkflowStep,
+  WorkspaceLists,
 } from "../shared/contracts";
 import {
   buildJudgePrompt,
@@ -464,6 +465,213 @@ function appendLocalKiroProviderIfPresent(results: ProviderSummary[], cwd?: stri
     agents: scan.agents,
     defaultModel: cliDefaultModel ?? live.defaultModel ?? models[0] ?? null,
   });
+}
+
+export function scanWorkspaceLists(cwd?: string): WorkspaceLists {
+  const home = os.homedir();
+  const rawProject = cwd ? path.resolve(cwd) : process.cwd();
+  const baseName = path.basename(rawProject);
+  const rootDir =
+    baseName === ".agenticWorkflows" || baseName === "local-workflows"
+      ? path.dirname(rawProject)
+      : rawProject;
+
+  const assignees: string[] = [];
+  const variables: string[] = [];
+  const variableOptions: Record<string, string[]> = {};
+  const sources: string[] = [];
+
+  const uniq = (list: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of list) {
+      const s = item.trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+    }
+    return out;
+  };
+
+  const cleanVarName = (raw: unknown): string =>
+    String(raw ?? "")
+      .trim()
+      .replace(/^\{+|\}+$/g, "")
+      .replace(/[^a-zA-Z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+
+  const addAssignee = (raw: unknown) => {
+    const s = String(raw ?? "").trim();
+    if (s) assignees.push(s);
+  };
+
+  const addVar = (rawName: unknown, rawOpts?: unknown) => {
+    const k = cleanVarName(rawName);
+    if (!k) return;
+    variables.push(k);
+    if (rawOpts) {
+      const list = Array.isArray(rawOpts)
+        ? rawOpts.map((v) => String(v ?? ""))
+        : typeof rawOpts === "string"
+          ? rawOpts.split(",")
+          : [];
+      const cleaned = uniq(list);
+      if (cleaned.length > 0) {
+        variableOptions[k] = uniq([...(variableOptions[k] || []), ...cleaned]);
+      }
+    }
+  };
+
+  const mergeVarMap = (mapObj: unknown) => {
+    if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) return;
+    for (const [k, v] of Object.entries(mapObj as Record<string, unknown>)) {
+      addVar(k, v);
+    }
+  };
+
+  const readJson = (fp: string): Record<string, unknown> | unknown[] | null => {
+    try {
+      if (!fs.existsSync(fp)) return null;
+      return JSON.parse(fs.readFileSync(fp, "utf8")) as Record<string, unknown> | unknown[];
+    } catch {
+      return null;
+    }
+  };
+
+  const readText = (fp: string): string | null => {
+    try {
+      if (!fs.existsSync(fp)) return null;
+      return fs.readFileSync(fp, "utf8");
+    } catch {
+      return null;
+    }
+  };
+
+  const ingestConfigJson = (fp: string) => {
+    const data = readJson(fp);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const obj = data as Record<string, unknown>;
+    let touched = false;
+    if (Array.isArray(obj.assignees)) {
+      obj.assignees.forEach(addAssignee);
+      touched = true;
+    }
+    if (Array.isArray(obj.variables)) {
+      obj.variables.forEach((v) => addVar(v));
+      touched = true;
+    } else if (obj.variables && typeof obj.variables === "object") {
+      mergeVarMap(obj.variables);
+      touched = true;
+    }
+    if (obj.variableOptions && typeof obj.variableOptions === "object") {
+      mergeVarMap(obj.variableOptions);
+      touched = true;
+    }
+    if (obj.variable_options && typeof obj.variable_options === "object") {
+      mergeVarMap(obj.variable_options);
+      touched = true;
+    }
+    if (touched) sources.push(fp);
+  };
+
+  const ingestAssigneesFile = (fp: string) => {
+    if (!fs.existsSync(fp)) return;
+    if (fp.endsWith(".json")) {
+      const data = readJson(fp);
+      const list = Array.isArray(data)
+        ? data
+        : data && typeof data === "object" && Array.isArray((data as { assignees?: unknown }).assignees)
+          ? ((data as { assignees: unknown[] }).assignees)
+          : null;
+      if (list) {
+        list.forEach(addAssignee);
+        sources.push(fp);
+      }
+      return;
+    }
+    const text = readText(fp);
+    if (!text) return;
+    let found = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      for (const part of line.split(",")) {
+        if (part.trim()) {
+          addAssignee(part);
+          found = true;
+        }
+      }
+    }
+    if (found) sources.push(fp);
+  };
+
+  const ingestVariablesFile = (fp: string) => {
+    if (!fs.existsSync(fp)) return;
+    if (fp.endsWith(".json")) {
+      const data = readJson(fp);
+      if (!data) return;
+      let touched = false;
+      if (Array.isArray(data)) {
+        data.forEach((v) => addVar(v));
+        touched = true;
+      } else if (typeof data === "object") {
+        const obj = data as Record<string, unknown>;
+        if (Array.isArray(obj.variables) || obj.variableOptions || obj.variable_options) {
+          if (Array.isArray(obj.variables)) obj.variables.forEach((v) => addVar(v));
+          if (obj.variableOptions) mergeVarMap(obj.variableOptions);
+          if (obj.variable_options) mergeVarMap(obj.variable_options);
+          touched = true;
+        } else {
+          mergeVarMap(obj);
+          touched = true;
+        }
+      }
+      if (touched) sources.push(fp);
+      return;
+    }
+    const text = readText(fp);
+    if (!text) return;
+    let found = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      const kv = line.match(/^([a-zA-Z0-9_{}]+)\s*[:=]\s*(.+)$/);
+      if (kv) {
+        addVar(kv[1], kv[2]);
+        found = true;
+      } else {
+        for (const part of line.split(",")) {
+          if (part.trim()) {
+            addVar(part);
+            found = true;
+          }
+        }
+      }
+    }
+    if (found) sources.push(fp);
+  };
+
+  ingestConfigJson(path.join(rootDir, "agenticworkflow.config.json"));
+  ingestConfigJson(path.join(rootDir, ".agenticWorkflows", "config.json"));
+  ingestAssigneesFile(path.join(rootDir, ".agenticWorkflows", "assignees.json"));
+  ingestAssigneesFile(path.join(rootDir, ".agenticWorkflows", "assignees.txt"));
+  ingestVariablesFile(path.join(rootDir, ".agenticWorkflows", "variables.json"));
+  ingestVariablesFile(path.join(rootDir, ".agenticWorkflows", "variables.txt"));
+
+  const globalDir = path.join(home, ".agenticworkflow");
+  ingestConfigJson(path.join(globalDir, "config.json"));
+  ingestAssigneesFile(path.join(globalDir, "assignees.json"));
+  ingestAssigneesFile(path.join(globalDir, "assignees.txt"));
+  ingestVariablesFile(path.join(globalDir, "variables.json"));
+  ingestVariablesFile(path.join(globalDir, "variables.txt"));
+
+  return {
+    projectDir: rootDir,
+    assignees: uniq(assignees),
+    variables: uniq(variables),
+    variableOptions,
+    sources: uniq(sources),
+  };
 }
 
 export async function listProviders(paseo: PaseoApi, cwd?: string): Promise<ProviderSummary[]> {

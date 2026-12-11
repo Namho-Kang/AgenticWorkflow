@@ -27,6 +27,7 @@ import {
   deriveWorkspaceKey,
   listProviders,
   resolveWorkspaceCwd,
+  scanWorkspaceLists,
 } from "./server/runner";
 import {
   discoverTriggers,
@@ -142,7 +143,8 @@ export default function contribute(server: PluginServerContext) {
           })
         : undefined;
     const providers = await listProviders(ctx.paseo, cwd);
-    return { providers };
+    const workspaceLists = scanWorkspaceLists(cwd);
+    return { providers, workspaceLists };
   });
 
   server.handle(workflowRunRpc, async (input, ctx) => {

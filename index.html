@@ -1387,7 +1387,7 @@
         const list = Array.isArray(raw)
           ? raw
           : typeof raw === "string"
-            ? raw.split(",")
+            ? raw.split(/[\r\n,]+/)
             : [];
         const seen = new Set();
         const out = [];
@@ -1400,12 +1400,77 @@
         return out;
       }
 
+      function normalizeVariableNames(raw) {
+        const list = Array.isArray(raw)
+          ? raw
+          : typeof raw === "string"
+            ? raw.split(/[\r\n,]+/)
+            : [];
+        const seen = new Set();
+        const out = [];
+        for (const item of list) {
+          const clean = String(item ?? "")
+            .trim()
+            .replace(/^\{+|\}+$/g, "")
+            .replace(/[^a-zA-Z0-9_]+/g, "_")
+            .replace(/^_+|_+$/g, "");
+          if (!clean || seen.has(clean)) continue;
+          seen.add(clean);
+          out.push(clean);
+        }
+        return out;
+      }
+
+      function normalizeVariableOptions(raw) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+        const out = {};
+        for (const [rawKey, rawVals] of Object.entries(raw)) {
+          const key = normalizeVariableNames([rawKey])[0];
+          if (!key) continue;
+          const vals = normalizeAssignees(rawVals);
+          if (vals.length > 0) out[key] = vals;
+        }
+        return out;
+      }
+
+      function getWorkflowVariables(doc) {
+        return normalizeVariableNames(doc?.workspace?.variables);
+      }
+
+      function getWorkflowVariableOptions(doc, catalogOptions = null) {
+        const merged = {};
+        const addMap = (src) => {
+          const norm = normalizeVariableOptions(src);
+          for (const [k, vals] of Object.entries(norm)) {
+            merged[k] = normalizeAssignees([...(merged[k] || []), ...vals]);
+          }
+        };
+        addMap(doc?.workspace?.variableOptions);
+        addMap(doc?.workspace?.variable_options);
+        addMap(catalogOptions);
+        return merged;
+      }
+
+      function getVariableValueOptions(doc, varName, catalogOptions = null) {
+        const key = normalizeVariableNames([varName])[0];
+        if (!key) return [];
+        const map = getWorkflowVariableOptions(doc, catalogOptions);
+        return map[key] || [];
+      }
+
       function getWorkflowAssignees(doc) {
         return normalizeAssignees(doc?.workspace?.assignees);
       }
 
-      function getStepAssigneeOptions(doc, step) {
-        const roster = getWorkflowAssignees(doc);
+      function getMergedAssigneeCatalog(doc, catalogAssignees = null) {
+        return normalizeAssignees([
+          ...getWorkflowAssignees(doc),
+          ...normalizeAssignees(catalogAssignees),
+        ]);
+      }
+
+      function getStepAssigneeOptions(doc, step, catalogAssignees = null) {
+        const roster = getMergedAssigneeCatalog(doc, catalogAssignees);
         const current = String(step?.assignee || "").trim();
         const options = [{ value: "", label: "Unassigned" }];
         for (const member of roster) {
@@ -2599,29 +2664,62 @@
         return lines.join("\n");
       }
 
+      function getStepChatCommand(wfId, stepId, runtimeId = "claude-code") {
+        const safeWf = String(wfId || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+        const safeStep = String(stepId || "").replace(/[^a-zA-Z0-9_-]/g, "-");
+        const slug = safeStep ? `wf-${safeWf}-${safeStep}` : `wf-${safeWf}`;
+        const rt = String(runtimeId || "claude-code").toLowerCase();
+        if (rt === "kiro") {
+          return { command: `@${slug}`, filePath: `.kiro/prompts/${slug}.md` };
+        }
+        if (rt === "opencode") {
+          return { command: `/${slug}`, filePath: `.opencode/commands/${slug}.md` };
+        }
+        if (rt === "antigravity") {
+          return { command: `/${slug}`, filePath: `.agents/workflows/${slug}.md` };
+        }
+        if (rt === "codex") {
+          return { command: `/prompts:${slug}`, filePath: `.codex/prompts/${slug}.md` };
+        }
+        if (rt === "hermes") {
+          return {
+            command: safeStep ? `Run step ${stepId} of ${safeWf}` : `Run workflow ${safeWf}`,
+            filePath: safeStep ? `.hermes/skills/${safeWf}/steps/${safeStep}.md` : `.hermes/skills/${safeWf}/SKILL.md`,
+          };
+        }
+        return { command: `/${slug}`, filePath: `.claude/commands/${slug}.md` };
+      }
+
       function buildRuntimeInstallSummary(doc, runtimeId = "claude-code") {
         const wfId = String(doc?.metadata?.id || "workflow").trim();
         const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
         const rt = String(runtimeId || "claude-code").trim();
         const relPath = `.agenticWorkflows/${wfId}.yaml`;
+        const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+        const fullCmd = getStepChatCommand(wfId, "", rt);
+        const stepCmdLines = steps.map((s) => {
+          const info = getStepChatCommand(wfId, s.id, rt);
+          return `   - ${info.command}  (${s.name || s.id})`;
+        });
         return [
           `# Install "${wfName}" for ${rt}`,
           ``,
           `1. Save workflow YAML to:`,
           `   ${relPath}`,
           ``,
-          `2. Install into a target project via CLI:`,
+          `2. Install into a target project via CLI (generates per-step chat commands):`,
           `   node scripts/install-workflow.mjs --runtime ${rt} --workflow ${relPath} --target /path/to/project`,
           ``,
           `3. Validate strictly before running:`,
           `   node scripts/validate-workflow.mjs ${relPath} --strict`,
           ``,
-          `4. Run headlessly (or via Studio / Herdr / Paseo):`,
-          `   node scripts/workflow-runner.mjs --once ${relPath} --runtime ${rt} --mode live`,
+          `4. Run in agent chat (full workflow or single step):`,
+          `   - ${fullCmd.command}  (Full workflow)`,
+          ...stepCmdLines,
         ].join("\n");
       }
 
-      return { slugifyId, normalizeAssignees, getWorkflowAssignees, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
+      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -6495,6 +6593,7 @@ steps:
       lastInstallPlan: null,
       diagnostics: [],
       envProfileSource: null,
+      workspaceLists: { assignees: [], variables: [], variableOptions: {}, sources: [] },
       customAgentSteps: new Set(),
       customModelSteps: new Set(),
       promptSnapshots: new Map(),
@@ -11391,35 +11490,95 @@ steps:
       });
       const wfDir = doc.workspace?.dir || '';
       if (el.vbWfDir) el.vbWfDir.value = wfDir;
-      const wfVariables = Array.isArray(doc.workspace?.variables)
-        ? doc.workspace.variables.filter((v) => typeof v === 'string' && v.trim())
-        : [];
+      const wfVariables = AWF_BUILDER_CORE.getWorkflowVariables(doc);
+      const wfVarOpts = AWF_BUILDER_CORE.normalizeVariableOptions(doc.workspace?.variableOptions);
+      const catalogVars = AWF_BUILDER_CORE.normalizeVariableNames(state.workspaceLists?.variables || []);
+      const catalogVarOpts = AWF_BUILDER_CORE.normalizeVariableOptions(state.workspaceLists?.variableOptions || {});
+      const missingCatalogVars = catalogVars.filter((v) => !wfVariables.includes(v));
       if (el.vbWfVarsList) {
-        el.vbWfVarsList.innerHTML = wfVariables
-          .map(
-            (v) => `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] font-mono text-[11px] font-medium" style="background-color: var(--action-soft); color: var(--action);">
+        const varRowsHtml = wfVariables
+          .map((v) => {
+            const opts = wfVarOpts[v] || [];
+            const inheritedOpts = !opts.length && catalogVarOpts[v]?.length ? catalogVarOpts[v] : [];
+            const placeholderTxt = inheritedOpts.length ? `list: ${inheritedOpts.join(', ')}` : 'options: a, b, c';
+            return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] font-mono text-[11px] font-medium border" style="background-color: var(--action-soft); border-color: var(--line); color: var(--action);">
               <span>{${escapeHtml(v)}}</span>
+              <input type="text" data-var-opts="${escapeHtml(v)}" value="${escapeHtml(opts.join(', '))}" placeholder="${escapeHtml(placeholderTxt)}" title="Selectable value list for {${escapeHtml(v)}} (comma-separated, optional)" class="vb-var-opts-input bg-transparent border-l pl-1.5 text-[10.5px] font-sans w-28 focus:outline-none" style="border-color: var(--line); color: var(--ink-secondary);" />
               <button type="button" data-del-var="${escapeHtml(v)}" class="vb-del-wf-var opacity-70 hover:opacity-100 cursor-pointer" title="Remove variable">✕</button>
-            </span>`
-          )
+            </span>`;
+          })
           .join('');
+        const loadVarSelectHtml =
+          catalogVars.length > 0
+            ? `<select id="vb-load-var-list" aria-label="Load variable from project list" class="st-input px-1.5 py-0.5 text-[11px] font-mono" title="Loaded from project config / .agenticWorkflows/variables">
+                <option value="">Load list (${catalogVars.length})…</option>
+                ${missingCatalogVars.length > 0 ? `<option value="__ALL__">+ Load all missing (${missingCatalogVars.length})</option>` : `<option value="__SYNC_OPTS__">↻ Sync option lists</option>`}
+                ${catalogVars.map((v) => `<option value="${escapeHtml(v)}">${wfVariables.includes(v) ? '✓ ' : '+ '}{${escapeHtml(v)}}${catalogVarOpts[v]?.length ? ` [${escapeHtml(catalogVarOpts[v].slice(0, 3).join(', '))}${catalogVarOpts[v].length > 3 ? '…' : ''}]` : ''}</option>`).join('')}
+              </select>`
+            : '';
+        el.vbWfVarsList.innerHTML = varRowsHtml + loadVarSelectHtml;
+        el.vbWfVarsList.querySelectorAll('.vb-var-opts-input').forEach((inp) => {
+          inp.addEventListener('change', () => {
+            const targetVar = inp.dataset.varOpts;
+            if (!state.currentWorkflow || !targetVar) return;
+            const parsed = AWF_BUILDER_CORE.normalizeAssignees(inp.value);
+            if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+            const nextMap = AWF_BUILDER_CORE.normalizeVariableOptions(state.currentWorkflow.workspace.variableOptions);
+            if (parsed.length > 0) nextMap[targetVar] = parsed;
+            else delete nextMap[targetVar];
+            if (Object.keys(nextMap).length > 0) state.currentWorkflow.workspace.variableOptions = nextMap;
+            else delete state.currentWorkflow.workspace.variableOptions;
+            syncBuilderToYAML(true);
+            renderRunVariablesBar();
+          });
+        });
         el.vbWfVarsList.querySelectorAll('.vb-del-wf-var').forEach((btn) => {
           btn.addEventListener('click', () => {
             const targetVar = btn.dataset.delVar;
             if (!state.currentWorkflow?.workspace?.variables) return;
             state.currentWorkflow.workspace.variables = state.currentWorkflow.workspace.variables.filter((v) => v !== targetVar);
+            if (state.currentWorkflow.workspace.variableOptions?.[targetVar]) {
+              delete state.currentWorkflow.workspace.variableOptions[targetVar];
+              if (Object.keys(state.currentWorkflow.workspace.variableOptions).length === 0) {
+                delete state.currentWorkflow.workspace.variableOptions;
+              }
+            }
             if (state.currentWorkflow.workspace.variables.length === 0) {
               delete state.currentWorkflow.workspace.variables;
               if (Object.keys(state.currentWorkflow.workspace).length === 0) delete state.currentWorkflow.workspace;
             }
             syncBuilderToYAML(true);
+            renderRunVariablesBar();
           });
+        });
+        const loadVarSel = el.vbWfVarsList.querySelector('#vb-load-var-list');
+        loadVarSel?.addEventListener('change', () => {
+          const picked = loadVarSel.value;
+          loadVarSel.value = '';
+          if (!picked || !state.currentWorkflow) return;
+          if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+          const currentVars = AWF_BUILDER_CORE.getWorkflowVariables(state.currentWorkflow);
+          const currentOpts = AWF_BUILDER_CORE.normalizeVariableOptions(state.currentWorkflow.workspace.variableOptions);
+          const toAdd = picked === '__ALL__' || picked === '__SYNC_OPTS__' ? catalogVars : [picked];
+          const nextVars = AWF_BUILDER_CORE.normalizeVariableNames([...currentVars, ...toAdd]);
+          for (const v of toAdd) {
+            if (catalogVarOpts[v]?.length) {
+              currentOpts[v] = AWF_BUILDER_CORE.normalizeAssignees([...(currentOpts[v] || []), ...catalogVarOpts[v]]);
+            }
+          }
+          if (nextVars.length > 0) state.currentWorkflow.workspace.variables = nextVars;
+          if (Object.keys(currentOpts).length > 0) state.currentWorkflow.workspace.variableOptions = currentOpts;
+          syncBuilderToYAML(true);
+          renderRunVariablesBar();
+          showToast(picked === '__ALL__' ? `Loaded ${toAdd.length} variable(s) from project list` : `Loaded variable {${picked}}`);
         });
       }
 
       const wfAssignees = AWF_BUILDER_CORE.getWorkflowAssignees(doc);
+      const catalogAssignees = AWF_BUILDER_CORE.normalizeAssignees(state.workspaceLists?.assignees || []);
+      const missingCatalogAssignees = catalogAssignees.filter((m) => !wfAssignees.includes(m));
       if (el.vbWfAssigneesList) {
-        el.vbWfAssigneesList.innerHTML = wfAssignees
+        const assigneeChipsHtml = wfAssignees
           .map(
             (m) => `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11px] font-medium border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);">
               <span>${escapeHtml(m)}</span>
@@ -11427,6 +11586,15 @@ steps:
             </span>`
           )
           .join('');
+        const loadAssigneeSelectHtml =
+          catalogAssignees.length > 0
+            ? `<select id="vb-load-assignee-list" aria-label="Load assignee from project list" class="st-input px-1.5 py-0.5 text-[11px]" title="Loaded from project config / .agenticWorkflows/assignees">
+                <option value="">Load list (${catalogAssignees.length})…</option>
+                ${missingCatalogAssignees.length > 0 ? `<option value="__ALL__">+ Load all (${missingCatalogAssignees.length})</option>` : ''}
+                ${catalogAssignees.map((m) => `<option value="${escapeHtml(m)}" ${wfAssignees.includes(m) ? 'disabled' : ''}>${wfAssignees.includes(m) ? '✓ ' : '+ '}${escapeHtml(m)}</option>`).join('')}
+              </select>`
+            : '';
+        el.vbWfAssigneesList.innerHTML = assigneeChipsHtml + loadAssigneeSelectHtml;
         el.vbWfAssigneesList.querySelectorAll('.vb-del-wf-assignee').forEach((btn) => {
           btn.addEventListener('click', () => {
             const targetMember = btn.dataset.delAssignee;
@@ -11438,6 +11606,17 @@ steps:
             }
             syncBuilderToYAML(true);
           });
+        });
+        const loadAssigneeSel = el.vbWfAssigneesList.querySelector('#vb-load-assignee-list');
+        loadAssigneeSel?.addEventListener('change', () => {
+          const picked = loadAssigneeSel.value;
+          loadAssigneeSel.value = '';
+          if (!picked || !state.currentWorkflow) return;
+          if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+          const incoming = picked === '__ALL__' ? catalogAssignees : [picked];
+          state.currentWorkflow.workspace.assignees = AWF_BUILDER_CORE.normalizeAssignees([...wfAssignees, ...incoming]);
+          syncBuilderToYAML(true);
+          showToast(picked === '__ALL__' ? `Loaded ${incoming.length} assignee(s) from project list` : `Added assignee: ${picked}`);
         });
       }
 
@@ -11962,7 +12141,7 @@ steps:
         const stepStaleReasons = isSubworkflow ? [] : getPromptStaleReasons(step, doc);
 
         const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
-        const stepAssigneeOptions = AWF_BUILDER_CORE.getStepAssigneeOptions(doc, step);
+        const stepAssigneeOptions = AWF_BUILDER_CORE.getStepAssigneeOptions(doc, step, state.workspaceLists?.assignees);
 
         cardHtml += `
           <div data-vb-step-id="${escapeHtml(step.id)}" class="vb-step-item ${state.selectedStepId === step.id ? 'active-step' : ''} overflow-hidden">
@@ -12627,6 +12806,11 @@ steps:
           } else if (field === 'assignee') {
             if (val) {
               step.assignee = val;
+              if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+              const existingRoster = AWF_BUILDER_CORE.getWorkflowAssignees(state.currentWorkflow);
+              if (!existingRoster.includes(val)) {
+                state.currentWorkflow.workspace.assignees = AWF_BUILDER_CORE.normalizeAssignees([...existingRoster, val]);
+              }
             } else {
               delete step.assignee;
             }
@@ -14162,8 +14346,22 @@ steps:
             }
           }
         });
+        if (data.workspaceLists && typeof data.workspaceLists === 'object') {
+          const prevLists = JSON.stringify(state.workspaceLists || {});
+          const nextListsObj = {
+            assignees: AWF_BUILDER_CORE.normalizeAssignees(data.workspaceLists.assignees),
+            variables: AWF_BUILDER_CORE.normalizeVariableNames(data.workspaceLists.variables),
+            variableOptions: AWF_BUILDER_CORE.normalizeVariableOptions(data.workspaceLists.variableOptions),
+            sources: Array.isArray(data.workspaceLists.sources) ? data.workspaceLists.sources : [],
+          };
+          if (JSON.stringify(nextListsObj) !== prevLists) {
+            state.workspaceLists = nextListsObj;
+            changed = true;
+          }
+        }
         if (changed) {
           renderVisualBuilder();
+          renderRunVariablesBar();
         }
       } catch (_) {}
     }
@@ -14863,6 +15061,15 @@ steps:
           const rt = runtimeRegistry.runtimes[rtId];
           if (rt) rt.models = uniqueStringList([...ollamaPrefixed, ...(rt.models || [])]);
         });
+      }
+
+      if (profile.workspaceLists && typeof profile.workspaceLists === 'object') {
+        state.workspaceLists = {
+          assignees: AWF_BUILDER_CORE.normalizeAssignees(profile.workspaceLists.assignees),
+          variables: AWF_BUILDER_CORE.normalizeVariableNames(profile.workspaceLists.variables),
+          variableOptions: AWF_BUILDER_CORE.normalizeVariableOptions(profile.workspaceLists.variableOptions),
+          sources: Array.isArray(profile.workspaceLists.sources) ? profile.workspaceLists.sources : [],
+        };
       }
 
       state.envProfileSource = sourceLabel;
@@ -16325,25 +16532,59 @@ steps:
       const bar = document.getElementById('run-vars-bar');
       const wrap = document.getElementById('run-vars-inputs');
       if (!bar || !wrap) return;
-      const vars = Array.isArray(state.currentWorkflow?.workspace?.variables)
-        ? state.currentWorkflow.workspace.variables.filter((v) => typeof v === 'string' && v.trim())
-        : [];
+      const vars = AWF_BUILDER_CORE.getWorkflowVariables(state.currentWorkflow);
       if (vars.length === 0) {
         bar.classList.add('hidden');
         return;
       }
       bar.classList.remove('hidden');
-      const existingKeys = Array.from(wrap.querySelectorAll('input[data-run-var]')).map((i) => i.dataset.runVar);
-      if (existingKeys.join(',') === vars.join(',')) return;
+      const sigParts = vars.map((v) => {
+        const opts = AWF_BUILDER_CORE.getVariableValueOptions(state.currentWorkflow, v, state.workspaceLists?.variableOptions);
+        return `${v}:${opts.join('|')}`;
+      });
+      const nextSig = sigParts.join(';');
+      if (wrap.dataset.varsSig === nextSig) return;
+      wrap.dataset.varsSig = nextSig;
       wrap.innerHTML = vars
         .map((v) => {
+          const opts = AWF_BUILDER_CORE.getVariableValueOptions(state.currentWorkflow, v, state.workspaceLists?.variableOptions);
           const val = state.runState.varValues[v] || '';
+          if (opts.length > 0) {
+            const isCustom = val && !opts.includes(val);
+            return `<label class="inline-flex items-center gap-1.5 font-mono text-[11px]">
+              <span style="color: var(--ink-secondary);">{${escapeHtml(v)}}</span>
+              <select data-run-var-select="${escapeHtml(v)}" class="st-input px-1.5 py-0.5 font-mono text-[11px]">
+                <option value="" ${!val ? 'selected' : ''}>Select…</option>
+                ${opts.map((o) => `<option value="${escapeHtml(o)}" ${val === o ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}
+                <option value="__CUSTOM__" ${isCustom ? 'selected' : ''}>Custom…</option>
+              </select>
+              <input type="text" data-run-var="${escapeHtml(v)}" value="${escapeHtml(val)}" placeholder="custom…" class="st-input px-2 py-0.5 w-24 font-mono text-[11px] ${isCustom ? '' : 'hidden'}" />
+            </label>`;
+          }
           return `<label class="inline-flex items-center gap-1.5 font-mono text-[11px]">
             <span style="color: var(--ink-secondary);">{${escapeHtml(v)}}</span>
             <input type="text" data-run-var="${escapeHtml(v)}" value="${escapeHtml(val)}" placeholder="value…" class="st-input px-2 py-0.5 w-28 font-mono text-[11px]" />
           </label>`;
         })
         .join('');
+      wrap.querySelectorAll('select[data-run-var-select]').forEach((sel) => {
+        sel.addEventListener('change', () => {
+          const k = sel.dataset.runVarSelect;
+          const inp = wrap.querySelector(`input[data-run-var="${CSS.escape(k)}"]`);
+          if (sel.value === '__CUSTOM__') {
+            if (inp) {
+              inp.classList.remove('hidden');
+              inp.focus();
+            }
+          } else {
+            state.runState.varValues[k] = sel.value;
+            if (inp) {
+              inp.value = sel.value;
+              inp.classList.add('hidden');
+            }
+          }
+        });
+      });
       wrap.querySelectorAll('input[data-run-var]').forEach((inp) => {
         inp.addEventListener('input', () => {
           state.runState.varValues[inp.dataset.runVar] = inp.value.trim();

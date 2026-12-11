@@ -16,13 +16,28 @@ You are executing a declarative **AgenticWorkflow** (`kind: AgenticWorkflow`) YA
 3. Resolve `workspace`:
    - `workspace.dir`: Default working directory for all step inputs and outputs unless overridden by an artifact's own `dir` or `path`.
    - `workspace.variables`: Dynamic placeholder names (e.g. `pcpb_id`, `ticket_id`).
-     - If any variable value was not provided by the user, **ask the user for the missing values before starting Step 1**.
+     - Check `workspace.variableOptions` (and project list files such as `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/variables.json|txt`) for candidate value lists.
+     - If any variable value was not provided by the user, **ask the user for the missing values before starting** (presenting any configured candidate options as selectable choices).
      - Substitute `{var}` across all input/output filenames and instructions (e.g. `FS_-_{pcpb_id}.pptx` -> `FS_-_NH00123.pptx`).
+   - `workspace.assignees` / `step.assignee`: Optional human/team owner metadata. Report the step's `assignee` when pausing at `human` gates or summarizing step status.
 4. Initialize run state:
    - Per-step status (`pending` | `running` | `passed` | `failed`)
    - Per-loop retry counter (`loop_id -> count`, initialized to `0`)
    - Per-step git commit baseline (`git rev-parse HEAD` before each step starts, if inside a git repo, so downstream `steps.<id>.commits` can be resolved accurately)
 5. **Live dashboard reporting (optional)**: If a local AgenticWorkflow Studio server is running (e.g. `http://127.0.0.1:9090`), you may POST Runtime Event Protocol envelopes (`step.started`, `step.log`, `gate.waiting_human`, `step.passed`, `step.failed`, `loop.retrying`, `run.completed`) to `/api/runs/<runId>/events` and poll `/api/runs/<runId>/decision?stepId=<stepId>` on human gates.
+
+## 1.5 Single-step & partial execution
+
+Users may invoke a single step directly via chat (e.g., *"run only step `review` of `.agenticWorkflows/dev.yaml`"* or an installed per-step command such as `/wf-<id>-<stepId>` in Claude/OpenCode/Antigravity, `@wf-<id>-<stepId>` in Kiro, or `/prompts:wf-<id>-<stepId>` in Codex):
+
+- **Single-step mode (`run only step <stepId>`)**:
+  1. Load the workflow YAML, resolve `workspace.dir` and `workspace.variables` (prompting with `workspace.variableOptions` if any required variable is missing).
+  2. Read required `inputs` for `<stepId>` from disk (`from`, `path`, or `dir || workspace.dir`). Reuse existing upstream outputs on disk; if a required input is missing, stop and report the missing file instead of fabricating it.
+  3. Execute **only** `<stepId>` (honoring `executor`, `instructions`, `execution.mode: for_each`, `outputs`, and all `verification` gates).
+  4. **Stop immediately after `<stepId>` finishes**: report pass/fail, produced output paths, and the YAML's next `on_pass` / `on_fail` target(s). Do **NOT** auto-advance to downstream steps unless the user explicitly asked to continue.
+- **Run-from-step mode (`run from step <stepId>`)**:
+  1. Start directly at `<stepId>`, reusing existing upstream outputs on disk.
+  2. Continue normally through `transitions` (`on_pass`, `parallel`, `join`, `on_fail`) until `END`, a `human` gate, or escalation.
 
 ## 2. Step execution rules
 

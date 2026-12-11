@@ -63,6 +63,17 @@
           },
           "description": "Dynamic placeholder variable names usable inside filenames (e.g., ticket_id -> Feature_Ticket_{ticket_id}.md)."
         },
+        "variableOptions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "description": "Optional selectable candidate values per workspace variable (e.g., { env: ['dev', 'staging', 'prod'] })."
+        },
         "assignees": {
           "type": "array",
           "items": {

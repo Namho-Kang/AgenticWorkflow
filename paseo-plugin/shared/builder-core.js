@@ -28,7 +28,7 @@ export function normalizeAssignees(raw) {
   const list = Array.isArray(raw)
     ? raw
     : typeof raw === "string"
-      ? raw.split(",")
+      ? raw.split(/[\r\n,]+/)
       : [];
   const seen = new Set();
   const out = [];
@@ -41,12 +41,77 @@ export function normalizeAssignees(raw) {
   return out;
 }
 
+export function normalizeVariableNames(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[\r\n,]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = String(item ?? "")
+      .trim()
+      .replace(/^\{+|\}+$/g, "")
+      .replace(/[^a-zA-Z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function normalizeVariableOptions(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawKey, rawVals] of Object.entries(raw)) {
+    const key = normalizeVariableNames([rawKey])[0];
+    if (!key) continue;
+    const vals = normalizeAssignees(rawVals);
+    if (vals.length > 0) out[key] = vals;
+  }
+  return out;
+}
+
+export function getWorkflowVariables(doc) {
+  return normalizeVariableNames(doc?.workspace?.variables);
+}
+
+export function getWorkflowVariableOptions(doc, catalogOptions = null) {
+  const merged = {};
+  const addMap = (src) => {
+    const norm = normalizeVariableOptions(src);
+    for (const [k, vals] of Object.entries(norm)) {
+      merged[k] = normalizeAssignees([...(merged[k] || []), ...vals]);
+    }
+  };
+  addMap(doc?.workspace?.variableOptions);
+  addMap(doc?.workspace?.variable_options);
+  addMap(catalogOptions);
+  return merged;
+}
+
+export function getVariableValueOptions(doc, varName, catalogOptions = null) {
+  const key = normalizeVariableNames([varName])[0];
+  if (!key) return [];
+  const map = getWorkflowVariableOptions(doc, catalogOptions);
+  return map[key] || [];
+}
+
 export function getWorkflowAssignees(doc) {
   return normalizeAssignees(doc?.workspace?.assignees);
 }
 
-export function getStepAssigneeOptions(doc, step) {
-  const roster = getWorkflowAssignees(doc);
+export function getMergedAssigneeCatalog(doc, catalogAssignees = null) {
+  return normalizeAssignees([
+    ...getWorkflowAssignees(doc),
+    ...normalizeAssignees(catalogAssignees),
+  ]);
+}
+
+export function getStepAssigneeOptions(doc, step, catalogAssignees = null) {
+  const roster = getMergedAssigneeCatalog(doc, catalogAssignees);
   const current = String(step?.assignee || "").trim();
   const options = [{ value: "", label: "Unassigned" }];
   for (const member of roster) {
@@ -1240,24 +1305,57 @@ export function compileWorkflowToOpenUI(doc) {
   return lines.join("\n");
 }
 
+export function getStepChatCommand(wfId, stepId, runtimeId = "claude-code") {
+  const safeWf = String(wfId || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+  const safeStep = String(stepId || "").replace(/[^a-zA-Z0-9_-]/g, "-");
+  const slug = safeStep ? `wf-${safeWf}-${safeStep}` : `wf-${safeWf}`;
+  const rt = String(runtimeId || "claude-code").toLowerCase();
+  if (rt === "kiro") {
+    return { command: `@${slug}`, filePath: `.kiro/prompts/${slug}.md` };
+  }
+  if (rt === "opencode") {
+    return { command: `/${slug}`, filePath: `.opencode/commands/${slug}.md` };
+  }
+  if (rt === "antigravity") {
+    return { command: `/${slug}`, filePath: `.agents/workflows/${slug}.md` };
+  }
+  if (rt === "codex") {
+    return { command: `/prompts:${slug}`, filePath: `.codex/prompts/${slug}.md` };
+  }
+  if (rt === "hermes") {
+    return {
+      command: safeStep ? `Run step ${stepId} of ${safeWf}` : `Run workflow ${safeWf}`,
+      filePath: safeStep ? `.hermes/skills/${safeWf}/steps/${safeStep}.md` : `.hermes/skills/${safeWf}/SKILL.md`,
+    };
+  }
+  return { command: `/${slug}`, filePath: `.claude/commands/${slug}.md` };
+}
+
 export function buildRuntimeInstallSummary(doc, runtimeId = "claude-code") {
   const wfId = String(doc?.metadata?.id || "workflow").trim();
   const wfName = String(doc?.metadata?.name || humanizeIdentifier(wfId)).trim();
   const rt = String(runtimeId || "claude-code").trim();
   const relPath = `.agenticWorkflows/${wfId}.yaml`;
+  const steps = Array.isArray(doc?.steps) ? doc.steps.filter((s) => s && s.id) : [];
+  const fullCmd = getStepChatCommand(wfId, "", rt);
+  const stepCmdLines = steps.map((s) => {
+    const info = getStepChatCommand(wfId, s.id, rt);
+    return `   - ${info.command}  (${s.name || s.id})`;
+  });
   return [
     `# Install "${wfName}" for ${rt}`,
     ``,
     `1. Save workflow YAML to:`,
     `   ${relPath}`,
     ``,
-    `2. Install into a target project via CLI:`,
+    `2. Install into a target project via CLI (generates per-step chat commands):`,
     `   node scripts/install-workflow.mjs --runtime ${rt} --workflow ${relPath} --target /path/to/project`,
     ``,
     `3. Validate strictly before running:`,
     `   node scripts/validate-workflow.mjs ${relPath} --strict`,
     ``,
-    `4. Run headlessly (or via Studio / Herdr / Paseo):`,
-    `   node scripts/workflow-runner.mjs --once ${relPath} --runtime ${rt} --mode live`,
+    `4. Run in agent chat (full workflow or single step):`,
+    `   - ${fullCmd.command}  (Full workflow)`,
+    ...stepCmdLines,
   ].join("\n");
 }

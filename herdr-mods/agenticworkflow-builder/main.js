@@ -34,6 +34,9 @@ import {
   compileWorkflowToOpenUI,
   buildRuntimeInstallSummary,
   normalizeAssignees,
+  normalizeVariableNames,
+  normalizeVariableOptions,
+  getWorkflowVariables,
   getWorkflowAssignees,
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
@@ -59,9 +62,12 @@ function serializeYaml(doc) {
   out.push(`  name: ${esc(doc.metadata?.name || "Workflow")}`);
   out.push(`  version: ${doc.metadata?.version || "0.1.0"}`);
   if (doc.orchestration && doc.orchestration !== "orchestrator") out.push(`orchestration: ${doc.orchestration}`);
+  const normVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
+  const hasVarOpts = Object.keys(normVarOpts).length > 0;
   if (
     doc.workspace?.dir ||
     (doc.workspace?.variables && doc.workspace.variables.length > 0) ||
+    hasVarOpts ||
     (doc.workspace?.assignees && doc.workspace.assignees.length > 0)
   ) {
     out.push(`workspace:`);
@@ -69,6 +75,13 @@ function serializeYaml(doc) {
     if (doc.workspace.variables?.length) {
       out.push(`  variables:`);
       doc.workspace.variables.forEach((v) => out.push(`    - ${v}`));
+    }
+    if (hasVarOpts) {
+      out.push(`  variableOptions:`);
+      for (const [vk, vList] of Object.entries(normVarOpts)) {
+        out.push(`    ${vk}:`);
+        vList.forEach((opt) => out.push(`      - ${esc(opt)}`));
+      }
     }
     if (doc.workspace.assignees?.length) {
       out.push(`  assignees:`);
@@ -313,8 +326,13 @@ export default class AgenticWorkflowBuilder extends View {
       }, cx);
     });
 
-    this.varInput = InputState.new({ value: "", placeholder: "ticket_id" });
+    this.varInput = InputState.new({ value: "", placeholder: "ticket_id or env=dev,prod" });
     this.varInput.on("submit", (_e, cx) => this.addVariable(cx));
+
+    this.editingVarOptsName = null;
+    this.varOptsInput = InputState.new({ value: "", placeholder: "dev, staging, prod" });
+    this.varOptsInput.on("submit", (_e, cx) => this.saveVariableOptions(cx));
+    this.workspaceLists = { assignees: [], variables: [], variableOptions: {}, sources: [] };
 
     this.assigneeInput = InputState.new({ value: "", placeholder: "Alice, QA" });
     this.assigneeInput.on("submit", (_e, cx) => this.addAssignee(cx));
@@ -483,6 +501,15 @@ export default class AgenticWorkflowBuilder extends View {
           this.detectedEfforts = active.efforts || FALLBACK_EFFORTS;
           this.defaultModel = active.defaultModel || active.models?.[0] || "";
         }
+        if (envProf?.workspaceLists && typeof envProf.workspaceLists === "object") {
+          this.workspaceLists = {
+            assignees: normalizeAssignees(envProf.workspaceLists.assignees),
+            variables: normalizeVariableNames(envProf.workspaceLists.variables),
+            variableOptions: normalizeVariableOptions(envProf.workspaceLists.variableOptions),
+            sources: Array.isArray(envProf.workspaceLists.sources) ? envProf.workspaceLists.sources : [],
+          };
+          setState({ workspaceLists: this.workspaceLists });
+        }
         cx.notify();
         const scanDir = curSt.doc?.workspace?.dir || curSt.loadedFolder || "";
         if (scanDir) this.refreshProjectAgents(scanDir, cx);
@@ -518,6 +545,19 @@ export default class AgenticWorkflowBuilder extends View {
             }
           }
         });
+        if (parsed?.workspaceLists && typeof parsed.workspaceLists === "object") {
+          const nextLists = {
+            assignees: normalizeAssignees(parsed.workspaceLists.assignees),
+            variables: normalizeVariableNames(parsed.workspaceLists.variables),
+            variableOptions: normalizeVariableOptions(parsed.workspaceLists.variableOptions),
+            sources: Array.isArray(parsed.workspaceLists.sources) ? parsed.workspaceLists.sources : [],
+          };
+          if (JSON.stringify(nextLists) !== JSON.stringify(this.workspaceLists || {})) {
+            this.workspaceLists = nextLists;
+            setState({ workspaceLists: nextLists });
+            changed = true;
+          }
+        }
         if (changed) {
           const activeId = getState().selectedRuntime || this.runtimeOrder?.[0];
           const active = this.runtimeProfiles?.[activeId];
@@ -706,20 +746,62 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   addVariable(cx) {
-    const v = slugify(this.varInput.value());
-    if (!v || v === "step") return;
+    const raw = String(this.varInput.value() || "").trim();
+    if (!raw) return;
+    const kv = raw.match(/^([a-zA-Z0-9_{}]+)\s*[:=]\s*(.+)$/);
+    const v = normalizeVariableNames([kv ? kv[1] : raw])[0];
+    if (!v) return;
+    const inlineOpts = kv ? normalizeAssignees(kv[2]) : [];
     this.mutateDoc((doc) => {
       doc.workspace = doc.workspace || { dir: "", variables: [] };
       doc.workspace.variables = doc.workspace.variables || [];
       if (!doc.workspace.variables.includes(v)) doc.workspace.variables.push(v);
+      if (inlineOpts.length > 0) {
+        const nextMap = normalizeVariableOptions(doc.workspace.variableOptions);
+        nextMap[v] = normalizeAssignees([...(nextMap[v] || []), ...inlineOpts]);
+        doc.workspace.variableOptions = nextMap;
+      }
     }, cx);
     this.varInput.set_value("");
     cx.notify();
   }
 
+  openVariableOptionsEditor(v, doc, cx) {
+    if (this.editingVarOptsName === v) {
+      this.editingVarOptsName = null;
+      cx.notify();
+      return;
+    }
+    this.editingVarOptsName = v;
+    const opts = normalizeVariableOptions(doc.workspace?.variableOptions)[v] || [];
+    this.varOptsInput.set_value(opts.join(", "));
+    cx.notify();
+  }
+
+  saveVariableOptions(cx) {
+    const targetVar = this.editingVarOptsName;
+    if (!targetVar) return;
+    const parsed = normalizeAssignees(this.varOptsInput.value());
+    this.mutateDoc((doc) => {
+      doc.workspace = doc.workspace || { dir: "" };
+      const nextMap = normalizeVariableOptions(doc.workspace.variableOptions);
+      if (parsed.length > 0) nextMap[targetVar] = parsed;
+      else delete nextMap[targetVar];
+      if (Object.keys(nextMap).length > 0) doc.workspace.variableOptions = nextMap;
+      else delete doc.workspace.variableOptions;
+    }, cx);
+    this.editingVarOptsName = null;
+    cx.notify();
+  }
+
   removeVariable(v, cx) {
+    if (this.editingVarOptsName === v) this.editingVarOptsName = null;
     this.mutateDoc((doc) => {
       if (doc.workspace?.variables) doc.workspace.variables = doc.workspace.variables.filter((x) => x !== v);
+      if (doc.workspace?.variableOptions?.[v]) {
+        delete doc.workspace.variableOptions[v];
+        if (Object.keys(doc.workspace.variableOptions).length === 0) delete doc.workspace.variableOptions;
+      }
     }, cx);
   }
 
@@ -1506,30 +1588,128 @@ export default class AgenticWorkflowBuilder extends View {
                     )
                 )
                 .child(
-                  h_flex().items_center().gap(5).flex_wrap()
-                    .child(this.subLabel("Variables"))
-                    .children(
-                      vars.map((v) =>
-                        div().id(`var-${v}`).px(6).py(2).rounded(5).bg("#3b82f626").text_color("#93c5fd").text_size(10.5).cursor_pointer()
-                          .on_click((_, cx) => this.removeVariable(v, cx))
-                          .child(`{${v}} ×`)
+                  (() => {
+                    const wfVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
+                    const catalogVars = normalizeVariableNames(this.workspaceLists?.variables || []);
+                    const catalogVarOpts = normalizeVariableOptions(this.workspaceLists?.variableOptions || {});
+                    const missingCatalogVars = catalogVars.filter((v) => !vars.includes(v));
+                    const loadVarOptions = catalogVars.length > 0
+                      ? [
+                          ...(missingCatalogVars.length > 0
+                            ? [{ value: "__ALL__", label: `+ Load all missing (${missingCatalogVars.length})` }]
+                            : [{ value: "__SYNC_OPTS__", label: "↻ Sync option lists" }]),
+                          ...catalogVars.map((v) => ({
+                            value: v,
+                            label: `${vars.includes(v) ? "✓ " : "+ "}{${v}}${catalogVarOpts[v]?.length ? ` [${catalogVarOpts[v].slice(0, 3).join(", ")}]` : ""}`,
+                          })),
+                        ]
+                      : [];
+                    return v_flex().gap(5)
+                      .child(
+                        h_flex().items_center().gap(5).flex_wrap()
+                          .child(this.subLabel("Variables"))
+                          .children(
+                            vars.map((v) => {
+                              const opts = wfVarOpts[v] || [];
+                              const optsTag = opts.length > 0 ? ` [${opts.slice(0, 2).join(", ")}${opts.length > 2 ? "…" : ""}]` : "";
+                              return h_flex().id(`var-chip-${v}`).items_center().gap(4).px(6).py(2).rounded(5).bg("#3b82f626")
+                                .child(
+                                  div().id(`var-opts-${v}`).text_color("#93c5fd").text_size(10.5).cursor_pointer()
+                                    .on_click((_, cx) => this.openVariableOptionsEditor(v, doc, cx))
+                                    .child(`{${v}}${optsTag}`)
+                                )
+                                .child(
+                                  div().id(`var-del-${v}`).text_color("#93c5fd").text_size(10.5).cursor_pointer()
+                                    .on_click((_, cx) => this.removeVariable(v, cx))
+                                    .child("×")
+                                );
+                            })
+                          )
+                          .child(div().w(124).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.varInput)))
+                          .child(this.pill("btn-add-var", "+ Add", false, (_, cx) => this.addVariable(cx)))
+                          .when(loadVarOptions.length > 0, (r) =>
+                            r.child(
+                              this.dropdown(
+                                "load-var-list",
+                                "",
+                                loadVarOptions,
+                                (picked, cx) => {
+                                  if (!picked) return;
+                                  const toAdd = picked === "__ALL__" || picked === "__SYNC_OPTS__" ? catalogVars : [picked];
+                                  this.mutateDoc((d) => {
+                                    d.workspace = d.workspace || { dir: "" };
+                                    d.workspace.variables = normalizeVariableNames([...(d.workspace.variables || []), ...toAdd]);
+                                    const nextOpts = normalizeVariableOptions(d.workspace.variableOptions);
+                                    for (const vn of toAdd) {
+                                      if (catalogVarOpts[vn]?.length) {
+                                        nextOpts[vn] = normalizeAssignees([...(nextOpts[vn] || []), ...catalogVarOpts[vn]]);
+                                      }
+                                    }
+                                    if (Object.keys(nextOpts).length > 0) d.workspace.variableOptions = nextOpts;
+                                  }, cx);
+                                },
+                                { placeholder: `Load list (${catalogVars.length})…` }
+                              )
+                            )
+                          )
                       )
-                    )
-                    .child(div().w(92).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.varInput)))
-                    .child(this.pill("btn-add-var", "+ Add", false, (_, cx) => this.addVariable(cx)))
+                      .when(Boolean(this.editingVarOptsName && vars.includes(this.editingVarOptsName)), (el) =>
+                        el.child(
+                          h_flex().items_center().gap(6).px(6).py(4).rounded(6).bg("#0f1116").border_1().border_color("#242832")
+                            .child(div().text_size(10.5).text_color("#93c5fd").child(`{${this.editingVarOptsName}} options:`))
+                            .child(div().flex_1().min_w(0).bg("#1d2027").rounded(5).px(6).py(2).child(Input.new(this.varOptsInput)))
+                            .child(this.pill("btn-save-var-opts", "Save", true, (_, cx) => this.saveVariableOptions(cx)))
+                            .child(this.pill("btn-cancel-var-opts", "✕", false, (_, cx) => { this.editingVarOptsName = null; cx.notify(); }))
+                        )
+                      );
+                  })()
                 )
                 .child(
-                  h_flex().items_center().gap(6).flex_wrap()
-                    .child(this.subLabel("Assignees"))
-                    .children(
-                      getWorkflowAssignees(doc).map((m, mIdx) =>
-                        div().id(`asg-roster-${mIdx}`).px(6).py(2).rounded(5).bg("#1d2027").border_1().border_color("#2d323e").text_color("#cbd5e1").text_size(10.5).cursor_pointer()
-                          .on_click((_, cx) => this.removeAssignee(m, cx))
-                          .child(`👤 ${m} ×`)
+                  (() => {
+                    const wfAssignees = getWorkflowAssignees(doc);
+                    const catalogAssignees = normalizeAssignees(this.workspaceLists?.assignees || []);
+                    const missingCatalogAssignees = catalogAssignees.filter((m) => !wfAssignees.includes(m));
+                    const loadAsgOptions = catalogAssignees.length > 0
+                      ? [
+                          ...(missingCatalogAssignees.length > 0
+                            ? [{ value: "__ALL__", label: `+ Load all (${missingCatalogAssignees.length})` }]
+                            : []),
+                          ...catalogAssignees.map((m) => ({
+                            value: m,
+                            label: `${wfAssignees.includes(m) ? "✓ " : "+ "}${m}`,
+                          })),
+                        ]
+                      : [];
+                    return h_flex().items_center().gap(6).flex_wrap()
+                      .child(this.subLabel("Assignees"))
+                      .children(
+                        wfAssignees.map((m, mIdx) =>
+                          div().id(`asg-roster-${mIdx}`).px(6).py(2).rounded(5).bg("#1d2027").border_1().border_color("#2d323e").text_color("#cbd5e1").text_size(10.5).cursor_pointer()
+                            .on_click((_, cx) => this.removeAssignee(m, cx))
+                            .child(`👤 ${m} ×`)
+                        )
                       )
-                    )
-                    .child(div().w(104).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.assigneeInput)))
-                    .child(this.pill("btn-add-asg", "+ Add", false, (_, cx) => this.addAssignee(cx)))
+                      .child(div().w(104).bg("#1d2027").rounded(6).px(5).py(2).child(Input.new(this.assigneeInput)))
+                      .child(this.pill("btn-add-asg", "+ Add", false, (_, cx) => this.addAssignee(cx)))
+                      .when(loadAsgOptions.length > 0, (r) =>
+                        r.child(
+                          this.dropdown(
+                            "load-asg-list",
+                            "",
+                            loadAsgOptions,
+                            (picked, cx) => {
+                              if (!picked) return;
+                              const incoming = picked === "__ALL__" ? catalogAssignees : [picked];
+                              this.mutateDoc((d) => {
+                                d.workspace = d.workspace || { dir: "" };
+                                d.workspace.assignees = normalizeAssignees([...getWorkflowAssignees(d), ...incoming]);
+                              }, cx);
+                            },
+                            { placeholder: `Load list (${catalogAssignees.length})…` }
+                          )
+                        )
+                      );
+                  })()
                 )
             )
             // [1] Add First Step divider
@@ -2030,12 +2210,20 @@ export default class AgenticWorkflowBuilder extends View {
                                   this.dropdown(
                                     `asg-${step.id}`,
                                     formatStepAssigneeBadge(step),
-                                    getStepAssigneeOptions(doc, step),
+                                    getStepAssigneeOptions(doc, step, this.workspaceLists?.assignees),
                                     (val, cx) => {
                                       this.mutateDoc((d) => {
                                         const clean = String(val || "").trim();
-                                        if (clean) d.steps[idx].assignee = clean;
-                                        else delete d.steps[idx].assignee;
+                                        if (clean) {
+                                          d.steps[idx].assignee = clean;
+                                          d.workspace = d.workspace || { dir: "" };
+                                          const roster = getWorkflowAssignees(d);
+                                          if (!roster.includes(clean)) {
+                                            d.workspace.assignees = normalizeAssignees([...roster, clean]);
+                                          }
+                                        } else {
+                                          delete d.steps[idx].assignee;
+                                        }
                                       }, cx);
                                     },
                                     { placeholder: "Unassigned", fullWidth: true, anchor: "top_right" }
