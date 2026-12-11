@@ -1,19 +1,14 @@
 #!/usr/bin/env node
 /**
- * AgenticWorkflow — One-Shot Setup Bootstrapper (Zero-Dependency)
+ * AgenticWorkflow — Selective / One-Shot Setup Bootstrapper (Zero-Dependency)
  *
- * Sets up everything in a single command after `git clone` or `git pull`:
- *   1. Syncs canonical `core/` modules to Web, Herdr, and Paseo (`scripts/sync-core.mjs`)
- *   2. Detects installed runtimes, models, agents, and workspace lists (`scripts/detect-env.mjs`)
- *   3. Installs `agenticworkflow-author` & `agenticworkflow-runner` skills for detected providers (`scripts/install-skill.mjs`)
- *   4. Installs/updates Herdr GPUI mods if Herdr is present (`scripts/install-herdr-mods.mjs`)
- *   5. Installs or reloads the Paseo plugin if `paseo` CLI is present
- *
- * Usage:
- *   node scripts/setup.mjs
- *   node scripts/setup.mjs --global
- *   node scripts/setup.mjs --target /path/to/project
- *   node scripts/setup.mjs --dry-run
+ * Sets up ONLY the components you need (supports sparse checkouts cleanly):
+ *   node scripts/setup.mjs                     # auto-detect available surfaces
+ *   node scripts/setup.mjs --only web          # Web Studio + env detection + skills
+ *   node scripts/setup.mjs --only herdr        # Herdr GPUI mods + skills (skips Paseo)
+ *   node scripts/setup.mjs --only paseo        # Paseo plugin only (skips Herdr)
+ *   node scripts/setup.mjs --only skills       # Author & runner skills only
+ *   node scripts/setup.mjs --only herdr,skills --global
  */
 
 import fs from 'node:fs';
@@ -29,6 +24,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
   const opts = {
+    only: null, // Set<string> | null
     target: null,
     global: false,
     dryRun: false,
@@ -40,7 +36,13 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '-h' || a === '--help') opts.help = true;
-    else if ((a === '-t' || a === '--target') && argv[i + 1]) opts.target = path.resolve(argv[++i]);
+    else if (a === '--only' && argv[i + 1]) {
+      const parts = argv[++i]
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      opts.only = parts.includes('all') ? null : new Set(parts);
+    } else if ((a === '-t' || a === '--target') && argv[i + 1]) opts.target = path.resolve(argv[++i]);
     else if (a === '--global') opts.global = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--skip-herdr') opts.skipHerdr = true;
@@ -57,6 +59,7 @@ Usage:
   node scripts/setup.mjs [options]
 
 Options:
+      --only <list>    Comma-separated targets: web, herdr, paseo, skills, all (default: auto)
   -t, --target <dir>   Target project directory for skills (default: repo root)
       --global         Install author & runner skills globally (~/.claude, ~/.kiro, etc.)
       --dry-run        Preview actions without modifying external apps or files
@@ -101,28 +104,40 @@ function main() {
     process.exit(0);
   }
 
-  console.log(`\nAgenticWorkflow One-Shot Setup${opts.dryRun ? ' [DRY RUN]' : ''}`);
+  const wants = (name) => !opts.only || opts.only.has(name);
+  const hasCore = fs.existsSync(path.join(ROOT, 'core/builder-core.js'));
+  const hasWeb = fs.existsSync(path.join(ROOT, 'index.html'));
+  const hasHerdrSrc = fs.existsSync(path.join(ROOT, 'herdr-mods'));
+  const hasPaseoSrc = fs.existsSync(path.join(ROOT, 'paseo-plugin'));
+  const hasSkillsSrc = fs.existsSync(path.join(ROOT, 'skills'));
+
+  const modeLabel = opts.only ? Array.from(opts.only).join(', ') : 'auto';
+  console.log(`\nAgenticWorkflow Setup (mode=${modeLabel})${opts.dryRun ? ' [DRY RUN]' : ''}`);
   console.log(`Repository: ${ROOT}\n`);
 
-  // 1. Sync core/ single source of truth
-  if (opts.dryRun) {
-    const chk = syncCore({ checkOnly: true, quiet: true });
-    console.log(`  [${chk.ok ? 'OK' : 'SYNC'}] core/ single source of truth (${chk.ok ? 'in sync' : `would sync ${chk.drifted.length} target(s)`})`);
-  } else {
-    syncCore({ checkOnly: false, quiet: true });
-    console.log('  [OK]   Synced core/ -> Web, Herdr, Paseo');
+  // 1. Sync core/ single source of truth (respects sparse checkouts)
+  if (hasCore && (wants('web') || wants('herdr') || wants('paseo'))) {
+    if (opts.dryRun) {
+      const chk = syncCore({ checkOnly: true, quiet: true });
+      console.log(`  [${chk.ok ? 'OK' : 'SYNC'}] core/ single source of truth (${chk.ok ? 'in sync' : `would sync ${chk.drifted.length} target(s)`})`);
+    } else {
+      syncCore({ checkOnly: false, quiet: true });
+      console.log('  [OK]   Synced core/ to present platform targets');
+    }
   }
 
-  // 2. Detect host runtimes, models, agents, and workspace lists
-  runStep(
-    'Detect runtimes & generate env-profile.json',
-    process.execPath,
-    [path.join(ROOT, 'scripts', 'detect-env.mjs'), '--project', opts.target || ROOT, '--out', path.join(ROOT, 'env-profile.json')],
-    { dryRun: opts.dryRun }
-  );
+  // 2. Detect host runtimes, models, agents, and workspace lists (needed by Web & Herdr)
+  if ((wants('web') || wants('herdr')) && fs.existsSync(path.join(ROOT, 'scripts', 'detect-env.mjs'))) {
+    runStep(
+      'Detect runtimes & generate env-profile.json',
+      process.execPath,
+      [path.join(ROOT, 'scripts', 'detect-env.mjs'), '--project', opts.target || ROOT, '--out', path.join(ROOT, 'env-profile.json')],
+      { dryRun: opts.dryRun }
+    );
+  }
 
   // 3. Install author & runner skills for detected providers
-  if (!opts.skipSkills) {
+  if (!opts.skipSkills && hasSkillsSrc && (wants('skills') || wants('web') || wants('herdr') || !opts.only)) {
     const skillArgs = [path.join(ROOT, 'scripts', 'install-skill.mjs')];
     if (opts.global) skillArgs.push('--global');
     else if (opts.target) skillArgs.push('--target', opts.target);
@@ -130,9 +145,9 @@ function main() {
     runStep('Install agenticworkflow-author & runner skills', process.execPath, skillArgs, { dryRun: false });
   }
 
-  // 4. Herdr GPUI mods (auto-detected)
+  // 4. Herdr GPUI mods
   const herdrHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
-  if (!opts.skipHerdr) {
+  if (!opts.skipHerdr && wants('herdr') && hasHerdrSrc) {
     if (fs.existsSync(herdrHome)) {
       runStep(
         'Install Herdr GPUI mods (Canvas + Builder)',
@@ -145,8 +160,8 @@ function main() {
     }
   }
 
-  // 5. Paseo plugin (auto-detected)
-  if (!opts.skipPaseo) {
+  // 5. Paseo plugin
+  if (!opts.skipPaseo && wants('paseo') && hasPaseoSrc) {
     if (hasBinary('paseo')) {
       const pluginDir = path.join(ROOT, 'paseo-plugin');
       const reloaded = runStep('Reload Paseo plugin (agenticworkflow)', 'paseo', ['plugin', 'reload', 'agenticworkflow'], {
@@ -162,8 +177,11 @@ function main() {
     }
   }
 
-  console.log('\nReady! Start Web Studio anytime with:');
-  console.log('  node scripts/serve.mjs --port 9090\n');
+  if (wants('web') && hasWeb) {
+    console.log('\nWeb Studio ready! Start anytime with:');
+    console.log(`  node "${path.join(ROOT, 'scripts', 'serve.mjs')}" --port 9090`);
+  }
+  console.log('');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

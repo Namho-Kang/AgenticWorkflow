@@ -12,6 +12,8 @@ All root Node.js scripts under `scripts/` use built-in modules only. Do not run 
 
 ```text
 index.html                         Single-file web studio (Flow + Kanban + Visual Builder + YAML, GitHub Pages entry)
+install.sh                         Selective sparse-checkout installer for macOS/Linux (--web | --herdr | --paseo | --skills | --all)
+install.ps1                        Selective sparse-checkout installer for Windows PowerShell (-Mode web|herdr|paseo|skills|all)
 core/
   builder-core.js                  SINGLE SOURCE OF TRUTH for Builder domain rules, auto-prompt, retry appendix, graph & step rewiring
   builder-core.d.ts                TypeScript declarations for core/builder-core.js

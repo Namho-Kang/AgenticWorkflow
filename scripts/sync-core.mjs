@@ -56,35 +56,45 @@ function buildBrowserCoreBundle(esmSource, fileName, globalVarName) {
 }
 
 export function syncCore({ checkOnly = false, quiet = false } = {}) {
-  const builderCoreSrc = fs.readFileSync(path.join(ROOT, "core/builder-core.js"), "utf8");
+  const coreBuilderPath = path.join(ROOT, "core/builder-core.js");
+  if (!fs.existsSync(coreBuilderPath)) {
+    return { ok: true, drifted: [] };
+  }
+  const builderCoreSrc = fs.readFileSync(coreBuilderPath, "utf8");
   const builderCoreDts = fs.readFileSync(path.join(ROOT, "core/builder-core.d.ts"), "utf8");
   const liveEngineSrc = fs.readFileSync(path.join(ROOT, "core/live-engine.js"), "utf8");
   const liveEngineDts = fs.readFileSync(path.join(ROOT, "core/live-engine.d.ts"), "utf8");
 
   const fileTargets = [
     {
+      platformDir: "herdr-mods",
       rel: "herdr-mods/agenticworkflow-builder/builder-core.js",
       content: GENERATED_BANNER + builderCoreSrc,
     },
     {
+      platformDir: "herdr-mods",
       rel: "herdr-mods/agenticworkflow-canvas/live-engine.js",
       content: GENERATED_BANNER + liveEngineSrc,
     },
     {
+      platformDir: "paseo-plugin",
       rel: "paseo-plugin/shared/builder-core.js",
       content: GENERATED_BANNER + builderCoreSrc,
     },
     {
+      platformDir: "paseo-plugin",
       rel: "paseo-plugin/shared/builder-core.d.ts",
       content:
         GENERATED_BANNER +
         builderCoreDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
     },
     {
+      platformDir: "paseo-plugin",
       rel: "paseo-plugin/shared/live-engine.js",
       content: GENERATED_BANNER + liveEngineSrc,
     },
     {
+      platformDir: "paseo-plugin",
       rel: "paseo-plugin/shared/live-engine.d.ts",
       content: GENERATED_BANNER + liveEngineDts,
     },
@@ -93,6 +103,8 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
   const drifted = [];
 
   for (const t of fileTargets) {
+    // Respect sparse checkouts: skip targets whose platform root directory isn't checked out
+    if (!fs.existsSync(path.join(ROOT, t.platformDir))) continue;
     const abs = path.join(ROOT, t.rel);
     const cur = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : null;
     if (cur !== t.content) {
