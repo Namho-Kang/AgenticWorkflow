@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -279,8 +280,138 @@ function detectProviderAgents(providerId: string, cwd?: string): string[] {
   return Array.from(agents).sort((a, b) => a.localeCompare(b));
 }
 
+let cachedKiroProbe: { ts: number; binPath: string | null; models: string[]; defaultModel: string | null } | null = null;
+const KIRO_PROBE_TTL_MS = 60_000;
+
+function findKiroCliBinary(): string | null {
+  const home = os.homedir();
+  const extraDirs =
+    process.platform === "win32"
+      ? [path.join(home, ".local", "bin"), path.join(home, ".kiro", "bin"), path.join(home, ".cargo", "bin")]
+      : [
+          path.join(home, ".local", "bin"),
+          path.join(home, ".kiro", "bin"),
+          "/Applications/Kiro.app/Contents/Resources/app/bin",
+          "/opt/homebrew/bin",
+          "/usr/local/bin",
+          path.join(home, ".cargo", "bin"),
+        ];
+  const dirs = Array.from(new Set([...(process.env.PATH || "").split(path.delimiter), ...extraDirs].filter(Boolean)));
+  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, `kiro-cli${ext}`);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function parseKiroListModelsOutput(rawOutput: string): { models: string[]; defaultModel: string | null } {
+  const models: string[] = [];
+  let defaultModel: string | null = null;
+  const clean = String(rawOutput || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "\n").trim();
+  if (!clean) return { models: [], defaultModel: null };
+
+  if (clean.startsWith("[") || clean.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(clean) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { models?: unknown }).models)
+          ? (parsed as { models: unknown[] }).models
+          : parsed && typeof parsed === "object" && Array.isArray((parsed as { data?: unknown }).data)
+            ? (parsed as { data: unknown[] }).data
+            : null;
+      if (list) {
+        for (const item of list) {
+          if (typeof item === "string" && item.trim()) {
+            models.push(item.trim());
+          } else if (item && typeof item === "object") {
+            const obj = item as Record<string, unknown>;
+            const id = String(obj.id || obj.model || obj.name || obj.slug || "").trim();
+            if (id) {
+              models.push(id);
+              if ((obj.isDefault || obj.default || obj.current) && !defaultModel) {
+                defaultModel = id;
+              }
+            }
+          }
+        }
+        return { models: Array.from(new Set(models)), defaultModel };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const nonModelTokens = new Set([
+    "available", "model", "models", "name", "id", "credits", "description",
+    "default", "current", "error", "warning", "note", "tip", "usage", "none",
+  ]);
+  for (const rawLine of clean.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^[-=─━_*•.\s]+$/.test(line) || /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
+    if (/^(available\s+models|fetching|loading|usage:|error:|warning:|note:|tip:)/i.test(line)) continue;
+    if (line.endsWith(":")) continue;
+
+    const isDefault = /^\*\s+/.test(line) || /\(\s*(default|current)\s*\)/i.test(line) || /\[\s*(default|current)\s*\]/i.test(line);
+    const stripped = line.replace(/^[*•\-–—>]\s+/, "").trim();
+    const tokMatch = stripped.match(/^([a-z0-9][a-z0-9._:/-]*)(?:\s|$)/i);
+    if (!tokMatch) continue;
+    const candidate = tokMatch[1].trim();
+    if (!candidate || nonModelTokens.has(candidate.toLowerCase()) || /^\d+(\.\d+)?x?$/i.test(candidate)) continue;
+
+    models.push(candidate);
+    if (isDefault && !defaultModel) defaultModel = candidate;
+  }
+
+  return { models: Array.from(new Set(models)), defaultModel };
+}
+
+function probeKiroCliModelsCached(): { binPath: string | null; models: string[]; defaultModel: string | null } {
+  const now = Date.now();
+  if (cachedKiroProbe && now - cachedKiroProbe.ts < KIRO_PROBE_TTL_MS) {
+    return {
+      binPath: cachedKiroProbe.binPath,
+      models: cachedKiroProbe.models,
+      defaultModel: cachedKiroProbe.defaultModel,
+    };
+  }
+  const binPath = findKiroCliBinary();
+  let models: string[] = [];
+  let defaultModel: string | null = null;
+  if (binPath) {
+    for (const args of [
+      ["chat", "--list-models", "--format", "json"],
+      ["chat", "--list-models"],
+    ]) {
+      try {
+        const out = execFileSync(binPath, args, {
+          encoding: "utf8",
+          timeout: 5000,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        const parsed = parseKiroListModelsOutput(out);
+        if (parsed.models.length > 0) {
+          models = parsed.models;
+          defaultModel = parsed.defaultModel;
+          break;
+        }
+      } catch {
+        // try next form
+      }
+    }
+  }
+  cachedKiroProbe = { ts: now, binPath, models, defaultModel };
+  return { binPath, models, defaultModel };
+}
+
 function appendLocalKiroProviderIfPresent(results: ProviderSummary[], cwd?: string): void {
-  if (results.some((p) => p.id.toLowerCase().includes("kiro"))) return;
   const home = os.homedir();
   const dirs = getProviderAgentDirs("kiro", cwd);
   const scan = scanProviderAgentFiles(dirs);
@@ -296,22 +427,42 @@ function appendLocalKiroProviderIfPresent(results: ProviderSummary[], cwd?: stri
   } catch {
     // ignore
   }
+
+  const existing = results.find((p) => p.id.toLowerCase().includes("kiro"));
+  if (existing) {
+    if (existing.models.length === 0) {
+      const live = probeKiroCliModelsCached();
+      const merged = Array.from(
+        new Set([...live.models, ...(cliDefaultModel ? [cliDefaultModel] : []), ...scan.models]),
+      );
+      if (merged.length > 0) {
+        existing.models = merged;
+        if (!existing.defaultModel) {
+          existing.defaultModel = cliDefaultModel ?? live.defaultModel ?? merged[0] ?? null;
+        }
+      }
+    }
+    return;
+  }
+
+  const live = probeKiroCliModelsCached();
   const hasKiroDir =
+    Boolean(live.binPath) ||
     fs.existsSync(path.join(home, ".kiro")) ||
     dirs.some((d) => fs.existsSync(d)) ||
     scan.agents.length > 0;
   if (!hasKiroDir) return;
   const models = Array.from(
-    new Set([...(cliDefaultModel ? [cliDefaultModel] : []), ...scan.models]),
+    new Set([...live.models, ...(cliDefaultModel ? [cliDefaultModel] : []), ...scan.models]),
   );
   results.push({
     id: "kiro",
     name: "Kiro",
-    available: false,
+    available: Boolean(live.binPath),
     models,
     efforts: ["low", "medium", "high"],
     agents: scan.agents,
-    defaultModel: cliDefaultModel ?? models[0] ?? null,
+    defaultModel: cliDefaultModel ?? live.defaultModel ?? models[0] ?? null,
   });
 }
 

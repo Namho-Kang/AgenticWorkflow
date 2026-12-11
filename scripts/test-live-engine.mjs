@@ -2053,6 +2053,39 @@ test("scanAllRuntimeAgents detects agents across Kiro, Claude, Codex, Antigravit
   }
 });
 
+test("parseKiroListModelsOutput parses plain-text and JSON outputs from `kiro-cli chat --list-models`", async () => {
+  const { parseKiroListModelsOutput } = await import("./detect-env.mjs");
+
+  const plain = [
+    "Available models (* = default):",
+    "auto 1.00x credits Models chosen by task for optimal usage",
+    "\x1b[32m* claude-sonnet-4.6\x1b[0m 1.30x credits Claude Sonnet 4.6 model with 1M context window",
+    "claude-opus-4.6 2.20x credits Claude Opus 4.6 model with 1M context window",
+    "gpt-5.6-sol 2.40x credits Experimental preview",
+  ].join("\n");
+  const parsedPlain = parseKiroListModelsOutput(plain);
+  assert.deepEqual(parsedPlain.models, [
+    "auto",
+    "claude-sonnet-4.6",
+    "claude-opus-4.6",
+    "gpt-5.6-sol",
+  ]);
+  assert.equal(parsedPlain.defaultModel, "claude-sonnet-4.6");
+
+  const jsonArr = JSON.stringify([
+    { id: "auto", isDefault: false },
+    { id: "claude-opus-4.6", isDefault: true },
+    { name: "claude-sonnet-4.6" },
+  ]);
+  const parsedJson = parseKiroListModelsOutput(jsonArr);
+  assert.deepEqual(parsedJson.models, ["auto", "claude-opus-4.6", "claude-sonnet-4.6"]);
+  assert.equal(parsedJson.defaultModel, "claude-opus-4.6");
+
+  const empty = parseKiroListModelsOutput("Error: not authenticated\n");
+  assert.deepEqual(empty.models, []);
+  assert.equal(empty.defaultModel, null);
+});
+
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {
   const res = syncCore({ checkOnly: true, quiet: true });
   assert.equal(res.ok, true, `Out-of-sync targets: ${res.drifted.join(", ")}. Run node scripts/sync-core.mjs`);

@@ -112,7 +112,11 @@ function findBinary(candidates) {
   const home = os.homedir();
   const extraDirs =
     process.platform === 'win32'
-      ? []
+      ? [
+          path.join(home, '.local', 'bin'),
+          path.join(home, '.kiro', 'bin'),
+          path.join(home, '.cargo', 'bin'),
+        ]
       : [
           path.join(home, '.local/agy/bin'),
           path.join(home, '.local/bin'),
@@ -456,6 +460,117 @@ function probeAgyLive(binPath) {
     efforts: uniqueStrings(efforts),
     agents: uniqueStrings(agents),
   };
+}
+
+export function parseKiroListModelsOutput(rawOutput) {
+  const models = [];
+  let defaultModel = null;
+  if (!rawOutput || typeof rawOutput !== 'string') return { models: [], defaultModel: null };
+
+  const clean = rawOutput.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '\n').trim();
+  if (!clean) return { models: [], defaultModel: null };
+
+  // 1. Try structured JSON output (`kiro-cli chat --list-models --format json`)
+  if (clean.startsWith('[') || clean.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(clean);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.models)
+          ? parsed.models
+          : Array.isArray(parsed?.data)
+            ? parsed.data
+            : null;
+      if (list) {
+        for (const item of list) {
+          if (typeof item === 'string' && item.trim()) {
+            models.push(item.trim());
+          } else if (item && typeof item === 'object') {
+            const id = String(item.id || item.model || item.name || item.slug || '').trim();
+            if (id) {
+              models.push(id);
+              if ((item.isDefault || item.default || item.current) && !defaultModel) {
+                defaultModel = id;
+              }
+            }
+          }
+        }
+        return { models: uniqueStrings(models), defaultModel };
+      }
+    } catch {
+      // fall through to plain text parser
+    }
+  }
+
+  // 2. Plain text / table output (`kiro-cli chat --list-models`)
+  // e.g.:
+  //   Available models (* = default):
+  //   auto 1.00x credits Models chosen by task...
+  //   * claude-sonnet-4.6 1.30x credits Claude Sonnet 4.6...
+  //   claude-opus-4.6 2.20x credits Claude Opus 4.6...
+  const nonModelTokens = new Set([
+    'available',
+    'model',
+    'models',
+    'name',
+    'id',
+    'credits',
+    'description',
+    'default',
+    'current',
+    'error',
+    'warning',
+    'note',
+    'tip',
+    'usage',
+    'none',
+  ]);
+  for (const rawLine of clean.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^[-=─━_*•.\s]+$/.test(line)) continue;
+    if (/^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
+    if (/^(available\s+models|fetching|loading|usage:|error:|warning:|note:|tip:)/i.test(line)) continue;
+    if (line.endsWith(':')) continue;
+
+    let isDefault = /^\*\s+/.test(line) || /\(\s*(default|current)\s*\)/i.test(line) || /\[\s*(default|current)\s*\]/i.test(line);
+    const stripped = line.replace(/^[*•\-–—>]\s+/, '').trim();
+    if (!stripped) continue;
+
+    const tokMatch = stripped.match(/^([a-z0-9][a-z0-9._:/-]*)(?:\s|$)/i);
+    if (!tokMatch) continue;
+    const candidate = tokMatch[1].trim();
+    if (!candidate || nonModelTokens.has(candidate.toLowerCase())) continue;
+    // Skip pure numbers / credit multipliers like "1.30x"
+    if (/^\d+(\.\d+)?x?$/i.test(candidate)) continue;
+
+    models.push(candidate);
+    if (isDefault && !defaultModel) defaultModel = candidate;
+  }
+
+  return { models: uniqueStrings(models), defaultModel };
+}
+
+function probeKiroLive(binPath) {
+  if (!binPath) return { models: [], defaultModel: null };
+  // Try JSON format first, then fallback to plain text `kiro-cli chat --list-models`
+  for (const args of [
+    ['chat', '--list-models', '--format', 'json'],
+    ['chat', '--list-models'],
+  ]) {
+    try {
+      const out = execFileSync(binPath, args, {
+        encoding: 'utf8',
+        timeout: 6000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const parsed = parseKiroListModelsOutput(out);
+      if (parsed.models.length > 0) return parsed;
+    } catch {
+      // try next form
+    }
+  }
+  return { models: [], defaultModel: null };
 }
 
 function parseFrontmatter(mdText) {
@@ -921,19 +1036,24 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
     };
   }
 
-  // 6. Kiro (supports both .md frontmatter and .json agents in project & global ~/.kiro/agents)
+  // 6. Kiro (live `kiro-cli chat --list-models` + .md/.json agents in project & global ~/.kiro/agents)
   {
     const base = baseRegistry.runtimes?.kiro || {};
-    const binInfo = findBinary(cliSpecs.kiro);
+    const kiroCliBin = findBinary(['kiro-cli']);
+    const binInfo = kiroCliBin || findBinary(['kiro']);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
     const version = probeVersion(resolvedPath);
+    const kiroLive = probeKiroLive(kiroCliBin?.path || null);
     const kiroScan = scannedAgentsByRuntime.kiro;
     const kiroAgents = [...kiroScan.agents];
-    const kiroModels = [...kiroScan.models];
     const kiroCliCfg = readJsonSafe(path.join(home, '.kiro', 'settings', 'cli.json'));
     const kiroDefaultModel = typeof kiroCliCfg?.model === 'string' && kiroCliCfg.model.trim() ? kiroCliCfg.model.trim() : null;
-    if (kiroDefaultModel) kiroModels.unshift(kiroDefaultModel);
+    const kiroModels = uniqueStrings([
+      ...kiroLive.models,
+      ...(kiroDefaultModel ? [kiroDefaultModel] : []),
+      ...kiroScan.models,
+    ]);
     const hasKiroDir =
       fs.existsSync(path.join(home, '.kiro')) ||
       fs.existsSync(path.join(projectDir, '.kiro', 'agents')) ||
@@ -946,8 +1066,8 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
       binary: bin,
       resolvedPath,
       version,
-      defaultModel: kiroDefaultModel || kiroModels[0] || null,
-      models: uniqueStrings(kiroModels),
+      defaultModel: kiroDefaultModel || kiroLive.defaultModel || kiroModels[0] || null,
+      models: kiroModels,
       agents: uniqueStrings(kiroAgents),
     };
   }
