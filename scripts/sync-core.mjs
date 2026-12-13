@@ -245,6 +245,14 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
   const flowLayoutSrc = fs.existsSync(coreFlowPath) ? fs.readFileSync(coreFlowPath, "utf8") : null;
   const flowLayoutDts = fs.existsSync(coreFlowDtsPath) ? fs.readFileSync(coreFlowDtsPath, "utf8") : null;
 
+  const coreEnvPath = path.join(ROOT, "core/env-parsers.js");
+  const coreEnvDtsPath = path.join(ROOT, "core/env-parsers.d.ts");
+  const envParsersSrc = fs.existsSync(coreEnvPath) ? fs.readFileSync(coreEnvPath, "utf8") : null;
+  const envParsersDts = fs.existsSync(coreEnvDtsPath) ? fs.readFileSync(coreEnvDtsPath, "utf8") : null;
+
+  const coreHerdrUiPath = path.join(ROOT, "core/herdr-shared-ui.js");
+  const herdrSharedUiSrc = fs.existsSync(coreHerdrUiPath) ? fs.readFileSync(coreHerdrUiPath, "utf8") : null;
+
   const builderCoreSrc = fs.readFileSync(coreBuilderPath, "utf8");
   const builderCoreDts = fs.readFileSync(path.join(ROOT, "core/builder-core.d.ts"), "utf8");
   const liveEngineSrc = fs.readFileSync(path.join(ROOT, "core/live-engine.js"), "utf8");
@@ -346,6 +354,34 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
             content:
               GENERATED_BANNER +
               flowLayoutDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
+          },
+        ]
+      : []),
+    ...(envParsersSrc && envParsersDts
+      ? [
+          {
+            platformDir: "paseo-plugin",
+            rel: "paseo-plugin/shared/env-parsers.js",
+            content: GENERATED_BANNER + envParsersSrc,
+          },
+          {
+            platformDir: "paseo-plugin",
+            rel: "paseo-plugin/shared/env-parsers.d.ts",
+            content: GENERATED_BANNER + envParsersDts,
+          },
+        ]
+      : []),
+    ...(herdrSharedUiSrc
+      ? [
+          {
+            platformDir: "herdr-mods",
+            rel: "herdr-mods/agenticworkflow-canvas/shared-ui.js",
+            content: GENERATED_BANNER + herdrSharedUiSrc,
+          },
+          {
+            platformDir: "herdr-mods",
+            rel: "herdr-mods/agenticworkflow-builder/shared-ui.js",
+            content: GENERATED_BANNER + herdrSharedUiSrc,
           },
         ]
       : []),

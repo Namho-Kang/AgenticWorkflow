@@ -476,6 +476,10 @@ export declare const RUNNING_BORDER_ANIM: {
   blocked: string;
 };
 
+export declare const DEFAULT_SHELL_GATE_TIMEOUT_MS: number;
+export declare const DEFAULT_STEP_TIMEOUT_SEC: number;
+export declare const MAX_TOTAL_EXECUTIONS: number;
+
 export declare const CANVAS_ZOOM_BOUNDS: {
   min: number;
   max: number;

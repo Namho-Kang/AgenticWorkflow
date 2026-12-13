@@ -20,6 +20,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildProviderInvocation, stripAnsi } from '../core/live-engine.js';
 
+import { findBinaryPath } from './env-utils.mjs';
+
 const RUNTIME_TO_HERDR_KIND = {
   'claude-code': 'claude',
   claude: 'claude',
@@ -36,31 +38,12 @@ const RUNTIME_TO_HERDR_KIND = {
   pi: 'pi',
 };
 
-function findBinary(name, envVar) {
-  const candidates = [
-    envVar ? process.env[envVar] : null,
-    path.join(os.homedir(), '.local', 'bin', name),
-    `/opt/homebrew/bin/${name}`,
-    `/usr/local/bin/${name}`,
-  ].filter(Boolean);
-
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-
-  const which = spawnSync('which', [name], { encoding: 'utf8' });
-  if (which.status === 0 && which.stdout.trim()) {
-    return which.stdout.trim();
-  }
-  return null;
-}
-
 export function findHcBinary() {
-  return findBinary('hc', 'HC_BIN_PATH');
+  return findBinaryPath('hc', 'HC_BIN_PATH');
 }
 
 export function findHerdrBinary() {
-  return findBinary('herdr', 'HERDR_BIN_PATH');
+  return findBinaryPath('herdr', 'HERDR_BIN_PATH');
 }
 
 function runCli(bin, args, { timeout = 30000 } = {}) {

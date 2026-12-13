@@ -17,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SPEC_VERSION } from './spec-version.mjs';
 import { syncCore } from './sync-core.mjs';
+import { isMainModule } from './env-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,7 +41,7 @@ function patchNewMenu() {
     console.log(`  [SKIP] new-menu not found at ${newMenuPath}`);
     return;
   }
-  let src = fs.readFileSync(newMenuPath, 'utf8');
+  const src = fs.readFileSync(newMenuPath, 'utf8');
   if (src.includes('agenticworkflow-canvas')) {
     console.log(`  [OK]   + New Menu already includes AgenticWorkflow entries`);
     return;
@@ -57,10 +58,18 @@ function patchNewMenu() {
     return;
   }
 
-  // Also bump popup max height slightly so the 3 new rows fit cleanly
-  src = src.replace('Math.min(491, 167 +', 'Math.min(585, 260 +');
-  src = src.replace(target, replacement);
-  fs.writeFileSync(newMenuPath, src, 'utf8');
+  let nextSrc = src;
+  const heightAnchor = 'Math.min(491, 167 +';
+  if (nextSrc.includes(heightAnchor)) {
+    nextSrc = nextSrc.replace(heightAnchor, 'Math.min(585, 260 +');
+  } else {
+    console.warn(`  [WARN] Could not locate menu height anchor in new-menu/main.js; inserting rows without resizing menu.`);
+  }
+  nextSrc = nextSrc.replace(target, replacement);
+
+  const tmpPath = `${newMenuPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, nextSrc, 'utf8');
+  fs.renameSync(tmpPath, newMenuPath);
   console.log(`  [PATCH] Added Workflow Canvas / Split Builder to Herdr "+" New Menu`);
 }
 
@@ -70,6 +79,7 @@ function main() {
     process.exit(1);
   }
 
+  const noMenuPatch = process.argv.includes('--no-menu-patch');
   console.log(`\nInstalling AgenticWorkflow native GPUI mods into ${MODS_DEST}...\n`);
   syncCore({ checkOnly: false, quiet: true });
   const shellBin = process.env.SHELL || '/bin/sh';
@@ -81,8 +91,12 @@ function main() {
     fs.writeFileSync(path.join(dest, 'config.js'), generatedConfig, 'utf8');
     console.log(`  [INSTALL] ${modName} -> ${dest}`);
   }
-  patchNewMenu();
+  if (noMenuPatch) {
+    console.log('  [SKIP] --no-menu-patch set; skipped new-menu/main.js patch');
+  } else {
+    patchNewMenu();
+  }
   console.log(`\nDone! Click "+" in Herdr (or open Command Palette) to launch Workflow Canvas & Builder.\n`);
 }
 
-main();
+if (isMainModule(import.meta.url)) main();

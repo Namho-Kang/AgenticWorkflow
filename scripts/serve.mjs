@@ -28,6 +28,7 @@ import {
   globToRegExp,
   normalizeCheckpoint,
   createCheckpointPayload,
+  DEFAULT_SHELL_GATE_TIMEOUT_MS,
 } from '../core/live-engine.js';
 import {
   discoverTriggerableWorkflows,
@@ -284,8 +285,7 @@ async function handleWorkflowInstallApi(req, res) {
     return;
   }
   try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
+    const body = await readJsonBody(req);
     const yamlText = typeof body.yaml === 'string' ? body.yaml : '';
     const runtimeId = String(body.runtimeId || 'claude-code').trim();
     if (!yamlText.trim()) {
@@ -331,8 +331,7 @@ async function handleWorkflowSaveApi(req, res) {
     return;
   }
   try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
+    const body = await readJsonBody(req);
     const yamlText = typeof body.yaml === 'string' ? body.yaml : '';
     if (!yamlText.trim()) {
       sendJson(res, 400, { ok: false, error: 'Missing workflow YAML content' });
@@ -399,6 +398,11 @@ function readRequestBody(req) {
   });
 }
 
+async function readJsonBody(req) {
+  const raw = await readRequestBody(req);
+  return raw ? JSON.parse(raw) : {};
+}
+
 function listLocalMatches(dir, pattern) {
   try {
     const resolvedDir = String(dir || '').startsWith('~/')
@@ -421,8 +425,7 @@ async function handleRunStepApi(req, res) {
     return;
   }
   try {
-    const rawBody = await readRequestBody(req);
-    const payload = JSON.parse(rawBody || '{}');
+    const payload = await readJsonBody(req);
     const step = payload.step;
     if (!step || !step.id) {
       sendJson(res, 400, { error: 'Missing step payload' });
@@ -516,8 +519,14 @@ async function handleRunStepApi(req, res) {
         const cmd = substituteVars(v.command, vars, extraCtx);
         const expected = v.expectExitCode !== undefined && v.expectExitCode !== null ? Number(v.expectExitCode) : 0;
         if (mode === 'live') {
+          const gateTimeoutMs =
+            Number(v.timeoutSec) > 0
+              ? Number(v.timeoutSec) * 1000
+              : Number(step.executor?.budget?.timeoutSec) > 0
+              ? Number(step.executor.budget.timeoutSec) * 1000
+              : DEFAULT_SHELL_GATE_TIMEOUT_MS;
           logs.push(`  Running shell gate: $ ${cmd}`);
-          const run = spawnSync(cmd, { cwd, shell: true, encoding: 'utf8', timeout: 60000 });
+          const run = spawnSync(cmd, { cwd, shell: true, encoding: 'utf8', timeout: gateTimeoutMs });
           const ok = !run.error && run.status === expected;
           gateResults.push({ id: v.id, type: 'deterministic', ok, exitCode: run.status, expectedExitCode: expected, stdout: (run.stdout || '').slice(0, 2000), stderr: (run.stderr || '').slice(0, 2000) });
           logs.push(`  Exit code: ${run.status} (expected ${expected}) → ${ok ? 'PASS' : 'FAIL'}`);
@@ -692,8 +701,7 @@ async function handleRunEventsIngestApi(runId, req, res) {
     return;
   }
   try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
+    const body = await readJsonBody(req);
     const type = body?.type;
     if (!VALID_EVENT_TYPES.has(type)) {
       sendJson(res, 400, { error: `Unsupported event type: ${type}`, validTypes: Array.from(VALID_EVENT_TYPES) });
@@ -726,8 +734,7 @@ async function handleRunDecisionApi(runId, rawUrl, req, res) {
     return;
   }
   try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
+    const body = await readJsonBody(req);
     const stepId = String(body?.stepId || '').trim();
     const decision = body?.decision === 'approve' ? 'approve' : body?.decision === 'reject' ? 'reject' : null;
     if (!stepId || !decision) {
@@ -865,8 +872,7 @@ async function handleCheckpointApi(rawUrl, req, res) {
   }
   if (req.method === 'POST') {
     try {
-      const raw = await readRequestBody(req);
-      const body = raw ? JSON.parse(raw) : {};
+      const body = await readJsonBody(req);
       const dir = resolveCheckpointDir(body.dir || body.workingDir || '');
       const checkpoint = writeCheckpointAtomic(dir, body);
       sendJson(res, 200, { ok: true, checkpoint });
@@ -1207,22 +1213,31 @@ function handleTriggersApi(res) {
   });
 }
 
-async function handleInlineWorkflowRunApi(rawUrl, req, res) {
+async function handleWorkflowLaunchRequest(rawUrl, req, res, { workflowIdParam = null, triggerType = 'studio' } = {}) {
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed' });
     return;
   }
   try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
+    const body = await readJsonBody(req);
     const parsedUrl = new URL(rawUrl, 'http://localhost');
     const inlineDoc = body.doc && typeof body.doc === 'object' && Array.isArray(body.doc.steps) && body.doc.steps.length > 0
       ? body.doc
       : null;
-    const workflow = !inlineDoc && body.workflowId ? resolveWorkflowById(body.workflowId) : null;
-    if (!inlineDoc && !workflow) {
-      sendJson(res, 400, { ok: false, error: 'Missing workflow doc (with steps) or resolvable workflowId' });
-      return;
+
+    let workflow = null;
+    if (workflowIdParam) {
+      workflow = resolveWorkflowById(workflowIdParam);
+      if (!workflow && !inlineDoc) {
+        sendJson(res, 404, { ok: false, error: `Workflow not found: ${workflowIdParam}` });
+        return;
+      }
+    } else {
+      workflow = !inlineDoc && body.workflowId ? resolveWorkflowById(body.workflowId) : null;
+      if (!inlineDoc && !workflow) {
+        sendJson(res, 400, { ok: false, error: 'Missing workflow doc (with steps) or resolvable workflowId' });
+        return;
+      }
     }
 
     const requestedMode = body.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
@@ -1231,13 +1246,16 @@ async function handleInlineWorkflowRunApi(rawUrl, req, res) {
     const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
     const runtimeId = body.runtimeId || null;
     const cwd = body.workingDir ? resolveCheckpointDir(body.workingDir) : ROOT;
+    const resolvedWorkflowId = workflowIdParam
+      ? (body.workflowId || workflow?.id || inlineDoc?.metadata?.id || workflowIdParam)
+      : (body.workflowId || inlineDoc?.metadata?.id || workflow?.id || 'workflow');
 
     const launched = launchWorkflowAsync({
       workflow,
       doc: inlineDoc,
-      workflowId: body.workflowId || inlineDoc?.metadata?.id || workflow?.id || 'workflow',
+      workflowId: resolvedWorkflowId,
       workflowName: inlineDoc?.metadata?.name || workflow?.name || null,
-      triggerType: 'studio',
+      triggerType,
       mode,
       variables,
       payload,
@@ -1266,62 +1284,12 @@ async function handleInlineWorkflowRunApi(rawUrl, req, res) {
   }
 }
 
+async function handleInlineWorkflowRunApi(rawUrl, req, res) {
+  return handleWorkflowLaunchRequest(rawUrl, req, res, { triggerType: 'studio' });
+}
+
 async function handleWorkflowRunApi(workflowIdParam, rawUrl, req, res) {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Method not allowed' });
-    return;
-  }
-  try {
-    const raw = await readRequestBody(req);
-    const body = raw ? JSON.parse(raw) : {};
-    const inlineDoc = body.doc && typeof body.doc === 'object' && Array.isArray(body.doc.steps) && body.doc.steps.length > 0
-      ? body.doc
-      : null;
-    const workflow = resolveWorkflowById(workflowIdParam);
-    if (!workflow && !inlineDoc) {
-      sendJson(res, 404, { ok: false, error: `Workflow not found: ${workflowIdParam}` });
-      return;
-    }
-
-    const parsedUrl = new URL(rawUrl, 'http://localhost');
-    const requestedMode = body.mode || parsedUrl.searchParams.get('mode') || req.headers['x-workflow-mode'];
-    const mode = requestedMode === 'live' ? 'live' : requestedMode === 'dry-run' ? 'dry-run' : args.mode;
-    const variables = body.variables && typeof body.variables === 'object' ? body.variables : {};
-    const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
-    const runtimeId = body.runtimeId || null;
-    const cwd = body.workingDir ? resolveCheckpointDir(body.workingDir) : ROOT;
-
-    const launched = launchWorkflowAsync({
-      workflow,
-      doc: inlineDoc,
-      workflowId: body.workflowId || workflow?.id || inlineDoc?.metadata?.id || workflowIdParam,
-      triggerType: 'api',
-      mode,
-      variables,
-      payload,
-      runtimeId,
-      cwd,
-      startStepId: body.startStepId || null,
-      initialCompletedSteps: Array.isArray(body.initialCompletedSteps) ? body.initialCompletedSteps : null,
-      initialRetryCounts: body.initialRetryCounts && typeof body.initialRetryCounts === 'object' ? body.initialRetryCounts : null,
-      initialStepRunCounts: body.initialStepRunCounts && typeof body.initialStepRunCounts === 'object' ? body.initialStepRunCounts : null,
-      useHerdr: body.useHerdr === true,
-      resume: Boolean(body.resume),
-      checkpoint: body.checkpoint && typeof body.checkpoint === 'object' ? body.checkpoint : null,
-      waitForHumanGate: body.autoApproveHuman !== true,
-      persistCheckpoint: body.persistCheckpoint !== false,
-    });
-
-    sendJson(res, 202, {
-      ok: true,
-      runId: launched.runId,
-      workflowId: launched.workflowId,
-      mode,
-      resumed: launched.resumed,
-    });
-  } catch (err) {
-    sendJson(res, 400, { ok: false, error: err.message });
-  }
+  return handleWorkflowLaunchRequest(rawUrl, req, res, { workflowIdParam, triggerType: 'api' });
 }
 
 function matchesWebhookEvent(expectedEvent, reqHeaders, body) {

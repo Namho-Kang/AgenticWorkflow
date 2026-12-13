@@ -309,10 +309,6 @@
     #mermaid-stage > svg tspan,
     #mermaid-stage > .zoom-sizer > svg text,
     #mermaid-stage > .zoom-sizer > svg tspan,
-    #mermaid-stage > svg .nodeLabel,
-    #mermaid-stage > .zoom-sizer > svg .nodeLabel,
-    #mermaid-stage > svg .edgeLabel,
-    #mermaid-stage > .zoom-sizer > svg .edgeLabel,
     #mermaid-stage > svg .label,
     #mermaid-stage > .zoom-sizer > svg .label,
     #mermaid-stage > svg text.actor,
@@ -329,11 +325,7 @@
       color: #191f28 !important;
       font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, sans-serif !important;
     }
-    #mermaid-stage svg rect.actor,
-    #mermaid-stage svg .node rect,
-    #mermaid-stage svg .node polygon,
-    #mermaid-stage svg .classGroup rect,
-    #mermaid-stage svg .flowchart-label rect {
+    #mermaid-stage svg rect.actor {
       fill: #ffffff !important;
       stroke: #333d4b !important;
       stroke-width: 1.3px !important;
@@ -350,42 +342,17 @@
     #mermaid-stage svg rect.rect {
       fill: rgba(242, 244, 246, 0.55) !important;
     }
-    #mermaid-stage svg g.cluster rect {
-      fill: transparent !important;
-      stroke: transparent !important;
-    }
     #mermaid-stage svg .actor-line,
     #mermaid-stage svg .loopLine,
     #mermaid-stage svg .messageLine0,
-    #mermaid-stage svg .messageLine1,
-    #mermaid-stage svg .classGroup line {
+    #mermaid-stage svg .messageLine1 {
       stroke: #333d4b !important;
-    }
-    #mermaid-stage svg path.path,
-    #mermaid-stage svg path.transition,
-    #mermaid-stage svg path.flowchart-link,
-    #mermaid-stage svg path.relation {
-      stroke: #333d4b;
-    }
-    #mermaid-stage svg .edgeLabel foreignObject {
-      overflow: visible !important;
     }
     #mermaid-stage svg marker path,
     #mermaid-stage svg #arrowhead path,
     #mermaid-stage svg #crosshead path {
       fill: #333d4b !important;
       stroke: #333d4b !important;
-    }
-    #mermaid-stage g.node {
-      cursor: pointer;
-      transition: filter 0.15s ease;
-    }
-    #mermaid-stage g.node.highlighted-node rect,
-    #mermaid-stage g.node.highlighted-node polygon,
-    #mermaid-stage g.node.highlighted-node path {
-      stroke: #3182f6 !important;
-      stroke-width: 2.5px !important;
-      filter: drop-shadow(0 2px 8px rgba(49, 130, 246, 0.25));
     }
 
     .vb-step-item {
@@ -3925,6 +3892,9 @@
       const MAX_SNIPPET_CHARS = 2000;
       const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
       const LIVE_TERMINAL_STATES = TERMINAL_STATES;
+      const DEFAULT_SHELL_GATE_TIMEOUT_MS = 60000;
+      const DEFAULT_STEP_TIMEOUT_SEC = 300;
+      const MAX_TOTAL_EXECUTIONS = 200;
 
       // ---------------------------------------------------------------------------
       // Internal helpers
@@ -6385,7 +6355,7 @@
         const maxTotalExecutions =
           Number.isFinite(Number(hooks?.maxTotalExecutions)) && Number(hooks.maxTotalExecutions) > 0
             ? Number(hooks.maxTotalExecutions)
-            : 200;
+            : MAX_TOTAL_EXECUTIONS;
 
         let fatalOutcome = null;
         const isAborted = () => {
@@ -7622,7 +7592,7 @@
         });
       }
 
-      return { stripExtension, stripAnsi, resolveDottedSegments, extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, formatMinuteBucket, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, stepCardRunActionMeta, buildRerunSeedState, globToRegExp, parseGitLogCommits, resolveSubworkflowCandidates, buildProviderInvocation, normalizeCheckpoint, createCheckpointPayload, LIVE_TERMINAL_STATES, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
+      return { stripExtension, stripAnsi, resolveDottedSegments, extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, formatMinuteBucket, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, stepCardRunActionMeta, buildRerunSeedState, globToRegExp, parseGitLogCommits, resolveSubworkflowCandidates, buildProviderInvocation, normalizeCheckpoint, createCheckpointPayload, LIVE_TERMINAL_STATES, DEFAULT_SHELL_GATE_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_SEC, MAX_TOTAL_EXECUTIONS, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
     })();
     // === END CORE: live-engine.js ===
 
@@ -11231,16 +11201,13 @@ steps:
       return wrapCompactLines(sanitized, maxChars).join('<br/>');
     }
 
-    function compileToSequenceDiagram(doc, viewMode = 'english') {
+    function buildSequenceDiagramIR(doc, viewMode = 'english') {
       if (!doc || !Array.isArray(doc.steps) || doc.steps.length === 0) {
-        return 'sequenceDiagram\n  Note over Workflow: No valid steps defined';
+        return { empty: true, isEnglish: viewMode === 'english' };
       }
 
       const isEnglish = viewMode === 'english';
       const dict = buildWorkflowDictionary(doc);
-      const lines = ['sequenceDiagram'];
-
-      const isDashboardMode = doc.orchestration === 'dashboard';
       const stepMap = new Map();
       const stepOrderMap = new Map();
       doc.steps.forEach((s, i) => {
@@ -11266,79 +11233,63 @@ steps:
       });
 
       const firstTriggerType = doc.steps[0]?.trigger?.type || 'manual';
-      const initiatorLabel =
-        firstTriggerType === 'webhook'
-          ? 'Webhook Trigger'
-          : firstTriggerType === 'schedule'
-          ? 'Cron Scheduler'
-          : isEnglish
-          ? 'User / Trigger'
-          : 'Trigger';
-      const initiatorSub =
-        firstTriggerType === 'webhook'
-          ? '[Event Source]'
-          : firstTriggerType === 'schedule'
-          ? '[Scheduled Job]'
-          : isEnglish
-          ? '[Workflow Start]'
-          : '[entry]';
-      lines.push(`  participant Initiator as ${sanitizeMermaidLabel(initiatorLabel)}<br/>${sanitizeMermaidLabel(initiatorSub)}`);
-
-      doc.steps.forEach((step) => {
-        if (!step || !step.id) return;
-        const title = isEnglish ? dict.steps.get(step.id) || humanizeIdentifier(step.id) : step.id;
-        const shortAgent = (raw) => {
-          if (!raw || raw === 'orchestrator') return isEnglish ? 'Orchestrator' : 'orchestrator';
-          const h = isEnglish ? humanizeAgentName(raw) : String(raw);
-          return h.length > 18 ? `${h.slice(0, 17)}…` : h;
-        };
-        const shortEffort = (raw) => {
-          if (!raw || raw === 'orchestrator') return isEnglish ? 'Auto' : 'auto';
-          const h = isEnglish ? humanizeEffort(raw).replace(/\s+Effort$/i, '') : String(raw);
-          return h;
-        };
-        const line2 = step.uses
-          ? `Sub: ${String(step.uses).slice(0, 20)}`
-          : step.executor
-          ? `${shortAgent(step.executor.agent || step.executor.role)} · ${shortEffort(step.executor.effort)}`
-          : '';
-        const line3 = step.execution?.mode === 'for_each' ? '⚡ Parallel per item' : '';
-        const parts = [sanitizeMermaidLabel(title)];
-        if (line2) parts.push(sanitizeMermaidLabel(line2));
-        if (line3) parts.push(sanitizeMermaidLabel(line3));
-        lines.push(`  participant step_${step.id} as ${parts.join('<br/>')}`);
-      });
-
-      if (usedTerminals.has('END')) {
-        lines.push(`  participant term_END as ${isEnglish ? 'Complete Workflow<br/>[Terminal]' : 'END<br/>[Terminal]'}`);
-      }
-      if (usedTerminals.has('HUMAN_ESCALATION')) {
-        lines.push(`  participant term_HUMAN as ${isEnglish ? 'Human Escalation<br/>[Terminal]' : 'HUMAN_ESCALATION<br/>[Terminal]'}`);
-      }
-      if (usedTerminals.has('ABORT')) {
-        lines.push(`  participant term_ABORT as ${isEnglish ? 'Abort Workflow<br/>[Terminal]' : 'ABORT<br/>[Terminal]'}`);
-      }
-
-      const resolveTarget = (gotoId) => {
-        if (gotoId === 'END') return 'term_END';
-        if (gotoId === 'HUMAN_ESCALATION') return 'term_HUMAN';
-        if (gotoId === 'ABORT') return 'term_ABORT';
-        return `step_${gotoId}`;
+      const initiator = {
+        label:
+          firstTriggerType === 'webhook'
+            ? 'Webhook Trigger'
+            : firstTriggerType === 'schedule'
+            ? 'Cron Scheduler'
+            : isEnglish
+            ? 'User / Trigger'
+            : 'Trigger',
+        subLabel:
+          firstTriggerType === 'webhook'
+            ? '[Event Source]'
+            : firstTriggerType === 'schedule'
+            ? '[Scheduled Job]'
+            : isEnglish
+            ? '[Workflow Start]'
+            : '[entry]',
       };
 
+      const participants = doc.steps
+        .filter((s) => s && s.id)
+        .map((step) => ({
+          step,
+          id: step.id,
+          title: isEnglish ? dict.steps.get(step.id) || humanizeIdentifier(step.id) : step.id,
+          uses: step.uses ? String(step.uses) : '',
+          isForEach: step.execution?.mode === 'for_each',
+          agent: step.executor?.agent || step.executor?.role || '',
+          effort: step.executor?.effort || '',
+          hasExecutor: Boolean(step.executor),
+        }));
+
+      const computeSkipNote = (fromIdx, toId) => {
+        const toIdx = stepOrderMap.get(toId);
+        if (!isEnglish || typeof fromIdx !== 'number' || typeof toIdx !== 'number' || toIdx - fromIdx <= 1) {
+          return '';
+        }
+        const skipped = doc.steps
+          .slice(fromIdx + 1, toIdx)
+          .map((s) => dict.steps.get(s.id) || humanizeIdentifier(s.id));
+        return skipped.length > 0 ? `skip ${skipped.join(' & ')}` : '';
+      };
+
+      const entries = [];
       doc.steps.forEach((step, idx) => {
         if (!step || !step.id) return;
-        const pId = `step_${step.id}`;
 
-        if (idx === 0 || (step.trigger && step.trigger.type !== 'after_step')) {
-          const trigMsg = formatTriggerDiagramLabel(step.trigger, isEnglish);
-          lines.push(`  Initiator->>${pId}: ${formatMermaidSequenceArrow(trigMsg, 24)}`);
-        }
+        const triggerLabel =
+          idx === 0 || (step.trigger && step.trigger.type !== 'after_step')
+            ? formatTriggerDiagramLabel(step.trigger, isEnglish)
+            : '';
 
         const verList = Array.isArray(step.verification) ? step.verification : [];
+        let gateSummary = '';
         let gateTitle = isEnglish ? 'Outcome' : 'transitions';
         if (verList.length > 0) {
-          const verSummary = verList
+          gateSummary = verList
             .map((v) => {
               if (isEnglish) {
                 if (v.type === 'human') return 'Human Approval';
@@ -11348,8 +11299,7 @@ steps:
               return `${v.type} - ${v.command || v.rule || v.id || 'check'}`;
             })
             .join(' + ');
-          gateTitle = verSummary;
-          lines.push(`  Note over ${pId}: Gate - ${sanitizeMermaidLabel(verSummary)}`);
+          gateTitle = gateSummary;
         }
 
         const passRaw = step.transitions?.on_pass;
@@ -11378,167 +11328,232 @@ steps:
 
         const hasDecisionSplit = visiblePassEdges.length + allFailEdges.length > 1;
 
-        if (!hasDecisionSplit) {
-          const singlePass = visiblePassEdges[0];
-          if (singlePass && Array.isArray(singlePass.parallel) && singlePass.parallel.length > 0) {
-            singlePass.parallel.forEach((tId, pIdx) => {
-              const targetPid = resolveTarget(tId);
-              const tName = dict.steps.get(tId) || humanizeIdentifier(tId);
-              lines.push(`  ${pIdx === 0 ? 'par' : 'and'} ${sanitizeMermaidLabel(tName)}`);
-              lines.push(`    ${pId}->>${targetPid}: ${isEnglish ? 'Pass (parallel)' : 'on_pass (parallel)'}`);
-            });
-            lines.push('  end');
-          } else if (singlePass && singlePass.goto) {
-            const targetPid = resolveTarget(singlePass.goto);
-            const passText = formatEdgeArrowText(singlePass, 'pass', step, dict, isEnglish, { omitCondition: true });
-            lines.push(`  ${pId}->>${targetPid}: ${formatMermaidSequenceArrow(passText, 24)}`);
+        const passBranches = visiblePassEdges.map((pEdge) => {
+          if (Array.isArray(pEdge.parallel) && pEdge.parallel.length > 0) {
+            return {
+              kind: 'parallel',
+              gateTitle,
+              targets: pEdge.parallel.map((tId) => ({
+                id: tId,
+                name: dict.steps.get(tId) || humanizeIdentifier(tId),
+              })),
+            };
           }
-        } else {
-          let branchCount = 0;
-
-          visiblePassEdges.forEach((pEdge) => {
-            if (Array.isArray(pEdge.parallel) && pEdge.parallel.length > 0) {
-              const headerText = isEnglish ? `Pass (${gateTitle} · Parallel)` : 'on_pass (parallel)';
-              lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(headerText)}`);
-              branchCount += 1;
-              pEdge.parallel.forEach((tId, pIdx) => {
-                const targetPid = resolveTarget(tId);
-                const tName = dict.steps.get(tId) || humanizeIdentifier(tId);
-                lines.push(`    ${pIdx === 0 ? 'par' : 'and'} ${sanitizeMermaidLabel(tName)}`);
-                lines.push(`      ${pId}->>${targetPid}: ${isEnglish ? 'Pass (parallel)' : 'on_pass (parallel)'}`);
-              });
-              lines.push('    end');
-              return;
-            }
-            const targetPid = resolveTarget(pEdge.goto);
-            const targetIdx = stepOrderMap.get(pEdge.goto);
-            let skipNote = '';
-            if (isEnglish && typeof targetIdx === 'number' && targetIdx - idx > 1) {
-              const skipped = doc.steps
-                .slice(idx + 1, targetIdx)
-                .map((s) => dict.steps.get(s.id) || humanizeIdentifier(s.id));
-              if (skipped.length > 0) skipNote = `skip ${skipped.join(' & ')}`;
-            }
-
-            const headerText = pEdge.when
-              ? isEnglish
-                ? `Pass - If ${humanizeCondition(pEdge.when)}`
-                : `on_pass [${pEdge.when}]`
-              : isEnglish
-              ? `Pass (${gateTitle})`
-              : `on_pass`;
-
-            lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(headerText)}`);
-            branchCount += 1;
-
-            const passArrowText = formatEdgeArrowText(pEdge, 'pass', step, dict, isEnglish, {
+          const skipNote = hasDecisionSplit ? computeSkipNote(idx, pEdge.goto) : '';
+          const headerText = pEdge.when
+            ? isEnglish
+              ? `Pass - If ${humanizeCondition(pEdge.when)}`
+              : `on_pass [${pEdge.when}]`
+            : isEnglish
+            ? `Pass (${gateTitle})`
+            : 'on_pass';
+          return {
+            kind: 'goto',
+            targetId: pEdge.goto,
+            headerText,
+            arrowText: formatEdgeArrowText(pEdge, 'pass', step, dict, isEnglish, {
               omitCondition: true,
               skipNote,
-            });
-            lines.push(`    ${pId}->>${targetPid}: ${formatMermaidSequenceArrow(passArrowText, 24)}`);
+            }),
+          };
+        });
+
+        const failBranches = allFailEdges.map((fEdge) => {
+          const targetStep = stepMap.get(fEdge.goto);
+          const targetIdx = stepOrderMap.get(fEdge.goto);
+          const headerText = fEdge.when
+            ? isEnglish
+              ? `Fail - If ${humanizeCondition(fEdge.when)}`
+              : `on_fail [${fEdge.when}]`
+            : isEnglish
+            ? `Fail (${gateTitle} Rejected / Failed)`
+            : 'on_fail';
+          const arrowText = formatEdgeArrowText(fEdge, 'fail', step, dict, isEnglish, {
+            omitCondition: Boolean(fEdge.when),
           });
-
-          allFailEdges.forEach((fEdge) => {
-            const dstPid = resolveTarget(fEdge.goto);
-            const targetStep = stepMap.get(fEdge.goto);
-            const targetIdx = stepOrderMap.get(fEdge.goto);
-
-            const failHeader = fEdge.when
-              ? isEnglish
-                ? `Fail - If ${humanizeCondition(fEdge.when)}`
-                : `on_fail [${fEdge.when}]`
-              : isEnglish
-              ? `Fail (${gateTitle} Rejected / Failed)`
-              : `on_fail`;
-
-            lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(failHeader)}`);
-            branchCount += 1;
-
-            const failArrowText = formatEdgeArrowText(fEdge, 'fail', step, dict, isEnglish, {
-              omitCondition: Boolean(fEdge.when),
-            });
-            lines.push(`    ${pId}-->>${dstPid}: ${formatMermaidSequenceArrow(failArrowText, 24)}`);
-
-            if (fEdge.onExhausted && fEdge.onExhausted.goto) {
-              const exPid = resolveTarget(fEdge.onExhausted.goto);
-              const exText = isEnglish ? '⚠ Limit reached' : `⚠ onExhausted (${fEdge.id || 'loop'})`;
-              lines.push(`    ${pId}-->>${exPid}: ${formatMermaidSequenceArrow(exText, 24)}`);
-            }
-
-            if (
-              targetStep &&
-              typeof targetIdx === 'number' &&
-              targetIdx < idx &&
-              Array.isArray(targetStep.transitions?.on_pass)
-            ) {
-              const targetPassBranches = targetStep.transitions.on_pass;
-              const targetName = dict.steps.get(targetStep.id) || humanizeIdentifier(targetStep.id);
-              lines.push(`    Note over ${dstPid}: ${sanitizeMermaidLabel(`Re-evaluate ${targetName}`)}`);
-
-              targetPassBranches.forEach((branch, bIdx) => {
-                if (!branch || !branch.goto) return;
-                const branchDestPid = resolveTarget(branch.goto);
-                const branchDestIdx = stepOrderMap.get(branch.goto);
-                let skipNote = '';
-                if (isEnglish && typeof branchDestIdx === 'number' && branchDestIdx - targetIdx > 1) {
-                  const skipped = doc.steps
-                    .slice(targetIdx + 1, branchDestIdx)
-                    .map((s) => dict.steps.get(s.id) || humanizeIdentifier(s.id));
-                  if (skipped.length > 0) skipNote = `skip ${skipped.join(' & ')}`;
+          const exhausted =
+            fEdge.onExhausted && fEdge.onExhausted.goto
+              ? {
+                  targetId: fEdge.onExhausted.goto,
+                  text: isEnglish ? '⚠ Limit reached' : `⚠ onExhausted (${fEdge.id || 'loop'})`,
                 }
+              : null;
 
-                const condHeader = branch.when
+          let reeval = null;
+          if (
+            targetStep &&
+            typeof targetIdx === 'number' &&
+            targetIdx < idx &&
+            Array.isArray(targetStep.transitions?.on_pass)
+          ) {
+            const targetName = dict.steps.get(targetStep.id) || humanizeIdentifier(targetStep.id);
+            const branches = targetStep.transitions.on_pass
+              .filter((branch) => branch && branch.goto)
+              .map((branch) => ({
+                headerText: branch.when
                   ? isEnglish
                     ? `If ${humanizeCondition(branch.when)}`
                     : `when ${branch.when}`
                   : isEnglish
                   ? 'Otherwise (code changes needed)'
-                  : 'default';
-                lines.push(`    ${bIdx === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(condHeader)}`);
-                const subText = formatEdgeArrowText(branch, 'pass', targetStep, dict, isEnglish, {
+                  : 'default',
+                targetId: branch.goto,
+                arrowText: formatEdgeArrowText(branch, 'pass', targetStep, dict, isEnglish, {
                   omitCondition: true,
-                  skipNote,
-                });
-                lines.push(`      ${dstPid}->>${branchDestPid}: ${formatMermaidSequenceArrow(subText, 24)}`);
-              });
-              lines.push('    end');
-            }
-          });
+                  skipNote: computeSkipNote(targetIdx, branch.goto),
+                }),
+              }));
+            reeval = { stepId: targetStep.id, targetName, branches };
+          }
 
-          lines.push('  end');
+          return {
+            targetId: fEdge.goto,
+            headerText,
+            arrowText,
+            exhausted,
+            reeval,
+          };
+        });
+
+        entries.push({
+          stepId: step.id,
+          triggerLabel,
+          gateSummary,
+          hasDecisionSplit,
+          passBranches,
+          failBranches,
+        });
+      });
+
+      return {
+        empty: false,
+        isEnglish,
+        initiator,
+        participants,
+        terminals: {
+          END: usedTerminals.has('END'),
+          HUMAN_ESCALATION: usedTerminals.has('HUMAN_ESCALATION'),
+          ABORT: usedTerminals.has('ABORT'),
+        },
+        entries,
+      };
+    }
+
+    function compileToSequenceDiagram(doc, viewMode = 'english') {
+      const ir = buildSequenceDiagramIR(doc, viewMode);
+      if (ir.empty) {
+        return 'sequenceDiagram\n  Note over Workflow: No valid steps defined';
+      }
+
+      const { isEnglish } = ir;
+      const lines = ['sequenceDiagram'];
+      lines.push(`  participant Initiator as ${sanitizeMermaidLabel(ir.initiator.label)}<br/>${sanitizeMermaidLabel(ir.initiator.subLabel)}`);
+
+      const shortAgent = (raw) => {
+        if (!raw || raw === 'orchestrator') return isEnglish ? 'Orchestrator' : 'orchestrator';
+        const h = isEnglish ? humanizeAgentName(raw) : String(raw);
+        return h.length > 18 ? `${h.slice(0, 17)}…` : h;
+      };
+      const shortEffort = (raw) => {
+        if (!raw || raw === 'orchestrator') return isEnglish ? 'Auto' : 'auto';
+        return isEnglish ? humanizeEffort(raw).replace(/\s+Effort$/i, '') : String(raw);
+      };
+
+      ir.participants.forEach((p) => {
+        const line2 = p.uses
+          ? `Sub: ${p.uses.slice(0, 20)}`
+          : p.hasExecutor
+          ? `${shortAgent(p.agent)} · ${shortEffort(p.effort)}`
+          : '';
+        const line3 = p.isForEach ? '⚡ Parallel per item' : '';
+        const parts = [sanitizeMermaidLabel(p.title)];
+        if (line2) parts.push(sanitizeMermaidLabel(line2));
+        if (line3) parts.push(sanitizeMermaidLabel(line3));
+        lines.push(`  participant step_${p.id} as ${parts.join('<br/>')}`);
+      });
+
+      if (ir.terminals.END) {
+        lines.push(`  participant term_END as ${isEnglish ? 'Complete Workflow<br/>[Terminal]' : 'END<br/>[Terminal]'}`);
+      }
+      if (ir.terminals.HUMAN_ESCALATION) {
+        lines.push(`  participant term_HUMAN as ${isEnglish ? 'Human Escalation<br/>[Terminal]' : 'HUMAN_ESCALATION<br/>[Terminal]'}`);
+      }
+      if (ir.terminals.ABORT) {
+        lines.push(`  participant term_ABORT as ${isEnglish ? 'Abort Workflow<br/>[Terminal]' : 'ABORT<br/>[Terminal]'}`);
+      }
+
+      const resolveTarget = (gotoId) => {
+        if (gotoId === 'END') return 'term_END';
+        if (gotoId === 'HUMAN_ESCALATION') return 'term_HUMAN';
+        if (gotoId === 'ABORT') return 'term_ABORT';
+        return `step_${gotoId}`;
+      };
+
+      ir.entries.forEach((entry) => {
+        const pId = `step_${entry.stepId}`;
+        if (entry.triggerLabel) {
+          lines.push(`  Initiator->>${pId}: ${formatMermaidSequenceArrow(entry.triggerLabel, 24)}`);
         }
+        if (entry.gateSummary) {
+          lines.push(`  Note over ${pId}: Gate - ${sanitizeMermaidLabel(entry.gateSummary)}`);
+        }
+
+        if (!entry.hasDecisionSplit) {
+          const singlePass = entry.passBranches[0];
+          if (singlePass && singlePass.kind === 'parallel') {
+            singlePass.targets.forEach((t, pIdx) => {
+              lines.push(`  ${pIdx === 0 ? 'par' : 'and'} ${sanitizeMermaidLabel(t.name)}`);
+              lines.push(`    ${pId}->>${resolveTarget(t.id)}: ${isEnglish ? 'Pass (parallel)' : 'on_pass (parallel)'}`);
+            });
+            lines.push('  end');
+          } else if (singlePass && singlePass.targetId) {
+            lines.push(`  ${pId}->>${resolveTarget(singlePass.targetId)}: ${formatMermaidSequenceArrow(singlePass.arrowText, 24)}`);
+          }
+          return;
+        }
+
+        let branchCount = 0;
+        entry.passBranches.forEach((pBranch) => {
+          if (pBranch.kind === 'parallel') {
+            const headerText = isEnglish ? `Pass (${pBranch.gateTitle} · Parallel)` : 'on_pass (parallel)';
+            lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(headerText)}`);
+            branchCount += 1;
+            pBranch.targets.forEach((t, pIdx) => {
+              lines.push(`    ${pIdx === 0 ? 'par' : 'and'} ${sanitizeMermaidLabel(t.name)}`);
+              lines.push(`      ${pId}->>${resolveTarget(t.id)}: ${isEnglish ? 'Pass (parallel)' : 'on_pass (parallel)'}`);
+            });
+            lines.push('    end');
+            return;
+          }
+          lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(pBranch.headerText)}`);
+          branchCount += 1;
+          lines.push(`    ${pId}->>${resolveTarget(pBranch.targetId)}: ${formatMermaidSequenceArrow(pBranch.arrowText, 24)}`);
+        });
+
+        entry.failBranches.forEach((fBranch) => {
+          const dstPid = resolveTarget(fBranch.targetId);
+          lines.push(`  ${branchCount === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(fBranch.headerText)}`);
+          branchCount += 1;
+          lines.push(`    ${pId}-->>${dstPid}: ${formatMermaidSequenceArrow(fBranch.arrowText, 24)}`);
+
+          if (fBranch.exhausted) {
+            lines.push(`    ${pId}-->>${resolveTarget(fBranch.exhausted.targetId)}: ${formatMermaidSequenceArrow(fBranch.exhausted.text, 24)}`);
+          }
+
+          if (fBranch.reeval) {
+            lines.push(`    Note over ${dstPid}: ${sanitizeMermaidLabel(`Re-evaluate ${fBranch.reeval.targetName}`)}`);
+            fBranch.reeval.branches.forEach((branch, bIdx) => {
+              lines.push(`    ${bIdx === 0 ? 'alt' : 'else'} ${sanitizeMermaidLabel(branch.headerText)}`);
+              lines.push(`      ${dstPid}->>${resolveTarget(branch.targetId)}: ${formatMermaidSequenceArrow(branch.arrowText, 24)}`);
+            });
+            lines.push('    end');
+          }
+        });
+
+        lines.push('  end');
       });
 
       return lines.join('\n');
-    }
-
-    function formatCompactDiagramEdgeLabel(edge, kind, dict, isEnglish, { skipNote = '' } = {}) {
-      const condRaw = edge?.when ? (isEnglish ? humanizeCondition(edge.when) : edge.when) : '';
-      const condShort = condRaw.length > 32 ? `${condRaw.slice(0, 30)}…` : condRaw;
-      if (kind === 'pass') {
-        if (skipNote) {
-          return isEnglish ? `Pass · ${skipNote}` : `on_pass (${skipNote})`;
-        }
-        if (condShort) {
-          return isEnglish ? `Pass · ${condShort}` : `on_pass [${condShort}]`;
-        }
-        return isEnglish ? 'Pass' : 'on_pass';
-      }
-      const maxVal = edge?.bounds?.max;
-      const retryNote = typeof maxVal === 'number' ? `max ${maxVal}` : '';
-      const escParts = [];
-      if (edge?.escalate?.model) escParts.push(edge.escalate.model);
-      if (edge?.escalate?.effort) escParts.push(edge.escalate.effort === '+1' ? 'effort +1' : edge.escalate.effort);
-      const escNote = escParts.length > 0 ? ` · ↑ ${escParts.join('/')}` : '';
-      if (isEnglish) {
-        if (condShort && retryNote) return `↺ Fail (${retryNote}) · ${condShort}${escNote}`;
-        if (retryNote) return `↺ Fail (${retryNote})${escNote}`;
-        if (condShort) return `↺ Fail · ${condShort}${escNote}`;
-        return `↺ Fail${escNote}`;
-      }
-      if (condShort && retryNote) return `↺ on_fail [${condShort}] (max ${maxVal})${escNote}`;
-      if (retryNote) return `↺ on_fail (max ${maxVal})${escNote}`;
-      return `↺ on_fail${escNote}`;
     }
 
     const { computeWorkflowStepRanks } = AWF_FLOW_LAYOUT;
@@ -12320,86 +12335,41 @@ steps:
     }
 
     function compileToPlantUMLSequence(doc, viewMode = 'english') {
-      if (!doc || !Array.isArray(doc.steps) || doc.steps.length === 0) {
+      const ir = buildSequenceDiagramIR(doc, viewMode);
+      if (ir.empty) {
         return '@startuml\nnote over Workflow : No valid steps defined\n@enduml';
       }
 
-      const isEnglish = viewMode === 'english';
-      const dict = buildWorkflowDictionary(doc);
+      const { isEnglish } = ir;
       const lines = ['@startuml', ...getPlantUMLSkinparams(), ''];
-
-      const isDashboardMode = doc.orchestration === 'dashboard';
-      const stepMap = new Map();
-      const stepOrderMap = new Map();
-      doc.steps.forEach((s, i) => {
-        if (s && s.id) {
-          stepMap.set(s.id, s);
-          stepOrderMap.set(s.id, i);
-        }
-      });
-
-      const usedTerminals = new Set();
-      doc.steps.forEach((step) => {
-        if (!step || !step.transitions) return;
-        const collect = (list) => {
-          if (!list) return;
-          const arr = Array.isArray(list) ? list : [list];
-          arr.forEach((e) => {
-            if (e?.goto && TERMINAL_STATES.has(e.goto)) usedTerminals.add(e.goto);
-            if (e?.onExhausted?.goto && TERMINAL_STATES.has(e.onExhausted.goto)) usedTerminals.add(e.onExhausted.goto);
-          });
-        };
-        collect(step.transitions.on_pass);
-        collect(step.transitions.on_fail);
-      });
-
-      const firstTriggerType = doc.steps[0]?.trigger?.type || 'manual';
-      const initiatorLabel =
-        firstTriggerType === 'webhook'
-          ? 'Webhook Trigger'
-          : firstTriggerType === 'schedule'
-          ? 'Cron Scheduler'
-          : isEnglish
-          ? 'User / Trigger'
-          : 'Trigger';
-      const initiatorSub =
-        firstTriggerType === 'webhook'
-          ? '[Event Source]'
-          : firstTriggerType === 'schedule'
-          ? '[Scheduled Job]'
-          : isEnglish
-          ? '[Workflow Start]'
-          : '[entry]';
       lines.push(
-        `participant "${stylePumlLines(initiatorLabel, { bold: true, maxChars: 20 })}\\n${stylePumlLines(initiatorSub, { size: 11, maxChars: 24 })}" as Initiator`
+        `participant "${stylePumlLines(ir.initiator.label, { bold: true, maxChars: 20 })}\\n${stylePumlLines(ir.initiator.subLabel, { size: 11, maxChars: 24 })}" as Initiator`
       );
 
-      doc.steps.forEach((step) => {
-        if (!step || !step.id) return;
-        const title = isEnglish ? dict.steps.get(step.id) || humanizeIdentifier(step.id) : step.id;
-        const agentStr = step.executor
+      ir.participants.forEach((p) => {
+        const agentStr = p.hasExecutor
           ? isEnglish
-            ? `${humanizeAgentName(step.executor.agent || step.executor.role)} · ${humanizeEffort(step.executor.effort)}`
-            : `${step.executor.agent || step.executor.role} · ${step.executor.effort}`
+            ? `${humanizeAgentName(p.agent)} · ${humanizeEffort(p.effort)}`
+            : `${p.agent} · ${p.effort}`
           : '';
-        const styledTitle = stylePumlLines(title, { bold: true, maxChars: 20 });
+        const styledTitle = stylePumlLines(p.title, { bold: true, maxChars: 20 });
         const styledAgent = agentStr ? stylePumlLines(`[${agentStr}]`, { size: 11, maxChars: 24 }) : '';
         lines.push(
-          `participant "${styledTitle}${styledAgent ? `\\n${styledAgent}` : ''}" as step_${safePumlId(step.id)}`
+          `participant "${styledTitle}${styledAgent ? `\\n${styledAgent}` : ''}" as step_${safePumlId(p.id)}`
         );
       });
 
-      if (usedTerminals.has('END')) {
+      if (ir.terminals.END) {
         lines.push(
           `participant "${stylePumlLines(isEnglish ? 'Complete Workflow' : 'END', { bold: true, maxChars: 20 })}\\n${stylePumlLines('[Terminal]', { size: 11 })}" as term_END`
         );
       }
-      if (usedTerminals.has('HUMAN_ESCALATION')) {
+      if (ir.terminals.HUMAN_ESCALATION) {
         lines.push(
           `participant "${stylePumlLines(isEnglish ? 'Human Escalation' : 'HUMAN_ESCALATION', { bold: true, maxChars: 20 })}\\n${stylePumlLines('[Terminal]', { size: 11 })}" as term_HUMAN`
         );
       }
-      if (usedTerminals.has('ABORT')) {
+      if (ir.terminals.ABORT) {
         lines.push(
           `participant "${stylePumlLines(isEnglish ? 'Abort Workflow' : 'ABORT', { bold: true, maxChars: 20 })}\\n${stylePumlLines('[Terminal]', { size: 11 })}" as term_ABORT`
         );
@@ -12413,185 +12383,68 @@ steps:
         return `step_${safePumlId(gotoId)}`;
       };
 
-      doc.steps.forEach((step, idx) => {
-        if (!step || !step.id) return;
-        const pId = `step_${safePumlId(step.id)}`;
-
-        if (idx === 0 || (step.trigger && step.trigger.type !== 'after_step')) {
-          const trigMsg = formatTriggerDiagramLabel(step.trigger, isEnglish);
-          lines.push(`Initiator -> ${pId} : ${formatPumlSequenceArrow(trigMsg, 22)}`);
+      ir.entries.forEach((entry) => {
+        const pId = `step_${safePumlId(entry.stepId)}`;
+        if (entry.triggerLabel) {
+          lines.push(`Initiator -> ${pId} : ${formatPumlSequenceArrow(entry.triggerLabel, 22)}`);
+        }
+        if (entry.gateSummary) {
+          lines.push(`note over ${pId} : Gate - ${sanitizePumlText(entry.gateSummary)}`);
         }
 
-        const verList = Array.isArray(step.verification) ? step.verification : [];
-        let gateTitle = isEnglish ? 'Outcome' : 'transitions';
-        if (verList.length > 0) {
-          const verSummary = verList
-            .map((v) => {
-              if (isEnglish) {
-                if (v.type === 'human') return 'Human Approval';
-                if (v.type === 'judge') return 'AI Review';
-                return `Shell Command (${v.command || v.rule || humanizeIdentifier(v.id)})`;
-              }
-              return `${v.type}: ${v.command || v.rule || v.id || 'check'}`;
-            })
-            .join(' + ');
-          gateTitle = verSummary;
-          lines.push(`note over ${pId} : Gate - ${sanitizePumlText(verSummary)}`);
-        }
-
-        const passRaw = step.transitions?.on_pass;
-        const allPassEdges = passRaw
-          ? (Array.isArray(passRaw) ? passRaw : [passRaw]).filter((e) => e && (e.goto || (Array.isArray(e.parallel) && e.parallel.length > 0)))
-          : [];
-        const failRaw = step.transitions?.on_fail;
-        const allFailEdges = failRaw ? (Array.isArray(failRaw) ? failRaw.filter((e) => e && e.goto) : [failRaw]) : [];
-
-        const hasIncomingRollback = doc.steps.some((otherStep, oIdx) => {
-          if (oIdx <= idx || !otherStep?.transitions?.on_fail) return false;
-          const fails = Array.isArray(otherStep.transitions.on_fail)
-            ? otherStep.transitions.on_fail
-            : [otherStep.transitions.on_fail];
-          return fails.some((f) => f && f.goto === step.id);
-        });
-
-        let visiblePassEdges = allPassEdges;
-        if (allPassEdges.length > 1 && hasIncomingRollback) {
-          const primaryPass =
-            allPassEdges.find((e) => e.default) ||
-            allPassEdges.find((e) => stepOrderMap.get(e.goto) === idx + 1) ||
-            allPassEdges[0];
-          visiblePassEdges = primaryPass ? [primaryPass] : allPassEdges;
-        }
-
-        const hasDecisionSplit = visiblePassEdges.length + allFailEdges.length > 1;
-
-        if (!hasDecisionSplit) {
-          const singlePass = visiblePassEdges[0];
-          if (singlePass && Array.isArray(singlePass.parallel) && singlePass.parallel.length > 0) {
-            singlePass.parallel.forEach((tId, pIdx) => {
-              const tName = dict.steps.get(tId) || humanizeIdentifier(tId);
-              lines.push(`${pIdx === 0 ? 'par' : 'else'} ${sanitizePumlText(isEnglish ? `Parallel · ${tName}` : `parallel: ${tId}`)}`);
-              lines.push(`  ${pId} -[#3182F6]> ${resolveTarget(tId)} : ${stylePumlLines(isEnglish ? 'Run in parallel' : 'on_pass [parallel]', { bold: true, color: '#1d4ed8', maxChars: 22 })}`);
+        if (!entry.hasDecisionSplit) {
+          const singlePass = entry.passBranches[0];
+          if (singlePass && singlePass.kind === 'parallel') {
+            singlePass.targets.forEach((t, pIdx) => {
+              lines.push(`${pIdx === 0 ? 'par' : 'else'} ${sanitizePumlText(isEnglish ? `Parallel · ${t.name}` : `parallel: ${t.id}`)}`);
+              lines.push(`  ${pId} -[#3182F6]> ${resolveTarget(t.id)} : ${stylePumlLines(isEnglish ? 'Run in parallel' : 'on_pass [parallel]', { bold: true, color: '#1d4ed8', maxChars: 22 })}`);
             });
             lines.push('end');
-          } else if (singlePass && singlePass.goto) {
-            const targetPid = resolveTarget(singlePass.goto);
-            const passText = formatEdgeArrowText(singlePass, 'pass', step, dict, isEnglish, { omitCondition: true });
-            lines.push(`${pId} -[#059669]> ${targetPid} : ${stylePumlLines(passText, { bold: true, color: '#065f46', maxChars: 22 })}`);
+          } else if (singlePass && singlePass.targetId) {
+            lines.push(`${pId} -[#059669]> ${resolveTarget(singlePass.targetId)} : ${stylePumlLines(singlePass.arrowText, { bold: true, color: '#065f46', maxChars: 22 })}`);
           }
-        } else {
-          let branchCount = 0;
+          return;
+        }
 
-          visiblePassEdges.forEach((pEdge) => {
-            if (Array.isArray(pEdge.parallel) && pEdge.parallel.length > 0) {
-              const headerText = isEnglish ? `Pass (${gateTitle}) — Run in parallel` : `on_pass [parallel]`;
-              lines.push(`${branchCount === 0 ? 'alt' : 'else'} ${sanitizePumlText(headerText)}`);
-              branchCount += 1;
-              pEdge.parallel.forEach((tId, pIdx) => {
-                const tName = dict.steps.get(tId) || humanizeIdentifier(tId);
-                lines.push(`  ${pIdx === 0 ? 'par' : 'else'} ${sanitizePumlText(isEnglish ? `Parallel · ${tName}` : `parallel: ${tId}`)}`);
-                lines.push(`    ${pId} -[#3182F6]> ${resolveTarget(tId)} : ${stylePumlLines(isEnglish ? 'Run in parallel' : 'on_pass [parallel]', { bold: true, color: '#1d4ed8', maxChars: 22 })}`);
-              });
-              lines.push('  end');
-              return;
-            }
-            const targetPid = resolveTarget(pEdge.goto);
-            const targetIdx = stepOrderMap.get(pEdge.goto);
-            let skipNote = '';
-            if (isEnglish && typeof targetIdx === 'number' && targetIdx - idx > 1) {
-              const skipped = doc.steps
-                .slice(idx + 1, targetIdx)
-                .map((s) => dict.steps.get(s.id) || humanizeIdentifier(s.id));
-              if (skipped.length > 0) skipNote = `skip ${skipped.join(' & ')}`;
-            }
-
-            const headerText = pEdge.when
-              ? isEnglish
-                ? `Pass - If ${humanizeCondition(pEdge.when)}`
-                : `on_pass [${pEdge.when}]`
-              : isEnglish
-              ? `Pass (${gateTitle})`
-              : `on_pass`;
-
+        let branchCount = 0;
+        entry.passBranches.forEach((pBranch) => {
+          if (pBranch.kind === 'parallel') {
+            const headerText = isEnglish ? `Pass (${pBranch.gateTitle}) — Run in parallel` : 'on_pass [parallel]';
             lines.push(`${branchCount === 0 ? 'alt' : 'else'} ${sanitizePumlText(headerText)}`);
             branchCount += 1;
-
-            const passArrowText = formatEdgeArrowText(pEdge, 'pass', step, dict, isEnglish, {
-              omitCondition: true,
-              skipNote,
+            pBranch.targets.forEach((t, pIdx) => {
+              lines.push(`  ${pIdx === 0 ? 'par' : 'else'} ${sanitizePumlText(isEnglish ? `Parallel · ${t.name}` : `parallel: ${t.id}`)}`);
+              lines.push(`    ${pId} -[#3182F6]> ${resolveTarget(t.id)} : ${stylePumlLines(isEnglish ? 'Run in parallel' : 'on_pass [parallel]', { bold: true, color: '#1d4ed8', maxChars: 22 })}`);
             });
-            lines.push(`  ${pId} -[#059669]> ${targetPid} : ${stylePumlLines(passArrowText, { bold: true, color: '#065f46', maxChars: 22 })}`);
-          });
+            lines.push('  end');
+            return;
+          }
+          lines.push(`${branchCount === 0 ? 'alt' : 'else'} ${sanitizePumlText(pBranch.headerText)}`);
+          branchCount += 1;
+          lines.push(`  ${pId} -[#059669]> ${resolveTarget(pBranch.targetId)} : ${stylePumlLines(pBranch.arrowText, { bold: true, color: '#065f46', maxChars: 22 })}`);
+        });
 
-          allFailEdges.forEach((fEdge) => {
-            const dstPid = resolveTarget(fEdge.goto);
-            const targetStep = stepMap.get(fEdge.goto);
-            const targetIdx = stepOrderMap.get(fEdge.goto);
+        entry.failBranches.forEach((fBranch) => {
+          const dstPid = resolveTarget(fBranch.targetId);
+          lines.push(`${branchCount === 0 ? 'alt' : 'else'} ${sanitizePumlText(fBranch.headerText)}`);
+          branchCount += 1;
+          lines.push(`  ${pId} -[#dc2626,dashed]-> ${dstPid} : ${stylePumlLines(fBranch.arrowText, { bold: true, color: '#991b1b', maxChars: 22 })}`);
 
-            const failHeader = fEdge.when
-              ? isEnglish
-                ? `Fail - If ${humanizeCondition(fEdge.when)}`
-                : `on_fail [${fEdge.when}]`
-              : isEnglish
-              ? `Fail (${gateTitle} Rejected / Failed)`
-              : `on_fail`;
+          if (fBranch.exhausted) {
+            lines.push(`  ${pId} -[#d97706,dashed]-> ${resolveTarget(fBranch.exhausted.targetId)} : ${stylePumlLines(fBranch.exhausted.text, { bold: true, color: '#92400e', maxChars: 22 })}`);
+          }
 
-            lines.push(`${branchCount === 0 ? 'alt' : 'else'} ${sanitizePumlText(failHeader)}`);
-            branchCount += 1;
-
-            const failArrowText = formatEdgeArrowText(fEdge, 'fail', step, dict, isEnglish, {
-              omitCondition: Boolean(fEdge.when),
+          if (fBranch.reeval) {
+            lines.push(`  note over ${dstPid} : ${sanitizePumlText(`Re-evaluate ${fBranch.reeval.targetName}`)}`);
+            fBranch.reeval.branches.forEach((branch, bIdx) => {
+              lines.push(`  ${bIdx === 0 ? 'alt' : 'else'} ${sanitizePumlText(branch.headerText)}`);
+              lines.push(`    ${dstPid} -[#059669]> ${resolveTarget(branch.targetId)} : ${stylePumlLines(branch.arrowText, { bold: true, color: '#065f46', maxChars: 22 })}`);
             });
-            lines.push(`  ${pId} -[#dc2626,dashed]-> ${dstPid} : ${stylePumlLines(failArrowText, { bold: true, color: '#991b1b', maxChars: 22 })}`);
+            lines.push('  end');
+          }
+        });
 
-            if (fEdge.onExhausted && fEdge.onExhausted.goto) {
-              const exPid = resolveTarget(fEdge.onExhausted.goto);
-              const exText = isEnglish ? '⚠ Limit reached' : `⚠ onExhausted (${fEdge.id || 'loop'})`;
-              lines.push(`  ${pId} -[#d97706,dashed]-> ${exPid} : ${stylePumlLines(exText, { bold: true, color: '#92400e', maxChars: 22 })}`);
-            }
-
-            if (
-              targetStep &&
-              typeof targetIdx === 'number' &&
-              targetIdx < idx &&
-              Array.isArray(targetStep.transitions?.on_pass)
-            ) {
-              const targetPassBranches = targetStep.transitions.on_pass;
-              const targetName = dict.steps.get(targetStep.id) || humanizeIdentifier(targetStep.id);
-              lines.push(`  note over ${dstPid} : ${sanitizePumlText(`Re-evaluate ${targetName}`)}`);
-
-              targetPassBranches.forEach((branch, bIdx) => {
-                if (!branch || !branch.goto) return;
-                const branchDestPid = resolveTarget(branch.goto);
-                const branchDestIdx = stepOrderMap.get(branch.goto);
-                let skipNote = '';
-                if (isEnglish && typeof branchDestIdx === 'number' && branchDestIdx - targetIdx > 1) {
-                  const skipped = doc.steps
-                    .slice(targetIdx + 1, branchDestIdx)
-                    .map((s) => dict.steps.get(s.id) || humanizeIdentifier(s.id));
-                  if (skipped.length > 0) skipNote = `skip ${skipped.join(' & ')}`;
-                }
-
-                const condHeader = branch.when
-                  ? isEnglish
-                    ? `If ${humanizeCondition(branch.when)}`
-                    : `when ${branch.when}`
-                  : isEnglish
-                  ? 'Otherwise (code changes needed)'
-                  : 'default';
-                lines.push(`  ${bIdx === 0 ? 'alt' : 'else'} ${sanitizePumlText(condHeader)}`);
-                const subText = formatEdgeArrowText(branch, 'pass', targetStep, dict, isEnglish, {
-                  omitCondition: true,
-                  skipNote,
-                });
-                lines.push(`    ${dstPid} -[#059669]> ${branchDestPid} : ${stylePumlLines(subText, { bold: true, color: '#065f46', maxChars: 22 })}`);
-              });
-              lines.push('  end');
-            }
-          });
-
-          lines.push('end');
-        }
+        lines.push('end');
       });
 
       lines.push('@enduml');
@@ -12742,95 +12595,6 @@ steps:
           }
         }
       });
-
-      const edgeLabels = svg.querySelectorAll('.edgeLabel');
-      const isFlowchart = svg.querySelectorAll('.edgePaths path.flowchart-link').length > 0;
-
-      // In classDiagram, style relation paths directly from their own dashed/solid class & target id (never by fragile index)
-      if (!isFlowchart) {
-        svg.querySelectorAll('path.relation').forEach((pathEl) => {
-          const idStr = pathEl.getAttribute('id') || '';
-          const cls = pathEl.getAttribute('class') || '';
-          const isDashed = cls.includes('dashed') || cls.includes('dotted') || Boolean(pathEl.getAttribute('stroke-dasharray'));
-          const isExhaustTarget = idStr.includes('Term_HUMAN_ESCALATION') || idStr.includes('Term_ABORT');
-          if (isExhaustTarget) {
-            pathEl.setAttribute('stroke', '#d97706');
-            pathEl.style.setProperty('stroke', '#d97706', 'important');
-            pathEl.style.strokeWidth = '2px';
-          } else if (isDashed) {
-            pathEl.setAttribute('stroke', '#dc2626');
-            pathEl.style.setProperty('stroke', '#dc2626', 'important');
-            pathEl.style.strokeWidth = '2.1px';
-          } else {
-            pathEl.setAttribute('stroke', '#059669');
-            pathEl.style.setProperty('stroke', '#059669', 'important');
-            pathEl.style.strokeWidth = '2.1px';
-          }
-        });
-      }
-
-      edgeLabels.forEach((lbl) => {
-        const content = (lbl.textContent || '').trim();
-        if (!content) return;
-        const isLoop = content.includes('↺') || content.includes('Fail') || content.includes('on_fail');
-        const isExhaust = content.includes('⚠') || content.includes('Limit reached') || content.includes('onExhausted');
-        const isSkip = content.includes('skip ');
-        const isPass = !isLoop && !isExhaust && !isSkip && (content.includes('Pass') || content.includes('on_pass'));
-
-        // Prevent Mermaid fixed-width foreignObject from clipping padded badge text
-        const fo = lbl.querySelector('foreignObject');
-        if (fo) {
-          fo.style.overflow = 'visible';
-          const w = parseFloat(fo.getAttribute('width') || '0');
-          if (w > 0) {
-            fo.setAttribute('width', String(Math.ceil(w + 22)));
-            const x = parseFloat(fo.getAttribute('x') || '0');
-            if (!Number.isNaN(x)) fo.setAttribute('x', String(x - 11));
-          }
-        }
-
-        const span = lbl.querySelector('span, div, p, text');
-
-        if (isLoop || isExhaust) {
-          const strokeColor = isLoop ? '#dc2626' : '#d97706';
-          const textColor = isLoop ? '#991b1b' : '#92400e';
-          if (span) {
-            span.style.setProperty('color', textColor, 'important');
-            span.style.setProperty('fill', textColor, 'important');
-            span.style.fontWeight = '700';
-            if (span.style.backgroundColor !== undefined) {
-              span.style.display = 'inline-block';
-              span.style.backgroundColor = '#ffffff';
-              span.style.border = `1.5px solid ${strokeColor}`;
-              span.style.borderRadius = '6px';
-              span.style.padding = '1px 6px';
-            }
-          }
-        } else if (isSkip) {
-          if (span) {
-            span.style.setProperty('color', '#0369a1', 'important');
-            span.style.fontWeight = '700';
-            if (span.style.backgroundColor !== undefined) {
-              span.style.display = 'inline-block';
-              span.style.backgroundColor = '#ffffff';
-              span.style.border = '1.5px solid #0284c7';
-              span.style.borderRadius = '6px';
-              span.style.padding = '1px 6px';
-            }
-          }
-        } else if (isPass) {
-          if (span) {
-            span.style.setProperty('color', '#065f46', 'important');
-            span.style.fontWeight = '700';
-            if (span.style.backgroundColor !== undefined) {
-              span.style.display = 'inline-block';
-              span.style.backgroundColor = '#ffffff';
-              span.style.padding = '1px 5px';
-              span.style.borderRadius = '5px';
-            }
-          }
-        }
-      });
     }
 
     function highlightStep(stepId, scrollToBuilder = false) {
@@ -12845,14 +12609,6 @@ steps:
           }
         } else {
           item.classList.remove('active-step');
-        }
-      });
-
-      el.mermaidStage.querySelectorAll('g.node').forEach((node) => {
-        if (stepId && node.dataset.stepId === stepId) {
-          node.classList.add('highlighted-node');
-        } else {
-          node.classList.remove('highlighted-node');
         }
       });
 
@@ -12918,51 +12674,99 @@ steps:
       el.zoomLevel.textContent = `${Math.round(state.zoom * 100)}%`;
     }
 
+    const PLANTUML_SERVER_STORAGE_KEY = 'awf_plantuml_server';
+    const DEFAULT_PLANTUML_SERVER = 'https://www.plantuml.com/plantuml';
+
+    function getConfiguredPlantUmlServer() {
+      try {
+        const stored = String(localStorage.getItem(PLANTUML_SERVER_STORAGE_KEY) || '').trim();
+        if (stored && /^https?:\/\//i.test(stored)) return stored.replace(/\/+$/, '');
+      } catch (_) {}
+      return DEFAULT_PLANTUML_SERVER;
+    }
+
     let plantumlRenderToken = 0;
-    async function renderPlantUMLDiagram(pumlCode) {
+    function renderPlantUMLDiagram(pumlCode) {
       if (!pumlCode || !el.mermaidStage) return;
 
       plantumlRenderToken += 1;
       const currentToken = plantumlRenderToken;
-
       const encoded = encodePlantUML(pumlCode);
-      if (!encoded) {
-        el.mermaidStage.innerHTML = `<div class="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 font-mono text-xs max-w-2xl">
-          <div class="font-bold mb-1">PlantUML Encoder Unavailable</div>
-          <pre class="mt-2 whitespace-pre-wrap text-[11px] bg-white p-3 rounded border border-amber-200">${escapeHtml(pumlCode)}</pre>
-        </div>`;
-        return;
-      }
+      const savedServer = getConfiguredPlantUmlServer();
 
-      const svgUrl = `https://www.plantuml.com/plantuml/svg/${encoded}`;
-      el.mermaidStage.innerHTML = `<div class="flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium mt-6">
-        <span class="w-2.5 h-2.5 rounded-full bg-sky-500 animate-ping"></span>
-        <span>Rendering PlantUML diagram...</span>
+      el.mermaidStage.innerHTML = `<div class="p-4 sm:p-5 rounded-xl bg-white border border-slate-200 text-slate-800 text-xs max-w-2xl shadow-sm space-y-3">
+        <div class="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <div class="font-bold text-[13px] text-slate-900">PlantUML Source Ready (External Render Opt-In)</div>
+            <div class="text-[11px] text-slate-500 mt-0.5">For workflow privacy, diagrams are not sent to external servers automatically.</div>
+          </div>
+          <button id="btn-puml-copy-source" type="button" class="st-btn st-btn--subtle px-2.5 py-1 text-[11px] font-medium">Copy PlantUML Source</button>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          <input id="puml-server-url-input" type="url" value="${escapeHtml(savedServer)}" placeholder="${escapeHtml(DEFAULT_PLANTUML_SERVER)}" class="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px] text-slate-800 bg-slate-50" />
+          <button id="btn-puml-render-remote" type="button" ${encoded ? '' : 'disabled'} class="st-btn px-3 py-1.5 text-[11px] font-semibold bg-blue-600 text-white rounded-lg disabled:opacity-40">Render Remote SVG</button>
+        </div>
+        <div id="puml-render-status" class="text-[11px] text-amber-700 font-mono ${encoded ? 'hidden' : ''}">${encoded ? '' : 'PlantUML encoder unavailable offline; you can still copy the .puml source below.'}</div>
+        <pre class="whitespace-pre-wrap text-[11px] bg-slate-50 p-3 rounded-lg border border-slate-200 font-mono max-h-96 overflow-auto text-slate-800">${escapeHtml(pumlCode)}</pre>
       </div>`;
 
-      try {
-        const res = await fetch(svgUrl);
-        if (currentToken !== plantumlRenderToken) return;
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const svgText = await res.text();
-        if (!svgText.includes('<svg')) throw new Error('Invalid SVG response');
+      document.getElementById('btn-puml-copy-source')?.addEventListener('click', () => {
+        copyTextToClipboard(pumlCode, 'Copied PlantUML (sequence) .puml code');
+      });
 
-        el.mermaidStage.innerHTML = svgText;
-        const svgEl = el.mermaidStage.querySelector('svg');
-        if (svgEl) {
-          svgEl.style.transformOrigin = 'top center';
-          svgEl.style.transition = 'transform 0.15s ease';
-          svgEl.style.maxWidth = 'none';
-          normalizePlantUMLParticipantBoxes(svgEl);
+      const serverInput = document.getElementById('puml-server-url-input');
+      const statusEl = document.getElementById('puml-render-status');
+      const renderBtn = document.getElementById('btn-puml-render-remote');
+
+      serverInput?.addEventListener('change', () => {
+        const nextUrl = String(serverInput.value || '').trim().replace(/\/+$/, '');
+        if (/^https?:\/\//i.test(nextUrl)) {
+          try { localStorage.setItem(PLANTUML_SERVER_STORAGE_KEY, nextUrl); } catch (_) {}
         }
-        applyZoom();
-      } catch (_) {
-        el.mermaidStage.innerHTML = `<div class="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 font-mono text-xs max-w-2xl">
-          <div class="font-bold mb-1">PlantUML Server Unavailable — Showing Generated .puml Source</div>
-          <div class="text-[11px] mb-2">You can copy or download this standard PlantUML file directly:</div>
-          <pre class="whitespace-pre-wrap text-[11px] bg-white p-3 rounded border border-amber-200">${escapeHtml(pumlCode)}</pre>
-        </div>`;
-      }
+      });
+
+      renderBtn?.addEventListener('click', async () => {
+        if (!encoded) return;
+        const candidateUrl = String(serverInput?.value || getConfiguredPlantUmlServer()).trim().replace(/\/+$/, '');
+        if (!/^https?:\/\//i.test(candidateUrl)) {
+          if (statusEl) {
+            statusEl.textContent = 'PlantUML server URL must start with http:// or https://';
+            statusEl.classList.remove('hidden');
+          }
+          return;
+        }
+        try { localStorage.setItem(PLANTUML_SERVER_STORAGE_KEY, candidateUrl); } catch (_) {}
+
+        renderBtn.disabled = true;
+        renderBtn.textContent = 'Rendering...';
+        if (statusEl) statusEl.classList.add('hidden');
+
+        try {
+          const res = await fetch(`${candidateUrl}/svg/${encoded}`);
+          if (currentToken !== plantumlRenderToken) return;
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const svgText = await res.text();
+          if (!svgText.includes('<svg')) throw new Error('Invalid SVG response');
+
+          el.mermaidStage.innerHTML = svgText;
+          const svgEl = el.mermaidStage.querySelector('svg');
+          if (svgEl) {
+            svgEl.style.transformOrigin = 'top center';
+            svgEl.style.transition = 'transform 0.15s ease';
+            svgEl.style.maxWidth = 'none';
+            normalizePlantUMLParticipantBoxes(svgEl);
+          }
+          applyZoom();
+        } catch (err) {
+          if (currentToken !== plantumlRenderToken) return;
+          renderBtn.disabled = false;
+          renderBtn.textContent = 'Render Remote SVG';
+          if (statusEl) {
+            statusEl.textContent = `Remote render failed (${err?.message || 'network error'}). Showing local .puml source.`;
+            statusEl.classList.remove('hidden');
+          }
+        }
+      });
     }
 
     function normalizePlantUMLParticipantBoxes(svgEl) {
@@ -13048,16 +12852,6 @@ steps:
             messageFontSize: 11.5,
             wrap: true,
           },
-          flowchart: {
-            useMaxWidth: false,
-            htmlLabels: true,
-            curve: 'basis',
-            rankSpacing: 54,
-            nodeSpacing: 44,
-          },
-          class: {
-            useMaxWidth: false,
-          },
         });
 
         mermaidRenderCounter += 1;
@@ -13097,26 +12891,6 @@ steps:
         }
 
         const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
-        el.mermaidStage.querySelectorAll('g.node').forEach((nodeEl) => {
-          const rawId = nodeEl.id || '';
-          const matched = steps.find(
-            (s) =>
-              s &&
-              s.id &&
-              (rawId.includes(`-${s.id}-`) ||
-                rawId.includes(`Step_${s.id}`) ||
-                rawId.endsWith(`-${s.id}`))
-          );
-          if (matched) {
-            nodeEl.dataset.stepId = matched.id;
-            nodeEl.addEventListener('click', () => {
-              state.expandedBuilderSteps.add(matched.id);
-              renderVisualBuilder();
-              highlightStep(matched.id, true);
-            });
-          }
-        });
-
         el.mermaidStage.querySelectorAll('text.actor').forEach((actorTextEl) => {
           const labelTxt = (actorTextEl.textContent || '').trim();
           const matched = steps.find(

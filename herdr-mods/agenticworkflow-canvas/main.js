@@ -19,6 +19,7 @@ import {
   notify,
 } from "herdr";
 import { buildFlowLayout, CARD_W, CARD_H } from "./flow-layout.js";
+import { getHerdrPalette, getFlowToneColors, getFlowPillStyles, getStepStatusStyle } from "./shared-ui.js";
 import { REPO_ROOT, NODE_BIN, SHELL_BIN, SPEC_VERSION } from "./config.js";
 import {
   substituteVars,
@@ -206,7 +207,7 @@ export default class AgenticWorkflowCanvas extends View {
     this.lastCronFireKey = "";
     this.direction = "TD";
     this.viewMode = "flow";
-    this.zoom = 1.0;
+    this.zoom = CANVAS_ZOOM_BOUNDS.defaultZoom;
     this.panX = 0;
     this.panY = 0;
     this.viewW = 760;
@@ -2471,40 +2472,20 @@ export default class AgenticWorkflowCanvas extends View {
     const tabBtnLabel = tabCount > 1 ? `↗ Tabs (${tabCount})` : "↗ Tab";
     const escalationReason = st.stepEscalation?.[step.id] || "";
     const isEscalated = status === "waiting_human" && Boolean(escalationReason);
+    const pal = opts?.pal || getHerdrPalette(t);
 
-    const borderCol =
-      status === "running"
-        ? "#60a5fa"
-        : status === "blocked"
-        ? "#f59e0b"
-        : status === "passed"
-        ? "#34d399"
-        : status === "waiting_human"
-        ? "#fbbf24"
-        : status === "failed"
-        ? "#f87171"
-        : isSelected
-        ? "#3b82f6"
-        : t.border;
-
-    const statusBadge =
-      status === "running"
-        ? { text: "● Running", bg: "#1d4ed833", fg: "#60a5fa" }
-        : status === "blocked"
-        ? { text: "⚠ Input", bg: "#d9770633", fg: "#fbbf24" }
-        : status === "passed"
-        ? { text: "✓ Pass", bg: "#05966933", fg: "#34d399" }
-        : status === "waiting_human"
-        ? isEscalated
-          ? { text: "Escalate?", bg: "#dc262633", fg: "#fca5a5" }
-          : { text: "Approve?", bg: "#d9770633", fg: "#fbbf24" }
-        : status === "failed"
-        ? { text: "✕ Fail", bg: "#dc262633", fg: "#f87171" }
-        : (step.verification || []).some((v) => v.type === "human")
-        ? { text: "Human Gate", bg: t.surface, fg: t.dim }
-        : (step.verification || []).length > 0
-        ? { text: "Gate", bg: t.surface, fg: t.dim }
-        : null;
+    const {
+      borderColor: borderCol,
+      badge: statusBadge,
+      btnBg,
+      btnFg,
+    } = getStepStatusStyle(status, pal, {
+      isSelected,
+      isEscalated,
+      hasHumanGate: (step.verification || []).some((v) => v.type === "human"),
+      hasGate: (step.verification || []).length > 0,
+      isPrimaryBtn,
+    });
 
     const preview = String(step.instructions || "Executes step instructions.").replace(/\s+/g, " ").slice(0, 78);
     const agent = step.uses ? step.uses : step.executor?.agent || "orchestrator";
@@ -2518,21 +2499,21 @@ export default class AgenticWorkflowCanvas extends View {
     if (status === "waiting_human") {
       footer = h_flex().gap(6).w_full()
         .child(
-          div().id(`${idPrefix}approve-${step.id}`).flex_1().h(28).rounded(8).bg("#10b981").text_color("#052e1c")
+          div().id(`${idPrefix}approve-${step.id}`).flex_1().h(28).rounded(8).bg(pal.successSolid).text_color(pal.successDarkText)
             .text_size(11).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "approve", cx))
             .child(isEscalated ? "✓ Continue" : "✓ Approve")
         )
         .child(
-          div().id(`${idPrefix}reject-${step.id}`).flex_1().h(28).rounded(8).bg("#f8717126").border_1().border_color("#f8717166")
-            .text_color("#fca5a5").text_size(11).flex().items_center().justify_center().cursor_pointer()
+          div().id(`${idPrefix}reject-${step.id}`).flex_1().h(28).rounded(8).bg(pal.dangerBgSoft).border_1().border_color(pal.dangerBorder)
+            .text_color(pal.dangerText).text_size(11).flex().items_center().justify_center().cursor_pointer()
             .on_click((_, cx) => this.resolveHuman(step.id, "reject", cx))
             .child(isEscalated ? "✕ Abort" : "✕ Reject")
         )
         .when(Boolean(stepTerm), (el) =>
           el.child(
-            div().id(`${idPrefix}tab-${step.id}`).px(7).h(28).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
-              .text_color("#93c5fd").text_size(10.5).flex().items_center().justify_center().cursor_pointer().flex_none()
+            div().id(`${idPrefix}tab-${step.id}`).px(7).h(28).rounded(8).bg(pal.surfaceAlt).border_1().border_color(pal.border)
+              .text_color(pal.accentText).text_size(10.5).flex().items_center().justify_center().cursor_pointer().flex_none()
               .on_click(() => this.focusStepSession(step.id))
               .child(tabBtnLabel)
           )
@@ -2543,40 +2524,20 @@ export default class AgenticWorkflowCanvas extends View {
       footer = h_flex().gap(6).w_full()
         .child(
           h_flex().id(`${idPrefix}tab-${step.id}`).flex_1().h(30).rounded(8)
-            .bg(status === "blocked" ? "#d9770633" : "#3b82f62e")
-            .text_color(status === "blocked" ? "#fbbf24" : "#93c5fd")
+            .bg(status === "blocked" ? pal.warningBg : pal.accentBg)
+            .text_color(status === "blocked" ? pal.warningText : pal.accentText)
             .text_size(11).gap(5).items_center().justify_center().cursor_pointer()
             .on_click(() => this.focusStepSession(step.id))
             .child(div().frames(["◐", "◓", "◑", "◒"], 120))
             .child(status === "blocked" ? "↗ Input Tab" : tabCount > 1 ? `↗ Tabs (${tabCount})` : "↗ Open Tab")
         )
         .child(
-          div().id(`${idPrefix}done-${step.id}`).px(10).h(30).rounded(8).bg("#05966933").border_1().border_color("#10b98166")
-            .text_color("#34d399").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
+          div().id(`${idPrefix}done-${step.id}`).px(10).h(30).rounded(8).bg(pal.successBg).border_1().border_color(pal.successBorder)
+            .text_color(pal.successText).text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
             .on_click((_, cx) => this.resolveLiveStep(step.id, "passed", cx))
             .child(doneBtnLabel)
         );
     } else {
-      const btnBg =
-        status === "running"
-          ? "#3b82f62e"
-          : status === "passed"
-          ? "#34d39924"
-          : status === "failed"
-          ? "#f8717126"
-          : isPrimaryBtn
-          ? "#f3f4f6"
-          : "#232730";
-      const btnFg =
-        status === "running"
-          ? "#60a5fa"
-          : status === "passed"
-          ? "#34d399"
-          : status === "failed"
-          ? "#fca5a5"
-          : isPrimaryBtn
-          ? "#0e1014"
-          : "#d3d8e2";
       const actionMeta = stepCardRunActionMeta(status);
       const btnLabel = actionMeta.label;
 
@@ -2592,8 +2553,8 @@ export default class AgenticWorkflowCanvas extends View {
         )
         .when(Boolean(stepTerm), (el) =>
           el.child(
-            div().id(`${idPrefix}tab-${step.id}`).px(8).h(30).rounded(8).bg("#1d2027").border_1().border_color("#2d323e")
-              .text_color("#93c5fd").text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
+            div().id(`${idPrefix}tab-${step.id}`).px(8).h(30).rounded(8).bg(pal.surfaceAlt).border_1().border_color(pal.border)
+              .text_color(pal.accentText).text_size(11).flex().items_center().justify_center().cursor_pointer().flex_none()
               .on_click(() => this.focusStepSession(step.id))
               .child(tabBtnLabel)
           )
@@ -2608,7 +2569,7 @@ export default class AgenticWorkflowCanvas extends View {
     const cardBody = v_flex().id(`${idPrefix}card-${step.id}`).w_full()
       .when(!isKanban, (el) => el.h_full().justify_between())
       .when(isKanban, (el) => el.flex_none())
-      .rounded(12).bg("#16181d")
+      .rounded(12).bg(pal.surface)
       .when(status !== "running" && status !== "blocked", (el) => el.border_1().border_color(borderCol).shadow_md())
       .p(10).gap(isKanban ? 6 : 5).cursor_pointer()
       .on_click((_, cx) => {
@@ -2626,14 +2587,14 @@ export default class AgenticWorkflowCanvas extends View {
               .child(
                 h_flex().items_center().gap(5).min_w(0).flex_1()
                   .child(
-                    div().px(5).py(1).rounded(5).bg("#232730").text_size(9.5).text_color("#94a3b8").flex_none()
+                    div().px(5).py(1).rounded(5).bg(pal.surfaceAlt).text_size(9.5).text_color(pal.fgMuted).flex_none()
                       .child(`#${idx + 1}`)
                   )
-                  .child(div().text_size(10).text_color(t.dim).truncate().child(kickerLine))
+                  .child(div().text_size(10).text_color(pal.fgMuted).truncate().child(kickerLine))
                   .when(Boolean(assignee), (r) =>
                     r.child(
-                      div().px(6).py(1).rounded_full().bg("#1d2027").border_1().border_color("#2d323e")
-                        .text_size(9.5).text_color("#cbd5e1").max_w(104).truncate().flex_none()
+                      div().px(6).py(1).rounded_full().bg(pal.surfaceAlt).border_1().border_color(pal.border)
+                        .text_size(9.5).text_color(pal.fgSecondary).max_w(104).truncate().flex_none()
                         .child(`👤 ${assignee}`)
                     )
                   )
@@ -2645,12 +2606,12 @@ export default class AgenticWorkflowCanvas extends View {
                 )
               )
           )
-          .child(div().text_size(12.5).text_color("#f3f4f6").truncate().child(step.name || step.id))
+          .child(div().text_size(12.5).text_color(pal.fg).truncate().child(step.name || step.id))
       )
       .when(!isKanban, (el) =>
         el.child(
           h_flex().items_center().justify_between().gap(6)
-            .child(div().text_size(12.5).text_color("#f3f4f6").truncate().child(step.name || step.id))
+            .child(div().text_size(12.5).text_color(pal.fg).truncate().child(step.name || step.id))
             .when(Boolean(statusBadge), (r) =>
               r.child(
                 div().px(6).py(2).rounded(6).bg(statusBadge.bg).text_color(statusBadge.fg).text_size(9.5).flex_none()
@@ -2662,33 +2623,33 @@ export default class AgenticWorkflowCanvas extends View {
       .when(status === "waiting_human", (el) =>
         el
           .child(
-            div().text_size(10).text_color(isEscalated ? "#fca5a5" : "#fbbf24").truncate().child(humanGateMsg)
+            div().text_size(10).text_color(isEscalated ? pal.dangerText : pal.warningText).truncate().child(humanGateMsg)
           )
           .child(
             step.id === primaryWaitingStepId && this.rejectInput
-              ? div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(2).text_size(10.5)
+              ? div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg(pal.inputBg).border_1().border_color(pal.border).rounded(6).px(6).py(2).text_size(10.5)
                   .child(Input.new(this.rejectInput))
-              : div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg("#111318").border_1().border_color("#2d323e").rounded(6).px(6).py(3).text_size(10).text_color("#64748b").truncate()
+              : div().id(`${idPrefix}reject-inp-${step.id}`).w_full().bg(pal.inputBg).border_1().border_color(pal.border).rounded(6).px(6).py(3).text_size(10).text_color(pal.fgSubtle).truncate()
                   .child("Click card to add reject comment…")
           )
       )
       .when(status !== "waiting_human", (el) =>
         el
-          .child(div().text_size(10.5).text_color("#a1aab8").h(30).overflow_hidden().child(preview))
+          .child(div().text_size(10.5).text_color(pal.fgMuted).h(30).overflow_hidden().child(preview))
           .child(
             h_flex().items_center().justify_between().gap(8).text_size(10)
               .child(
                 h_flex().items_center().gap(5).min_w(0)
-                  .child(div().size(7).rounded_full().bg(agent === "orchestrator" ? "#60a5fa" : "#f59e0b").flex_none())
-                  .child(div().text_color("#c8ced8").truncate().child(agent))
+                  .child(div().size(7).rounded_full().bg(agent === "orchestrator" ? pal.working : pal.warning).flex_none())
+                  .child(div().text_color(pal.fgSecondary).truncate().child(agent))
               )
-              .child(div().text_color("#848c99").truncate().child(model))
+              .child(div().text_color(pal.fgMuted).truncate().child(model))
           )
       )
       .when(isKanban && Boolean(stepMap), (el) =>
         el.child(
-          h_flex().items_center().gap(4).px(6).py(3).rounded(6).bg("#111318").border_1().border_color("#20242e")
-            .child(div().text_size(10).text_color("#848c99").truncate().child(this.formatTransitionHint(step, stepMap)))
+          h_flex().items_center().gap(4).px(6).py(3).rounded(6).bg(pal.inputBg).border_1().border_color(pal.border)
+            .child(div().text_size(10).text_color(pal.fgMuted).truncate().child(this.formatTransitionHint(step, stepMap)))
         )
       )
       .child(footer);
@@ -2699,9 +2660,10 @@ export default class AgenticWorkflowCanvas extends View {
       this.ensureBorderTicker(cx);
       const isBlocked = status === "blocked";
       const beamColor = isBlocked ? RUNNING_BORDER_ANIM.blocked : RUNNING_BORDER_ANIM.accent;
-      const baseBorder = isBlocked ? "#f59e0b44" : "#38bdf844";
-      const cardW = isKanban ? 268 : 256;
-      const cardH = isKanban ? 168 : 176;
+      const baseBorder = isBlocked ? pal.warningSoftBorder : pal.skipBorder;
+      const z = isKanban ? 1 : this.zoom || CANVAS_ZOOM_BOUNDS.defaultZoom;
+      const cardW = isKanban ? 268 : Math.round(CARD_W * z);
+      const cardH = isKanban ? 168 : Math.round(CARD_H * z);
       const beamLen = 76;
       const p = this.borderPhase || 0;
       let beamEl;
@@ -2725,7 +2687,7 @@ export default class AgenticWorkflowCanvas extends View {
         .when(isKanban, (el) => el.flex_none())
         .p(2)
         .rounded(14)
-        .bg(isBlocked ? "#f59e0b14" : "#38bdf814")
+        .bg(isBlocked ? pal.warningSoftBg : pal.skipBgSoft)
         .border_1()
         .border_color(baseBorder)
         .shadow_lg()
@@ -2897,6 +2859,7 @@ export default class AgenticWorkflowCanvas extends View {
 
   render(cx) {
     const t = theme();
+    const pal = getHerdrPalette(t);
     const st = getOrInitSharedState();
     const doc = st.doc || DEFAULT_DEMO_WORKFLOW;
     const steps = doc.steps || [];
@@ -2922,7 +2885,7 @@ export default class AgenticWorkflowCanvas extends View {
       this.centerOnStep(st.selectedStepId);
     }
 
-    return v_flex().id("awf-canvas-root").size_full().bg("#0b0c0f").text_color("#f3f4f6").track_focus(this.handle)
+    return v_flex().id("awf-canvas-root").size_full().bg(pal.bg).text_color(pal.fg).track_focus(this.handle)
       .on_mouse_move((ev, cx) => {
         if (this.dragLogResize) {
           if (ev?.pressed_button && ev.pressed_button !== "left") {
@@ -3078,11 +3041,11 @@ export default class AgenticWorkflowCanvas extends View {
               })
               // Flow Direction (TD / LR) & Kanban View Toggle
               .child(
-                h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
+                h_flex().rounded(7).bg(pal.surfaceAlt).p(2).gap(2).text_size(10.5)
                   .child(
                     div().id("dir-td").px(6).py(2).rounded(5).cursor_pointer()
-                      .bg(this.viewMode === "flow" && this.direction === "TD" ? "#2c313d" : "#00000000")
-                      .text_color(this.viewMode === "flow" && this.direction === "TD" ? "#f3f4f6" : "#848c99")
+                      .bg(this.viewMode === "flow" && this.direction === "TD" ? pal.selectedBg : pal.clearBg)
+                      .text_color(this.viewMode === "flow" && this.direction === "TD" ? pal.fg : pal.fgMuted)
                       .on_click((_, cx) => {
                         if (this.viewMode !== "flow" || this.direction !== "TD") {
                           this.viewMode = "flow";
@@ -3099,8 +3062,8 @@ export default class AgenticWorkflowCanvas extends View {
                   )
                   .child(
                     div().id("dir-lr").px(6).py(2).rounded(5).cursor_pointer()
-                      .bg(this.viewMode === "flow" && this.direction === "LR" ? "#2c313d" : "#00000000")
-                      .text_color(this.viewMode === "flow" && this.direction === "LR" ? "#f3f4f6" : "#848c99")
+                      .bg(this.viewMode === "flow" && this.direction === "LR" ? pal.selectedBg : pal.clearBg)
+                      .text_color(this.viewMode === "flow" && this.direction === "LR" ? pal.fg : pal.fgMuted)
                       .on_click((_, cx) => {
                         if (this.viewMode !== "flow" || this.direction !== "LR") {
                           this.viewMode = "flow";
@@ -3117,8 +3080,8 @@ export default class AgenticWorkflowCanvas extends View {
                   )
                   .child(
                     div().id("view-kanban").px(6).py(2).rounded(5).cursor_pointer()
-                      .bg(this.viewMode === "kanban" ? "#2c313d" : "#00000000")
-                      .text_color(this.viewMode === "kanban" ? "#f3f4f6" : "#848c99")
+                      .bg(this.viewMode === "kanban" ? pal.selectedBg : pal.clearBg)
+                      .text_color(this.viewMode === "kanban" ? pal.fg : pal.fgMuted)
                       .on_click((_, cx) => {
                         if (this.viewMode !== "kanban") {
                           this.viewMode = "kanban";
@@ -3131,10 +3094,10 @@ export default class AgenticWorkflowCanvas extends View {
               )
               .when(this.viewMode === "flow", (el) =>
                 el.child(
-                  h_flex().rounded(7).bg("#1d2027").p(2).gap(1).text_size(10.5).items_center()
+                  h_flex().rounded(7).bg(pal.surfaceAlt).p(2).gap(1).text_size(10.5).items_center()
                     .child(
-                      div().id("awf-zoom-out").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
-                        .hover((s) => s.bg("#2c313d"))
+                      div().id("awf-zoom-out").px(6).py(2).rounded(5).cursor_pointer().text_color(pal.fgSecondary)
+                        .hover((s) => s.bg(pal.selectedBg))
                         .on_click((_, cx) => {
                           this.zoom = Math.max(CANVAS_ZOOM_BOUNDS.min, Math.round(((this.zoom || 1) - CANVAS_ZOOM_BOUNDS.step) * 100) / 100);
                           cx.notify();
@@ -3142,8 +3105,8 @@ export default class AgenticWorkflowCanvas extends View {
                         .child("−")
                     )
                     .child(
-                      div().id("awf-zoom-reset").px(6).py(2).rounded(5).cursor_pointer().text_color("#94a3b8")
-                        .hover((s) => s.bg("#2c313d"))
+                      div().id("awf-zoom-reset").px(6).py(2).rounded(5).cursor_pointer().text_color(pal.fgMuted)
+                        .hover((s) => s.bg(pal.selectedBg))
                         .on_click((_, cx) => {
                           this.zoom = CANVAS_ZOOM_BOUNDS.defaultZoom;
                           cx.notify();
@@ -3151,8 +3114,8 @@ export default class AgenticWorkflowCanvas extends View {
                         .child(`${Math.round((this.zoom || 1) * 100)}%`)
                     )
                     .child(
-                      div().id("awf-zoom-in").px(6).py(2).rounded(5).cursor_pointer().text_color("#cbd5e1")
-                        .hover((s) => s.bg("#2c313d"))
+                      div().id("awf-zoom-in").px(6).py(2).rounded(5).cursor_pointer().text_color(pal.fgSecondary)
+                        .hover((s) => s.bg(pal.selectedBg))
                         .on_click((_, cx) => {
                           this.zoom = Math.min(CANVAS_ZOOM_BOUNDS.max, Math.round(((this.zoom || 1) + CANVAS_ZOOM_BOUNDS.step) * 100) / 100);
                           cx.notify();
@@ -3162,18 +3125,18 @@ export default class AgenticWorkflowCanvas extends View {
                 )
               )
               .child(
-                h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
+                h_flex().rounded(7).bg(pal.surfaceAlt).p(2).gap(2).text_size(10.5)
                   .child(
                     div().id("mode-dry").px(7).py(2).rounded(5).cursor_pointer()
-                      .bg(st.mode === "dry-run" ? "#2c313d" : "#00000000")
-                      .text_color(st.mode === "dry-run" ? "#f3f4f6" : "#848c99")
+                      .bg(st.mode === "dry-run" ? pal.selectedBg : pal.clearBg)
+                      .text_color(st.mode === "dry-run" ? pal.fg : pal.fgMuted)
                       .on_click((_, cx) => { updateSharedState({ mode: "dry-run" }); cx.notify(); })
                       .child("Dry")
                   )
                   .child(
                     div().id("mode-live").px(7).py(2).rounded(5).cursor_pointer()
-                      .bg(st.mode === "live" ? "#2c313d" : "#00000000")
-                      .text_color(st.mode === "live" ? "#f3f4f6" : "#848c99")
+                      .bg(st.mode === "live" ? pal.selectedBg : pal.clearBg)
+                      .text_color(st.mode === "live" ? pal.fg : pal.fgMuted)
                       .on_click((_, cx) => { updateSharedState({ mode: "live" }); cx.notify(); })
                       .child("Live")
                   )
@@ -3408,26 +3371,8 @@ export default class AgenticWorkflowCanvas extends View {
                   const totalW = sc(fl.totalWidth);
                   const totalH = sc(fl.totalHeight);
                   const arrowFont = Math.max(9, Math.round(14 * z));
-                  const TONE_COLOR = {
-                    neutral: "#5b6678",
-                    pass: "#5b6678",
-                    fail: "#f87171",
-                    skip: "#38bdf8",
-                    warn: "#fbbf24",
-                  };
-                  const BADGE_TEXT_COLOR = {
-                    neutral: "#d1d7e2",
-                    pass: "#d1d7e2",
-                    fail: "#fca5a5",
-                    skip: "#7dd3fc",
-                    warn: "#fcd34d",
-                  };
-                  const PILL_STYLES = {
-                    start: { bg: "#1d2027", border: "#3a4150", text: "#f3f4f6" },
-                    end: { bg: "#16181d", border: "#5b6678", text: "#d1d7e2" },
-                    abort: { bg: "#16181d", border: "#f87171", text: "#fca5a5" },
-                    escalation: { bg: "#16181d", border: "#fbbf24", text: "#fcd34d" },
-                  };
+                  const { stroke: TONE_COLOR, badgeText: BADGE_TEXT_COLOR } = getFlowToneColors(pal);
+                  const PILL_STYLES = getFlowPillStyles(pal);
                   const toneStroke = (tone) => TONE_COLOR[tone] || TONE_COLOR.neutral;
                   const toneText = (tone) => BADGE_TEXT_COLOR[tone] || BADGE_TEXT_COLOR.neutral;
                   return div()
@@ -3483,14 +3428,14 @@ export default class AgenticWorkflowCanvas extends View {
                       fl.nodes.flatMap((n, idx) => {
                         const step = stepMap.get(n.id);
                         if (!step) return [];
-                        const { kickerLine, framedCard, assignee } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId);
+                        const { kickerLine, framedCard, assignee } = this.renderCard(step, idx, st, t, cx, primaryWaitingStepId, { pal });
                         return [
                           h_flex().id(`kicker-${n.id}`).absolute().left(sc(n.x) + 2).top(sc(n.y) - Math.max(14, sc(20))).w(sc(n.w) - 4).items_center().justify_between().gap(4)
-                            .child(div().text_size(Math.max(8, Math.round(10 * z))).text_color(t.dim).truncate().child(kickerLine))
+                            .child(div().text_size(Math.max(8, Math.round(10 * z))).text_color(pal.fgMuted).truncate().child(kickerLine))
                             .when(Boolean(assignee), (r) =>
                               r.child(
-                                div().px(6).py(1).rounded_full().bg("#16181d").border_1().border_color("#2d323e")
-                                  .text_size(Math.max(8, Math.round(9.5 * z))).text_color("#cbd5e1").max_w(Math.max(64, sc(104))).truncate().flex_none()
+                                div().px(6).py(1).rounded_full().bg(pal.surface).border_1().border_color(pal.border)
+                                  .text_size(Math.max(8, Math.round(9.5 * z))).text_color(pal.fgSecondary).max_w(Math.max(64, sc(104))).truncate().flex_none()
                                   .child(`👤 ${assignee}`)
                               )
                             ),
@@ -3504,8 +3449,8 @@ export default class AgenticWorkflowCanvas extends View {
                         const sz = Math.max(14, sc(21));
                         const half = Math.round(sz / 2);
                         return div().id(`pt-${i}`).absolute().left(sc(pt.cx) - half).top(sc(pt.cy) - half).size(sz).rounded_full()
-                          .bg("#2a333f").border_1().border_color("#4b5a6e")
-                          .flex().items_center().justify_center().text_size(Math.max(7.5, Math.round(9.5 * z))).text_color("#d8e1ee")
+                          .bg(pal.portBg).border_1().border_color(pal.portBorder)
+                          .flex().items_center().justify_center().text_size(Math.max(7.5, Math.round(9.5 * z))).text_color(pal.portText)
                           .child(pt.glyph);
                       })
                     )
@@ -3514,13 +3459,13 @@ export default class AgenticWorkflowCanvas extends View {
                         const bw = sc(b.w);
                         const bh = Math.max(15, sc(21));
                         return div().id(`bd-${i}`).absolute().left(sc(b.cx) - Math.round(bw / 2)).top(sc(b.cy) - Math.round(bh / 2)).w(bw).h(bh).rounded(6)
-                          .bg("#16181d").border_1().border_color(toneStroke(b.tone))
+                          .bg(pal.surface).border_1().border_color(toneStroke(b.tone))
                           .flex().items_center().justify_center().text_size(Math.max(8, Math.round(10 * z))).text_color(toneText(b.tone)).truncate().px(4)
                           .child(b.text);
                       })
                     );
                 })()
-              : v_flex().w_full().py(48).items_center().justify_center().text_size(12).text_color("#848c99")
+              : v_flex().w_full().py(48).items_center().justify_center().text_size(12).text_color(pal.fgMuted)
                   .child("Rendering workflow graph…")
           )
           // Visible Vertical & Horizontal 2D Scrollbars synced to panX / panY
@@ -3554,7 +3499,7 @@ export default class AgenticWorkflowCanvas extends View {
               .child(
                 v_flex().id("awf-vscroll-bar").absolute().right(4).top(14).bottom(22).w(14).items_center().justify_center()
                   .child(
-                    div().id("awf-vscroll-track").relative().w(8).h(vTrackH).rounded_full().bg("#ffffff18").cursor_pointer()
+                    div().id("awf-vscroll-track").relative().w(8).h(vTrackH).rounded_full().bg(pal.scrollTrack).cursor_pointer()
                       .on_mouse_down("left", (ev, cx) => {
                         const localY = Number(ev?.local_position?.y);
                         if (Number.isFinite(localY)) {
@@ -3574,7 +3519,7 @@ export default class AgenticWorkflowCanvas extends View {
                       })
                       .child(
                         div().absolute().left(0).top(vThumbT).w(8).h(vThumbH).rounded_full()
-                          .bg(isDragY ? "#e2e8f0" : "#94a3b899")
+                          .bg(isDragY ? pal.scrollThumbActive : pal.scrollThumb)
                       )
                   )
               )
@@ -3582,7 +3527,7 @@ export default class AgenticWorkflowCanvas extends View {
               .child(
                 h_flex().id("awf-hscroll-bar").absolute().left(14).right(22).bottom(4).h(14).items_center().justify_center()
                   .child(
-                    div().id("awf-hscroll-track").relative().w(hTrackW).h(8).rounded_full().bg("#ffffff18").cursor_pointer()
+                    div().id("awf-hscroll-track").relative().w(hTrackW).h(8).rounded_full().bg(pal.scrollTrack).cursor_pointer()
                       .on_mouse_down("left", (ev, cx) => {
                         const localX = Number(ev?.local_position?.x);
                         if (Number.isFinite(localX)) {
@@ -3602,7 +3547,7 @@ export default class AgenticWorkflowCanvas extends View {
                       })
                       .child(
                         div().absolute().left(hThumbL).top(0).w(hThumbW).h(8).rounded_full()
-                          .bg(isDragX ? "#e2e8f0" : "#94a3b899")
+                          .bg(isDragX ? pal.scrollThumbActive : pal.scrollThumb)
                       )
                   )
               );
@@ -3614,21 +3559,21 @@ export default class AgenticWorkflowCanvas extends View {
           .map((l) => `\`[${l.ts}]\`${l.stepId ? ` **${l.stepId}**` : ""} ${l.msg}`)
           .join("  \n");
         return el.child(
-          v_flex().h(this.logHeight || 136).bg("#0f1116").border_t_1().border_color(t.border).flex_none()
+          v_flex().h(this.logHeight || 136).bg(pal.surfaceDeep).border_t_1().border_color(pal.border).flex_none()
             // Draggable top resize handle + Clear log button
             .child(
               h_flex().id("awf-log-resize").h(22).w_full().px(10).items_center().justify_between().cursor_ns_resize()
-                .bg(this.dragLogResize ? "#3b82f633" : "#121418")
+                .bg(this.dragLogResize ? pal.accentBg : pal.surfaceBar)
                 .on_mouse_down("left", (ev, cx) => {
                   this.dragLogResize = { startY: Number(ev?.position?.y) || 0, startH: this.logHeight || 136 };
                   cx.notify();
                 })
-                .child(div().text_size(10).text_color("#848c99").child(`Execution Log (${logs.length})`))
-                .child(div().w(36).h(3).rounded_full().bg("#475569"))
+                .child(div().text_size(10).text_color(pal.fgMuted).child(`Execution Log (${logs.length})`))
+                .child(div().w(36).h(3).rounded_full().bg(pal.borderStrong))
                 .child(
-                  div().id("awf-log-clear").px(6).py(1).rounded(4).bg("#1d2027").border_1().border_color("#2d323e")
-                    .text_size(10).text_color("#cbd5e1").cursor_pointer()
-                    .hover((s) => s.bg("#242832"))
+                  div().id("awf-log-clear").px(6).py(1).rounded(4).bg(pal.surfaceAlt).border_1().border_color(pal.border)
+                    .text_size(10).text_color(pal.fgSecondary).cursor_pointer()
+                    .hover((s) => s.bg(pal.hoverBg))
                     .on_click((_, cx) => {
                       updateSharedState({ logs: [] });
                       cx.notify();
@@ -3638,7 +3583,7 @@ export default class AgenticWorkflowCanvas extends View {
             )
             // Selectable & scrollable log text (drag to select + Cmd+C)
             .child(
-              div().flex_1().min_h(0).px(12).py(6).text_size(11).text_color("#cbd5e1")
+              div().flex_1().min_h(0).px(12).py(6).text_size(11).text_color(pal.fgSecondary)
                 .child(TextView.markdown("awf-log-tv", logMd).selectable(true).scrollable(true).raw_html(false).size_full())
             )
         );

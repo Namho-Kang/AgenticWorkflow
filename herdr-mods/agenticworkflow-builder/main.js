@@ -59,6 +59,7 @@ import {
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
 } from "./builder-core.js";
+import { getHerdrPalette } from "./shared-ui.js";
 
 const STATE_KEY = "agenticworkflow.state";
 
@@ -135,6 +136,7 @@ export default class AgenticWorkflowBuilder extends View {
     this.activeEdit = null; // { kind, listKey?, field?, stepId, idx }
     this.pendingDeleteIdx = null;
     this.lastSyncedSelectedStepId = null;
+    this.stepScrollIndexMap = new Map();
     this.builderScroll = ScrollHandle.new();
     this.yamlDirty = false;
     this.yamlError = "";
@@ -845,9 +847,10 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   pill(id, label, active, onClick, accent = false) {
+    const pal = this._pal || getHerdrPalette(theme());
     return div().id(id).px(7).py(3).rounded(6).text_size(10.5).cursor_pointer().flex_none()
-      .bg(active ? (accent ? "#3b82f633" : "#2c313d") : "#1d2027")
-      .text_color(active ? (accent ? "#93c5fd" : "#f3f4f6") : "#848c99")
+      .bg(active ? (accent ? pal.accentBg : pal.selectedBg) : pal.surfaceAlt)
+      .text_color(active ? (accent ? pal.accentText : pal.fg) : pal.fgMuted)
       .hover((s) => s.bg("#242832"))
       .on_click(onClick)
       .child(label);
@@ -915,20 +918,22 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   inlineField(id, kind, stepId, idx, value, placeholder, opts = {}) {
+    const pal = this._pal || getHerdrPalette(theme());
     const isEd =
       this.activeEdit?.kind === kind &&
       this.activeEdit.stepId === stepId &&
       this.activeEdit.idx === idx &&
       (opts.field ? this.activeEdit.field === opts.field : true);
     return isEd
-      ? div().w_full().bg("#1d2027").border_1().border_color("#3b82f6").rounded(6).px(7).py(4).child(Input.new(this.detailInput))
-      : div().id(id).w_full().px(8).py(5).rounded(6).bg("#1d2027").border_1().border_color("#2d323e").text_size(11)
-          .text_color(value ? "#f3f4f6" : "#64748b").cursor_pointer().hover((s) => s.bg("#242832"))
+      ? div().w_full().bg(pal.surfaceAlt).border_1().border_color(pal.accent).rounded(6).px(7).py(4).child(Input.new(this.detailInput))
+      : div().id(id).w_full().px(8).py(5).rounded(6).bg(pal.surfaceAlt).border_1().border_color(pal.border).text_size(11)
+          .text_color(value ? pal.fg : pal.fgSubtle).cursor_pointer().hover((s) => s.bg(pal.hoverBg))
           .on_click((_, cx) => this.startDetailEdit(kind, stepId, idx, value, cx, opts))
           .child(value || placeholder);
   }
 
   renderThreePartFilename(stepId, stepIdx, listKey, itemIdx, item, vars, locked = false) {
+    const pal = this._pal || getHerdrPalette(theme());
     const parts = splitFilenameParts(item.name);
     const editingStem = !locked && this.activeEdit?.kind === "stem" && this.activeEdit.listKey === listKey && this.activeEdit.stepId === stepId && this.activeEdit.idx === itemIdx;
     const editingExt = !locked && this.activeEdit?.kind === "ext" && this.activeEdit.listKey === listKey && this.activeEdit.stepId === stepId && this.activeEdit.idx === itemIdx;
@@ -938,14 +943,14 @@ export default class AgenticWorkflowBuilder extends View {
     return h_flex().gap(5).items_start().w_full()
       .child(
         editingStem
-          ? div().flex_1().min_w(90).bg("#1d2027").border_1().border_color("#3b82f6").rounded(6).px(6).py(3).child(Input.new(this.detailInput))
+          ? div().flex_1().min_w(90).bg(pal.surfaceAlt).border_1().border_color(pal.accent).rounded(6).px(6).py(3).child(Input.new(this.detailInput))
           : div().id(`stem-${listKey}-${stepId}-${itemIdx}`).flex_1().min_w(90).px(7).py(5).rounded(6).text_size(11)
-              .bg(locked ? "#121418" : "#1d2027").border_1().border_color("#2d323e")
-              .text_color(locked ? "#848c99" : parts.stem ? "#f3f4f6" : "#64748b")
-              .when(!locked, (el) => el.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.startDetailEdit("stem", stepId, itemIdx, parts.stem, cx, { listKey })))
+              .bg(locked ? pal.surfaceBar : pal.surfaceAlt).border_1().border_color(pal.border)
+              .text_color(locked ? pal.fgMuted : parts.stem ? pal.fg : pal.fgSubtle)
+              .when(!locked, (el) => el.cursor_pointer().hover((s) => s.bg(pal.hoverBg)).on_click((_, cx) => this.startDetailEdit("stem", stepId, itemIdx, parts.stem, cx, { listKey })))
               .child(parts.stem || "filename…")
       )
-      .child(div().pt(5).text_size(11).text_color("#64748b").flex_none().child("+"))
+      .child(div().pt(5).text_size(11).text_color(pal.fgSubtle).flex_none().child("+"))
       .child(
         this.dropdown(
           `var-${listKey}-${stepId}-${itemIdx}`,
@@ -963,26 +968,30 @@ export default class AgenticWorkflowBuilder extends View {
       )
       .child(
         editingExt
-          ? div().w(68).bg("#1d2027").border_1().border_color("#3b82f6").rounded(6).px(6).py(3).child(Input.new(this.detailInput))
+          ? div().w(68).bg(pal.surfaceAlt).border_1().border_color(pal.accent).rounded(6).px(6).py(3).child(Input.new(this.detailInput))
           : div().id(`ext-${listKey}-${stepId}-${itemIdx}`).w(68).px(7).py(5).rounded(6).text_size(11)
-              .bg(locked ? "#121418" : "#1d2027")
-              .border_1().border_color(missingExt ? "#f87171" : "#2d323e")
-              .text_color(locked ? "#848c99" : parts.ext ? "#93c5fd" : missingExt ? "#fca5a5" : "#64748b")
-              .when(!locked, (el) => el.cursor_pointer().hover((s) => s.bg("#242832")).on_click((_, cx) => this.startDetailEdit("ext", stepId, itemIdx, parts.ext, cx, { listKey })))
+              .bg(locked ? pal.surfaceBar : pal.surfaceAlt)
+              .border_1().border_color(missingExt ? pal.danger : pal.border)
+              .text_color(locked ? pal.fgMuted : parts.ext ? pal.accentText : missingExt ? pal.dangerText : pal.fgSubtle)
+              .when(!locked, (el) => el.cursor_pointer().hover((s) => s.bg(pal.hoverBg)).on_click((_, cx) => this.startDetailEdit("ext", stepId, itemIdx, parts.ext, cx, { listKey })))
               .child(parts.ext || ".ext")
       );
   }
 
   sectionLabel(text) {
-    return div().text_size(11.5).text_color("#f3f4f6").child(text);
+    const pal = this._pal || getHerdrPalette(theme());
+    return div().text_size(11.5).text_color(pal.fg).child(text);
   }
 
   subLabel(text) {
-    return div().text_size(10.5).text_color("#848c99").child(text);
+    const pal = this._pal || getHerdrPalette(theme());
+    return div().text_size(10.5).text_color(pal.fgMuted).child(text);
   }
 
   render(cx) {
     const t = theme();
+    const pal = getHerdrPalette(t);
+    this._pal = pal;
     const st = getState();
     const doc = st.doc || { metadata: { id: "workflow", name: "Workflow" }, orchestration: "orchestrator", workspace: { dir: "", variables: [] }, steps: [] };
     const steps = doc.steps || [];
@@ -1000,7 +1009,8 @@ export default class AgenticWorkflowBuilder extends View {
       this.syncYamlEditorFromDoc(doc);
     }
 
-    // Sync selection from Canvas clicks: auto-expand, focus, AND scroll Builder right to the top of the clicked step!
+    // Sync selection from Canvas clicks: auto-expand, focus, AND scroll Builder right to the top of the clicked step (after tree index calculation)!
+    let pendingScrollStepId = null;
     if (st.selectedStepId && st.focusSource === "canvas" && st.selectedStepId !== this.lastSyncedSelectedStepId) {
       const targetIdx = steps.findIndex((s) => s?.id === st.selectedStepId);
       const targetStep = targetIdx >= 0 ? steps[targetIdx] : null;
@@ -1011,10 +1021,7 @@ export default class AgenticWorkflowBuilder extends View {
         this.openDropdown = null;
         this.stepNameInput.set_value(targetStep.name || targetStep.id);
         this.stepCustomInput.set_value(targetStep.custom_instructions || "");
-        // Direct children of b-steps-scroll: [0]=Settings, [1]=Add First Step, [2 + targetIdx*2]=cardRow of targetStep
-        try {
-          this.builderScroll.scroll_to_item(2 + targetIdx * 2);
-        } catch (_) {}
+        pendingScrollStepId = targetStep.id;
       }
     }
     const activeRuntimeId = st.selectedRuntime || this.runtimeOrder?.[0] || "portable";
@@ -1061,14 +1068,14 @@ export default class AgenticWorkflowBuilder extends View {
       });
     });
 
-    return v_flex().id("awf-builder-root").relative().size_full().bg("#0c0d10").text_color("#f3f4f6").track_focus(this.handle)
+    return v_flex().id("awf-builder-root").relative().size_full().bg(pal.bg).text_color(pal.fg).track_focus(this.handle)
       // Top Toolbar (Left: Builder/YAML, +New, Load Folder, Import, count, Valid | Right: Provider, Collapse all, Save, Canvas)
       .child(
-        h_flex().min_h(42).px(10).py(5).gap(6).items_center().justify_between().flex_wrap().bg("#121418").border_b_1().border_color(t.border).flex_none()
+        h_flex().min_h(42).px(10).py(5).gap(6).items_center().justify_between().flex_wrap().bg(pal.surfaceBar).border_b_1().border_color(pal.border).flex_none()
           .child(
             h_flex().items_center().gap(5).flex_wrap()
               .child(
-                h_flex().rounded(7).bg("#1d2027").p(2).gap(2).text_size(10.5)
+                h_flex().rounded(7).bg(pal.surfaceAlt).p(2).gap(2).text_size(10.5)
                   .child(this.pill("tab-b", "Builder", this.viewTab === "builder", (_, cx) => {
                     if (this.viewTab === "yaml" && this.yamlDirty) {
                       cx.spawn(async (cx) => {
@@ -1094,11 +1101,11 @@ export default class AgenticWorkflowBuilder extends View {
               .child(this.pill("b-new", "+ New", false, (_, cx) => this.newBlankWorkflow(cx)))
               .child(this.pill("b-folder", "Load Folder…", false, (_, cx) => cx.spawn((cx) => this.loadFolder(cx))))
               .child(this.pill("b-import", "Import…", false, (_, cx) => cx.spawn((cx) => this.importYaml(cx))))
-              .child(div().text_size(10.5).text_color("#848c99").child(`${steps.length} steps`))
+              .child(div().text_size(10.5).text_color(pal.fgMuted).child(`${steps.length} steps`))
               .child(
                 div().id("b-val-badge").px(7).py(3).rounded(6).text_size(10.5).cursor_pointer()
-                  .bg(issues.length === 0 ? "#05966926" : "#dc262626")
-                  .text_color(issues.length === 0 ? "#34d399" : "#fca5a5")
+                  .bg(issues.length === 0 ? pal.successBg : pal.dangerBg)
+                  .text_color(issues.length === 0 ? pal.successText : pal.dangerText)
                   .on_click((_, cx) => { this.showDiagnostics = !this.showDiagnostics; cx.notify(); })
                   .child(issues.length === 0 ? "✓ Valid" : `⚠ ${issues.length} issues`)
               )
@@ -1167,19 +1174,19 @@ export default class AgenticWorkflowBuilder extends View {
           const fileOpts = files.map((f) => ({ value: f.path, label: f.name }));
           const pendingSaveDir = doc.workspace?.dir ? `${String(doc.workspace.dir).replace(/\/+$/, "")}/.agenticWorkflows` : "";
 
-          return h_flex().px(10).py(5).gap(6).items_center().justify_between().bg("#0f1116").border_b_1().border_color(t.border).flex_none()
+          return h_flex().px(10).py(5).gap(6).items_center().justify_between().bg(pal.surfaceDeep).border_b_1().border_color(pal.border).flex_none()
             .child(
               h_flex().items_center().gap(5).flex_1().min_w(0)
-                .child(div().text_size(10.5).text_color("#64748b").flex_none().child("📁"))
+                .child(div().text_size(10.5).text_color(pal.fgSubtle).flex_none().child("📁"))
                 .child(
-                  div().text_size(10.5).text_color("#94a3b8").truncate()
+                  div().text_size(10.5).text_color(pal.fgMuted).truncate()
                     .child(curFolder ? `${curFolder}/` : pendingSaveDir ? `${pendingSaveDir}/ (unsaved)` : "Unsaved workflow (Save → .agenticWorkflows/)")
                 )
             )
             .child(
               fileOpts.length > 0
                 ? this.dropdown("b-wf-file", curPath, fileOpts, (val, cx) => cx.spawn((cx) => this.openWorkflowByPath(val, cx, { folder: curFolder, files })), { placeholder: curFileName || "Select workflow…", minW: 190, anchor: "top_right" })
-                : div().px(7).py(3).rounded(6).bg("#16181d").border_1().border_color(t.border).text_size(10.5).text_color(curFileName ? "#f3f4f6" : "#64748b").flex_none()
+                : div().px(7).py(3).rounded(6).bg(pal.surface).border_1().border_color(pal.border).text_size(10.5).text_color(curFileName ? pal.fg : pal.fgSubtle).flex_none()
                     .child(curFileName || `${slugify(doc.metadata?.id || doc.metadata?.name || "workflow").replace(/_/g, "-")}.yaml`)
             );
         })()
@@ -1187,18 +1194,18 @@ export default class AgenticWorkflowBuilder extends View {
       // Diagnostics Drawer
       .when(this.showDiagnostics && issues.length > 0, (el) =>
         el.child(
-          v_flex().px(12).py(8).gap(3).bg("#dc262618").border_b_1().border_color("#f8717144").flex_none()
-            .children(issues.map((msg, i) => div().id(`iss-${i}`).text_size(10.5).text_color("#fca5a5").child(`• ${msg}`)))
+          v_flex().px(12).py(8).gap(3).bg(pal.dangerBgSoft).border_b_1().border_color(pal.dangerBorder).flex_none()
+            .children(issues.map((msg, i) => div().id(`iss-${i}`).text_size(10.5).text_color(pal.dangerText).child(`• ${msg}`)))
         )
       )
       // YAML CODE VIEW (Live Editable Source Editor)
       .when(this.viewTab === "yaml", (el) =>
         el.child(
-          v_flex().id("b-yaml-wrap").flex_1().min_h(0).bg("#0f1116")
+          v_flex().id("b-yaml-wrap").flex_1().min_h(0).bg(pal.surfaceDeep)
             .child(
-              h_flex().px(10).py(6).gap(6).items_center().justify_between().bg("#121418").border_b_1().border_color(t.border).flex_none()
+              h_flex().px(10).py(6).gap(6).items_center().justify_between().bg(pal.surfaceBar).border_b_1().border_color(pal.border).flex_none()
                 .child(
-                  div().text_size(10.5).text_color(this.yamlDirty ? "#fbbf24" : "#848c99")
+                  div().text_size(10.5).text_color(this.yamlDirty ? pal.warningText : pal.fgMuted)
                     .child(this.yamlDirty ? "● Unapplied YAML edits (click Apply, Save, or switch to Builder)" : "Editable YAML — synced with Builder & Canvas")
                 )
                 .child(
@@ -1212,7 +1219,7 @@ export default class AgenticWorkflowBuilder extends View {
             )
             .when(Boolean(this.yamlError), (r) =>
               r.child(
-                div().px(12).py(6).bg("#dc262622").border_b_1().border_color("#f8717155").text_size(11).text_color("#fca5a5").flex_none()
+                div().px(12).py(6).bg(pal.dangerBg).border_b_1().border_color(pal.dangerBorder).text_size(11).text_color(pal.dangerText).flex_none()
                   .child(`YAML Error: ${this.yamlError}`)
               )
             )
@@ -1227,11 +1234,11 @@ export default class AgenticWorkflowBuilder extends View {
           v_flex().id("b-steps-scroll").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.builderScroll).p(12).items_center().gap(0)
             // [0] Workflow Settings Card (centered max-w 500px)
             .child(
-              v_flex().w_full().max_w(500).mb(10).rounded(12).bg("#16181d").border_1().border_color(t.border).p(11).gap(8)
+              v_flex().w_full().max_w(500).mb(10).rounded(12).bg(pal.surface).border_1().border_color(pal.border).p(11).gap(8)
                 .child(
                   h_flex().gap(6).items_center()
-                    .child(div().flex_1().min_w(0).bg("#1d2027").rounded(6).px(6).py(3).child(Input.new(this.wfNameInput)))
-                    .child(div().px(7).py(4).rounded(6).bg("#0f1116").text_size(10.5).text_color("#848c99").child(doc.metadata?.id || "workflow"))
+                    .child(div().flex_1().min_w(0).bg(pal.surfaceAlt).rounded(6).px(6).py(3).child(Input.new(this.wfNameInput)))
+                    .child(div().px(7).py(4).rounded(6).bg(pal.surfaceDeep).text_size(10.5).text_color(pal.fgMuted).child(doc.metadata?.id || "workflow"))
                 )
                 .child(
                   h_flex().items_center().justify_between().gap(6)
@@ -2496,155 +2503,199 @@ export default class AgenticWorkflowBuilder extends View {
                   return stepCard;
                 };
 
-                return renderTree.items.flatMap((item, itemIdx) => {
-                  const nextItem = renderTree.items[itemIdx + 1] || null;
-                  if (item.type === "step") {
-                    const step = steps[item.stepIndex];
-                    if (!step) return [];
-                    const idx = item.stepIndex;
-                    const outRows = [];
+                return (() => {
+                  const nextScrollMap = new Map();
+                  let childIdx = 2;
 
-                    if (item.joinBanner) {
-                      const jb = item.joinBanner;
-                      outRows.push(
-                        h_flex().id(`b-join-${step.id}`).w_full().max_w(500).items_center().gap(8).pt(8).pb(4)
-                          .child(div().flex_1().h(1).bg("#242832"))
-                          .child(div().text_size(11).text_color("#94a3b8").child(`Join (${jb.joinMode}) · ${jb.fromStepNames.join(", ")}`))
-                          .child(div().flex_1().h(1).bg("#242832"))
-                      );
+                  const stepRows = renderTree.items.flatMap((item, itemIdx) => {
+                    const nextItem = renderTree.items[itemIdx + 1] || null;
+                    if (item.type === "step") {
+                      const step = steps[item.stepIndex];
+                      if (!step) return [];
+                      const idx = item.stepIndex;
+                      const outRows = [];
+
+                      if (item.joinBanner) {
+                        const jb = item.joinBanner;
+                        outRows.push(
+                          h_flex().id(`b-join-${step.id}`).w_full().max_w(500).items_center().gap(8).pt(8).pb(4)
+                            .child(div().flex_1().h(1).bg(pal.hoverBg))
+                            .child(div().text_size(11).text_color(pal.fgMuted).child(`Join (${jb.joinMode}) · ${jb.fromStepNames.join(", ")}`))
+                            .child(div().flex_1().h(1).bg(pal.hoverBg))
+                        );
+                        childIdx += 1;
+                      }
+
+                      nextScrollMap.set(step.id, childIdx);
+                      const stepCard = buildStepCard(step, idx, { compact: false });
+                      const cardRow = h_flex().id(`b-row-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
+                        .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`c-${idx}`, idx, false)))
+                        .child(stepCard)
+                        .when(gutterW > 0, (r) => r.child(renderGutter(`c-${idx}`, idx, false)));
+                      outRows.push(cardRow);
+                      childIdx += 1;
+
+                      const nextIsForkFromHere = nextItem && nextItem.type === "fork" && nextItem.sourceStepId === step.id;
+                      if (nextIsForkFromHere) {
+                        outRows.push(
+                          h_flex().id(`b-fstem-${step.id}`).w_full().max_w(500).justify_center().py(1)
+                            .child(div().w(1).h(12).bg(pal.hoverBg))
+                        );
+                        childIdx += 1;
+                      } else {
+                        const nextStep = nextItem && nextItem.type === "step" ? steps[nextItem.stepIndex] : null;
+                        const curPassEdges = getEdges(step.transitions?.on_pass);
+                        const linksDirectlyToNext = Boolean(nextStep && curPassEdges.some((e) => e && e.goto === nextStep.id));
+                        const nextLabel = itemIdx < renderTree.items.length - 1 ? (linksDirectlyToNext ? "+ Insert Step" : "+ Add Step") : "+ Add Next Step";
+                        const betweenInner = h_flex().id(`b-conn-${step.id}`).w_full().max_w(500).items_center().gap(8).py(5)
+                          .child(div().flex_1().h(1).bg(pal.hoverBg))
+                          .child(this.pill(`ins-mid-${idx}`, nextLabel, false, (_, cx) => this.insertStepAt(idx + 1, cx)))
+                          .child(div().flex_1().h(1).bg(pal.hoverBg));
+                        const betweenRow = h_flex().id(`b-brow-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
+                          .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`b-${idx}`, idx, true)))
+                          .child(betweenInner)
+                          .when(gutterW > 0, (r) => r.child(renderGutter(`b-${idx}`, idx, true)));
+                        outRows.push(betweenRow);
+                        childIdx += 1;
+                      }
+                      return outRows;
                     }
 
-                    const stepCard = buildStepCard(step, idx, { compact: false });
-                    const cardRow = h_flex().id(`b-row-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
-                      .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`c-${idx}`, idx, false)))
-                      .child(stepCard)
-                      .when(gutterW > 0, (r) => r.child(renderGutter(`c-${idx}`, idx, false)));
-                    outRows.push(cardRow);
-
-                    const nextIsForkFromHere = nextItem && nextItem.type === "fork" && nextItem.sourceStepId === step.id;
-                    if (nextIsForkFromHere) {
-                      outRows.push(
-                        h_flex().id(`b-fstem-${step.id}`).w_full().max_w(500).justify_center().py(1)
-                          .child(div().w(1).h(12).bg("#242832"))
-                      );
-                    } else {
-                      const nextStep = nextItem && nextItem.type === "step" ? steps[nextItem.stepIndex] : null;
-                      const curPassEdges = getEdges(step.transitions?.on_pass);
-                      const linksDirectlyToNext = Boolean(nextStep && curPassEdges.some((e) => e && e.goto === nextStep.id));
-                      const nextLabel = itemIdx < renderTree.items.length - 1 ? (linksDirectlyToNext ? "+ Insert Step" : "+ Add Step") : "+ Add Next Step";
-                      const betweenInner = h_flex().id(`b-conn-${step.id}`).w_full().max_w(500).items_center().gap(8).py(5)
-                        .child(div().flex_1().h(1).bg("#242832"))
-                        .child(this.pill(`ins-mid-${idx}`, nextLabel, false, (_, cx) => this.insertStepAt(idx + 1, cx)))
-                        .child(div().flex_1().h(1).bg("#242832"));
-                      const betweenRow = h_flex().id(`b-brow-${step.id}`).w_full().max_w(500 + leftGutterW + gutterW).items_stretch().justify_center()
-                        .when(leftGutterW > 0, (r) => r.child(renderLeftSkipGutter(`b-${idx}`, idx, true)))
-                        .child(betweenInner)
-                        .when(gutterW > 0, (r) => r.child(renderGutter(`b-${idx}`, idx, true)));
-                      outRows.push(betweenRow);
-                    }
-                    return outRows;
-                  }
-
-                  // Fork Card + per-Branch Cards with uniform tinted 1px border & soft tint from core/builder-core.js
-                  const rawFilter = this.forkFilter[item.id];
-                  const activeFilter =
-                    typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
-                      ? rawFilter
-                      : "all";
-                  const visibleBranches =
-                    activeFilter === "all" ? item.branches : [item.branches[activeFilter]].filter(Boolean);
-
-                  const renderBranchSection = (br) => {
-                    const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
-                    const branchCards = [];
-                    if (br.isDirectBypass) {
-                      branchCards.push(
-                        v_flex().id(`b-byp-${item.id}-${br.index}`).py(6).gap(2)
-                          .child(div().text_size(11.5).text_color("#cbd5e1").child(`Direct to ${br.exitTargetName}`))
-                          .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color("#848c99").child(`when: ${br.condition}`)))
-                      );
-                    } else {
-                      br.stepIndices.forEach((sIdx, pos) => {
-                        const s = steps[sIdx];
-                        if (!s) return;
-                        branchCards.push(buildStepCard(s, sIdx, { compact: false }));
-                        if (pos < br.stepIndices.length - 1) {
-                          branchCards.push(
-                            h_flex().id(`b-bins-${item.id}-${br.index}-${pos}`).w_full().items_center().gap(6).py(4)
-                              .child(div().flex_1().h(1).bg("#242832"))
-                              .child(this.pill(`ins-br-${sIdx}`, "+ Insert Step", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
-                              .child(div().flex_1().h(1).bg("#242832"))
-                          );
-                        } else {
-                          branchCards.push(
-                            h_flex().id(`b-badd-${item.id}-${br.index}`).w_full().items_center().gap(6).py(4)
-                              .child(div().flex_1().h(1).bg("#242832"))
-                              .child(this.pill(`ins-brend-${sIdx}`, "+ Add Step to Branch", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
-                              .child(div().flex_1().h(1).bg("#242832"))
-                          );
+                    // Auto-expand fork filter tab to All when a hidden-tab branch step is clicked in Canvas
+                    if (pendingScrollStepId && Array.isArray(item.branches)) {
+                      const curRaw = this.forkFilter[item.id];
+                      const curActive = typeof curRaw === "number" && curRaw >= 0 && curRaw < item.branches.length ? curRaw : "all";
+                      if (curActive !== "all") {
+                        const curBranch = item.branches[curActive];
+                        const inShown = curBranch && Array.isArray(curBranch.stepIds) && curBranch.stepIds.includes(pendingScrollStepId);
+                        const inAny = item.branches.some((br) => Array.isArray(br?.stepIds) && br.stepIds.includes(pendingScrollStepId));
+                        if (inAny && !inShown) {
+                          this.forkFilter[item.id] = "all";
                         }
+                      }
+                    }
+
+                    if (Array.isArray(item.branches)) {
+                      item.branches.forEach((br) => {
+                        (br?.stepIds || []).forEach((sid) => {
+                          if (sid) nextScrollMap.set(sid, childIdx);
+                        });
                       });
                     }
 
-                    return v_flex().id(`b-br-${item.id}-${br.index}`).w_full().rounded(10).bg(tone.bgHex).border_1().border_color(tone.borderHex).p(9).gap(7)
-                      .child(
-                        h_flex().items_center().justify_between().gap(6).px(2)
-                          .child(
-                            h_flex().items_center().gap(6).min_w(0).flex_1()
-                              .child(div().size(6).rounded_full().bg(tone.dot).flex_none())
-                              .child(div().text_size(11).text_color("#848c99").flex_none().child(`Branch ${br.index + 1} ·`))
-                              .child(div().text_size(11.5).text_color("#e5e7eb").truncate().child(br.label))
-                          )
-                          .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color("#848c99").truncate().child(br.condition)))
-                      )
-                      .child(v_flex().w_full().gap(4).children(branchCards))
-                      .child(
-                        h_flex().justify_end().px(2)
-                          .child(
-                            div().text_size(10.5).text_color("#848c99")
-                              .child(item.joinStepId ? `→ ${item.joinStepName || item.joinStepId}` : `→ ${br.exitTargetName || "END"}`)
-                          )
-                      );
-                  };
+                    // Fork Card + per-Branch Cards with uniform tinted 1px border & soft tint from core/builder-core.js
+                    const rawFilter = this.forkFilter[item.id];
+                    const activeFilter =
+                      typeof rawFilter === "number" && rawFilter >= 0 && rawFilter < item.branches.length
+                        ? rawFilter
+                        : "all";
+                    const visibleBranches =
+                      activeFilter === "all" ? item.branches : [item.branches[activeFilter]].filter(Boolean);
 
-                  const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(524).rounded(12).bg("#0f1117").border_1().border_color(t.border).p(11).gap(10).my(4)
-                    .child(
-                      v_flex().gap(7)
+                    const renderBranchSection = (br) => {
+                      const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
+                      const branchCards = [];
+                      if (br.isDirectBypass) {
+                        branchCards.push(
+                          v_flex().id(`b-byp-${item.id}-${br.index}`).py(6).gap(2)
+                            .child(div().text_size(11.5).text_color(pal.fgSecondary).child(`Direct to ${br.exitTargetName}`))
+                            .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color(pal.fgMuted).child(`when: ${br.condition}`)))
+                        );
+                      } else {
+                        br.stepIndices.forEach((sIdx, pos) => {
+                          const s = steps[sIdx];
+                          if (!s) return;
+                          branchCards.push(buildStepCard(s, sIdx, { compact: false }));
+                          if (pos < br.stepIndices.length - 1) {
+                            branchCards.push(
+                              h_flex().id(`b-bins-${item.id}-${br.index}-${pos}`).w_full().items_center().gap(6).py(4)
+                                .child(div().flex_1().h(1).bg(pal.hoverBg))
+                                .child(this.pill(`ins-br-${sIdx}`, "+ Insert Step", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
+                                .child(div().flex_1().h(1).bg(pal.hoverBg))
+                            );
+                          } else {
+                            branchCards.push(
+                              h_flex().id(`b-badd-${item.id}-${br.index}`).w_full().items_center().gap(6).py(4)
+                                .child(div().flex_1().h(1).bg(pal.hoverBg))
+                                .child(this.pill(`ins-brend-${sIdx}`, "+ Add Step to Branch", false, (_, cx) => this.insertStepAt(sIdx + 1, cx)))
+                                .child(div().flex_1().h(1).bg(pal.hoverBg))
+                            );
+                          }
+                        });
+                      }
+
+                      return v_flex().id(`b-br-${item.id}-${br.index}`).w_full().rounded(10).bg(tone.bgHex).border_1().border_color(tone.borderHex).p(9).gap(7)
                         .child(
-                          div().px(2).text_size(11.5).text_color("#94a3b8")
-                            .child(`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`)
-                        )
-                        .child(
-                          h_flex().w_full().items_center().gap(5).flex_wrap()
+                          h_flex().items_center().justify_between().gap(6).px(2)
                             .child(
-                              this.pill(`ftab-${item.id}-all`, `All (${item.totalStepCount})`, activeFilter === "all", (_, cx) => {
-                                this.forkFilter[item.id] = "all";
-                                cx.notify();
-                              }, true)
+                              h_flex().items_center().gap(6).min_w(0).flex_1()
+                                .child(div().size(6).rounded_full().bg(tone.dot).flex_none())
+                                .child(div().text_size(11).text_color(pal.fgMuted).flex_none().child(`Branch ${br.index + 1} ·`))
+                                .child(div().text_size(11.5).text_color(pal.fg).truncate().child(br.label))
                             )
-                            .children(
-                              item.branches.map((br) => {
-                                const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
-                                const isSelTab = activeFilter === br.index;
-                                return h_flex().id(`ftab-${item.id}-${br.index}`).items_center().gap(5).px(8).py(3).rounded(6).cursor_pointer()
-                                  .bg(isSelTab ? "#1d222c" : "#14171e")
-                                  .border_1().border_color(isSelTab ? "#475569" : t.border)
-                                  .on_click((_, cx) => {
-                                    this.forkFilter[item.id] = br.index;
-                                    cx.notify();
-                                  })
-                                  .child(div().size(6).rounded_full().bg(tone.dot))
-                                  .child(div().text_size(10.5).text_color(isSelTab ? "#f3f4f6" : "#94a3b8").child(`${br.label} (${br.stepIds.length})`));
-                              })
-                            )
+                            .when(Boolean(br.condition), (el) => el.child(div().text_size(10.5).text_color(pal.fgMuted).truncate().child(br.condition)))
                         )
-                    )
-                    .child(
-                      v_flex().id(`b-frows-${item.id}`).w_full().gap(10).children(visibleBranches.map(renderBranchSection))
-                    );
+                        .child(v_flex().w_full().gap(4).children(branchCards))
+                        .child(
+                          h_flex().justify_end().px(2)
+                            .child(
+                              div().text_size(10.5).text_color(pal.fgMuted)
+                                .child(item.joinStepId ? `→ ${item.joinStepName || item.joinStepId}` : `→ ${br.exitTargetName || "END"}`)
+                            )
+                        );
+                    };
 
-                  return [forkBox];
-                });
+                    const forkBox = v_flex().id(`b-fork-${item.id}`).w_full().max_w(524).rounded(12).bg(pal.surfaceDeep).border_1().border_color(pal.border).p(11).gap(10).my(4)
+                      .child(
+                        v_flex().gap(7)
+                          .child(
+                            div().px(2).text_size(11.5).text_color(pal.fgMuted)
+                              .child(`${item.kind === "parallel" ? "Parallel" : "Conditional"} from ${item.sourceStepName} · ${item.branches.length} branches`)
+                          )
+                          .child(
+                            h_flex().w_full().items_center().gap(5).flex_wrap()
+                              .child(
+                                this.pill(`ftab-${item.id}-all`, `All (${item.totalStepCount})`, activeFilter === "all", (_, cx) => {
+                                  this.forkFilter[item.id] = "all";
+                                  cx.notify();
+                                }, true)
+                              )
+                              .children(
+                                item.branches.map((br) => {
+                                  const tone = BRANCH_TONES[br.index % BRANCH_TONES.length];
+                                  const isSelTab = activeFilter === br.index;
+                                  return h_flex().id(`ftab-${item.id}-${br.index}`).items_center().gap(5).px(8).py(3).rounded(6).cursor_pointer()
+                                    .bg(isSelTab ? pal.selectedBg : pal.surfaceAlt)
+                                    .border_1().border_color(isSelTab ? pal.borderStrong : pal.border)
+                                    .on_click((_, cx) => {
+                                      this.forkFilter[item.id] = br.index;
+                                      cx.notify();
+                                    })
+                                    .child(div().size(6).rounded_full().bg(tone.dot))
+                                    .child(div().text_size(10.5).text_color(isSelTab ? pal.fg : pal.fgMuted).child(`${br.label} (${br.stepIds.length})`));
+                                })
+                              )
+                          )
+                      )
+                      .child(
+                        v_flex().id(`b-frows-${item.id}`).w_full().gap(10).children(visibleBranches.map(renderBranchSection))
+                      );
+
+                    childIdx += 1;
+                    return [forkBox];
+                  });
+
+                  this.stepScrollIndexMap = nextScrollMap;
+                  if (pendingScrollStepId) {
+                    const scrollTarget = this.stepScrollIndexMap.get(pendingScrollStepId);
+                    if (typeof scrollTarget === "number") {
+                      try {
+                        this.builderScroll.scroll_to_item(scrollTarget);
+                      } catch (_) {}
+                    }
+                  }
+                  return stepRows;
+                })();
               })()
             )
         )
@@ -2655,16 +2706,16 @@ export default class AgenticWorkflowBuilder extends View {
         const delStep = steps[delIdx];
         const delLabel = delStep?.name || delStep?.id || `Step ${delIdx + 1}`;
         return el.child(
-          div().id("b-del-backdrop").absolute().inset_0().bg("#00000088").flex().items_center().justify_center().p(16)
+          div().id("b-del-backdrop").absolute().inset_0().bg(pal.backdrop).flex().items_center().justify_center().p(16)
             .child(
-              v_flex().id("b-del-modal").w(360).rounded(12).bg("#16181d").border_1().border_color("#f8717166").p(16).gap(12).shadow_lg()
-                .child(div().text_size(13).text_color("#f3f4f6").child(`Delete "${delLabel}" (${delStep?.id})?`))
-                    .child(div().text_size(11.5).text_color("#94a3b8").child("Connected transitions and retry loops will be updated."))
+              v_flex().id("b-del-modal").w(360).rounded(12).bg(pal.surface).border_1().border_color(pal.dangerBorder).p(16).gap(12).shadow_lg()
+                .child(div().text_size(13).text_color(pal.fg).child(`Delete "${delLabel}" (${delStep?.id})?`))
+                    .child(div().text_size(11.5).text_color(pal.fgMuted).child("Connected transitions and retry loops will be updated."))
                     .child(
                       h_flex().justify_end().gap(8).pt(4)
                         .child(
-                          div().id("b-del-cancel").px(12).py(6).rounded(7).bg("#1d2027").border_1().border_color(t.border).text_size(11).text_color("#d1d5db").cursor_pointer()
-                            .hover((s) => s.bg("#242832"))
+                          div().id("b-del-cancel").px(12).py(6).rounded(7).bg(pal.surfaceAlt).border_1().border_color(pal.border).text_size(11).text_color(pal.fgSecondary).cursor_pointer()
+                            .hover((s) => s.bg(pal.hoverBg))
                             .on_click((_, cx) => {
                               this.pendingDeleteIdx = null;
                               cx.notify();
@@ -2672,8 +2723,8 @@ export default class AgenticWorkflowBuilder extends View {
                             .child("Cancel")
                         )
                         .child(
-                          div().id("b-del-confirm").px(12).py(6).rounded(7).bg("#dc2626").text_size(11).text_color("#ffffff").cursor_pointer()
-                            .hover((s) => s.bg("#ef4444"))
+                          div().id("b-del-confirm").px(12).py(6).rounded(7).bg(pal.dangerSolid).text_size(11).text_color("#ffffff").cursor_pointer()
+                            .hover((s) => s.bg(pal.dangerHover))
                             .on_click((_, cx) => {
                               this.pendingDeleteIdx = null;
                               this.deleteStep(delIdx, cx);
@@ -2694,14 +2745,14 @@ export default class AgenticWorkflowBuilder extends View {
                 ? compileWorkflowToOpenUI(doc)
                 : buildRuntimeInstallSummary(doc, activeRuntimeId);
             return el.child(
-              div().id("b-exp-backdrop").absolute().inset_0().bg("#00000088").flex().items_center().justify_center().p(16)
+              div().id("b-exp-backdrop").absolute().inset_0().bg(pal.backdrop).flex().items_center().justify_center().p(16)
                 .child(
-                  v_flex().id("b-exp-modal").w(540).max_h(520).rounded(12).bg("#16181d").border_1().border_color(t.border).p(16).gap(10).shadow_lg()
+                  v_flex().id("b-exp-modal").w(540).max_h(520).rounded(12).bg(pal.surface).border_1().border_color(pal.border).p(16).gap(10).shadow_lg()
                     .child(
                       h_flex().justify_between().items_center()
-                        .child(div().text_size(13).text_color("#f3f4f6").child("Export Workflow"))
+                        .child(div().text_size(13).text_color(pal.fg).child("Export Workflow"))
                         .child(
-                          div().id("b-exp-close").px(8).py(3).rounded(6).bg("#1d2027").text_size(11).text_color("#94a3b8").cursor_pointer()
+                          div().id("b-exp-close").px(8).py(3).rounded(6).bg(pal.surfaceAlt).text_size(11).text_color(pal.fgMuted).cursor_pointer()
                             .on_click((_, cx) => {
                               this.exportModalOpen = false;
                               cx.notify();
@@ -2716,20 +2767,20 @@ export default class AgenticWorkflowBuilder extends View {
                         .child(this.pill("b-exp-openui", "OpenUI", tab === "openui", (_, cx) => { this.exportTab = "openui"; cx.notify(); }, true))
                     )
                     .child(
-                      div().id("b-exp-scroll").flex_1().min_h(220).max_h(340).rounded(8).bg("#0f1116").border_1().border_color(t.border).p(10).overflow_y_scroll()
-                        .child(div().text_size(10.5).text_color("#cbd5e1").child(exportContent))
+                      div().id("b-exp-scroll").flex_1().min_h(220).max_h(340).rounded(8).bg(pal.surfaceDeep).border_1().border_color(pal.border).p(10).overflow_y_scroll()
+                        .child(div().text_size(10.5).text_color(pal.fgSecondary).child(exportContent))
                     )
                     .child(
                       h_flex().justify_end().gap(8)
                         .when(tab === "runtime", (r) =>
                           r.child(
-                            div().id("b-exp-install").px(12).py(6).rounded(7).bg("#10b981").text_size(11).text_color("#ffffff").cursor_pointer()
+                            div().id("b-exp-install").px(12).py(6).rounded(7).bg(pal.successSolid).text_size(11).text_color(pal.successDarkText).cursor_pointer()
                               .on_click((_, cx) => cx.spawn((cx) => this.installToProject(doc, activeRuntimeId, cx)))
                               .child("Install to Project")
                           )
                         )
                         .child(
-                          div().id("b-exp-save").px(12).py(6).rounded(7).bg("#3b82f6").text_size(11).text_color("#ffffff").cursor_pointer()
+                          div().id("b-exp-save").px(12).py(6).rounded(7).bg(pal.accent).text_size(11).text_color("#ffffff").cursor_pointer()
                             .on_click((_, cx) => cx.spawn((cx) => this.exportToFile(doc, activeRuntimeId, cx)))
                             .child("Save to File…")
                         )

@@ -21,6 +21,16 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SPEC_VERSION } from './spec-version.mjs';
+import { findBinary, isMainModule } from './env-utils.mjs';
+import {
+  dedupeStringList as uniqueStrings,
+  parseKiroListModelsOutput,
+  parseFrontmatter,
+  parseAgentFileMeta,
+  parseWorkspaceListFile,
+} from '../core/env-parsers.js';
+
+export { parseKiroListModelsOutput };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,18 +79,6 @@ Options:
 `);
 }
 
-function uniqueStrings(list) {
-  const seen = new Set();
-  const out = [];
-  for (const item of list || []) {
-    const v = String(item ?? '').trim();
-    if (!v || seen.has(v)) continue;
-    seen.add(v);
-    out.push(v);
-  }
-  return out;
-}
-
 function readJsonSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -106,79 +104,6 @@ function listDirSafe(dirPath) {
   } catch {
     return [];
   }
-}
-
-function findBinary(candidates) {
-  const home = os.homedir();
-  const extraDirs =
-    process.platform === 'win32'
-      ? [
-          path.join(home, '.local', 'bin'),
-          path.join(home, '.kiro', 'bin'),
-          path.join(home, '.cargo', 'bin'),
-        ]
-      : [
-          path.join(home, '.local/agy/bin'),
-          path.join(home, '.local/bin'),
-          path.join(home, '.kiro/bin'),
-          '/Applications/Kiro.app/Contents/Resources/app/bin',
-          '/opt/homebrew/bin',
-          '/usr/local/bin',
-          path.join(home, '.npm-global/bin'),
-          path.join(home, '.volta/bin'),
-          path.join(home, '.bun/bin'),
-          path.join(home, '.cargo/bin'),
-          path.join(home, 'Library/pnpm'),
-        ];
-  const pathDirs = uniqueStrings([...(process.env.PATH || '').split(path.delimiter), ...extraDirs]);
-
-  // 1. Direct PATH + well-known user bin dirs scan
-  for (const bin of candidates) {
-    for (const dir of pathDirs) {
-      if (!dir) continue;
-      const full = path.join(dir, bin);
-      try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-          return { name: bin, path: full };
-        }
-      } catch {
-        // ignore
-      }
-      if (process.platform === 'win32') {
-        for (const ext of ['.exe', '.cmd', '.bat']) {
-          const fullExt = full + ext;
-          try {
-            if (fs.existsSync(fullExt) && fs.statSync(fullExt).isFile()) {
-              return { name: bin, path: fullExt };
-            }
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
-  }
-
-  // 2. Login shell fallback (`zsh -lc "command -v <bin>"`) for GUI-launched processes with minimal PATH
-  if (process.platform !== 'win32') {
-    const shell = process.env.SHELL || '/bin/sh';
-    for (const bin of candidates) {
-      try {
-        const resolved = execFileSync(shell, ['-lc', `command -v ${bin}`], {
-          encoding: 'utf8',
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-        if (resolved && resolved.startsWith('/') && fs.existsSync(resolved)) {
-          return { name: bin, path: resolved };
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  return null;
 }
 
 function probeVersion(binPath) {
@@ -462,95 +387,6 @@ function probeAgyLive(binPath) {
   };
 }
 
-export function parseKiroListModelsOutput(rawOutput) {
-  const models = [];
-  let defaultModel = null;
-  if (!rawOutput || typeof rawOutput !== 'string') return { models: [], defaultModel: null };
-
-  const clean = rawOutput.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '\n').trim();
-  if (!clean) return { models: [], defaultModel: null };
-
-  // 1. Try structured JSON output (`kiro-cli chat --list-models --format json`)
-  if (clean.startsWith('[') || clean.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(clean);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.models)
-          ? parsed.models
-          : Array.isArray(parsed?.data)
-            ? parsed.data
-            : null;
-      if (list) {
-        for (const item of list) {
-          if (typeof item === 'string' && item.trim()) {
-            models.push(item.trim());
-          } else if (item && typeof item === 'object') {
-            const id = String(item.id || item.model || item.name || item.slug || '').trim();
-            if (id) {
-              models.push(id);
-              if ((item.isDefault || item.default || item.current) && !defaultModel) {
-                defaultModel = id;
-              }
-            }
-          }
-        }
-        return { models: uniqueStrings(models), defaultModel };
-      }
-    } catch {
-      // fall through to plain text parser
-    }
-  }
-
-  // 2. Plain text / table output (`kiro-cli chat --list-models`)
-  // e.g.:
-  //   Available models (* = default):
-  //   auto 1.00x credits Models chosen by task...
-  //   * claude-sonnet-4.6 1.30x credits Claude Sonnet 4.6...
-  //   claude-opus-4.6 2.20x credits Claude Opus 4.6...
-  const nonModelTokens = new Set([
-    'available',
-    'model',
-    'models',
-    'name',
-    'id',
-    'credits',
-    'description',
-    'default',
-    'current',
-    'error',
-    'warning',
-    'note',
-    'tip',
-    'usage',
-    'none',
-  ]);
-  for (const rawLine of clean.split('\n')) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^[-=─━_*•.\s]+$/.test(line)) continue;
-    if (/^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
-    if (/^(available\s+models|fetching|loading|usage:|error:|warning:|note:|tip:)/i.test(line)) continue;
-    if (line.endsWith(':')) continue;
-
-    let isDefault = /^\*\s+/.test(line) || /\(\s*(default|current)\s*\)/i.test(line) || /\[\s*(default|current)\s*\]/i.test(line);
-    const stripped = line.replace(/^[*•\-–—>]\s+/, '').trim();
-    if (!stripped) continue;
-
-    const tokMatch = stripped.match(/^([a-z0-9][a-z0-9._:/-]*)(?:\s|$)/i);
-    if (!tokMatch) continue;
-    const candidate = tokMatch[1].trim();
-    if (!candidate || nonModelTokens.has(candidate.toLowerCase())) continue;
-    // Skip pure numbers / credit multipliers like "1.30x"
-    if (/^\d+(\.\d+)?x?$/i.test(candidate)) continue;
-
-    models.push(candidate);
-    if (isDefault && !defaultModel) defaultModel = candidate;
-  }
-
-  return { models: uniqueStrings(models), defaultModel };
-}
-
 function probeKiroLive(binPath) {
   if (!binPath) return { models: [], defaultModel: null };
   // Try JSON format first, then fallback to plain text `kiro-cli chat --list-models`
@@ -571,23 +407,6 @@ function probeKiroLive(binPath) {
     }
   }
   return { models: [], defaultModel: null };
-}
-
-function parseFrontmatter(mdText) {
-  if (!mdText) return {};
-  const match = mdText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!match) return {};
-  const result = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const kv = line.match(/^\s*([a-zA-Z0-9_-]+)\s*:\s*(.+?)\s*$/);
-    if (!kv) continue;
-    let val = kv[2].trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    result[kv[1]] = val;
-  }
-  return result;
 }
 
 function parseSimpleTomlModels(tomlText) {
@@ -635,31 +454,11 @@ function scanAgentDirs(dirs) {
   for (const dir of dirs) {
     for (const entry of listDirSafe(dir)) {
       if (!isReadableAgentFile(dir, entry)) continue;
-      const lower = entry.name.toLowerCase();
-      if (lower === 'readme.md' || lower === 'readme.json' || lower === 'readme.txt') continue;
-      const fullPath = path.join(dir, entry.name);
-      if (lower.endsWith('.json')) {
-        const data = readJsonSafe(fullPath);
-        const agentName =
-          (typeof data?.name === 'string' && data.name.trim()) ||
-          entry.name.replace(/\.json$/i, '').trim();
-        if (agentName) agents.push(agentName);
-        if (typeof data?.model === 'string' && data.model.trim()) models.push(data.model.trim());
-      } else if (lower.endsWith('.md')) {
-        const fm = parseFrontmatter(readTextSafe(fullPath));
-        const agentName =
-          (typeof fm.name === 'string' && fm.name.trim()) ||
-          entry.name.replace(/\.md$/i, '').trim();
-        if (agentName) agents.push(agentName);
-        if (typeof fm.model === 'string' && fm.model.trim()) models.push(fm.model.trim());
-      } else if (/\.(ya?ml|toml)$/i.test(lower)) {
-        const raw = readTextSafe(fullPath) || '';
-        const nameMatch = raw.match(/^\s*name\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
-        const modelMatch = raw.match(/^\s*model\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
-        const agentName = (nameMatch?.[1] || entry.name.replace(/\.(ya?ml|toml)$/i, '')).trim();
-        if (agentName) agents.push(agentName);
-        if (modelMatch?.[1]?.trim()) models.push(modelMatch[1].trim());
-      }
+      const raw = readTextSafe(path.join(dir, entry.name));
+      if (raw === null) continue;
+      const meta = parseAgentFileMeta(raw, entry.name);
+      if (meta.name) agents.push(meta.name);
+      if (meta.model) models.push(meta.model);
     }
   }
   return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
@@ -714,168 +513,37 @@ export function scanWorkspaceLists(projectDir, home = os.homedir()) {
       ? [path.dirname(rawProject), rawProject]
       : [rawProject];
 
-  const assignees = [];
-  const variables = [];
-  const variableOptions = {};
+  const acc = { assignees: [], variables: [], variableOptions: {} };
   const sources = [];
-
-  const cleanVarName = (raw) =>
-    String(raw ?? '')
-      .trim()
-      .replace(/^\{+|\}+$/g, '')
-      .replace(/[^a-zA-Z0-9_]+/g, '_')
-      .replace(/^_+|_+$/g, '');
-
-  const addAssignee = (raw) => {
-    const s = String(raw ?? '').trim();
-    if (s) assignees.push(s);
-  };
-
-  const addVar = (rawName, rawOpts = null) => {
-    const k = cleanVarName(rawName);
-    if (!k) return;
-    variables.push(k);
-    if (rawOpts) {
-      const list = Array.isArray(rawOpts)
-        ? rawOpts
-        : typeof rawOpts === 'string'
-          ? rawOpts.split(',')
-          : [];
-      const cleaned = uniqueStrings(list.map((v) => String(v ?? '').trim()).filter(Boolean));
-      if (cleaned.length > 0) {
-        variableOptions[k] = uniqueStrings([...(variableOptions[k] || []), ...cleaned]);
-      }
-    }
-  };
-
-  const mergeVarMap = (mapObj) => {
-    if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
-    for (const [k, v] of Object.entries(mapObj)) {
-      addVar(k, v);
-    }
-  };
-
-  const ingestConfigJson = (filePath) => {
-    const data = readJsonSafe(filePath);
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-    let touched = false;
-    if (Array.isArray(data.assignees)) {
-      data.assignees.forEach(addAssignee);
-      touched = true;
-    }
-    if (Array.isArray(data.variables)) {
-      data.variables.forEach((v) => addVar(v));
-      touched = true;
-    } else if (data.variables && typeof data.variables === 'object') {
-      mergeVarMap(data.variables);
-      touched = true;
-    }
-    if (data.variableOptions && typeof data.variableOptions === 'object') {
-      mergeVarMap(data.variableOptions);
-      touched = true;
-    }
-    if (data.variable_options && typeof data.variable_options === 'object') {
-      mergeVarMap(data.variable_options);
-      touched = true;
-    }
-    if (touched) sources.push(filePath);
-  };
-
-  const ingestAssigneesFile = (filePath) => {
-    if (!fs.existsSync(filePath)) return;
-    if (filePath.endsWith('.json')) {
-      const data = readJsonSafe(filePath);
-      const list = Array.isArray(data) ? data : Array.isArray(data?.assignees) ? data.assignees : null;
-      if (list) {
-        list.forEach(addAssignee);
-        sources.push(filePath);
-      }
-      return;
-    }
+  const ingest = (filePath, kind) => {
     const text = readTextSafe(filePath);
-    if (!text) return;
-    let found = false;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.replace(/#.*$/, '').trim();
-      if (!line) continue;
-      for (const part of line.split(',')) {
-        const s = part.trim();
-        if (s) {
-          addAssignee(s);
-          found = true;
-        }
-      }
+    if (text && parseWorkspaceListFile(text, filePath, kind, acc)) {
+      sources.push(filePath);
     }
-    if (found) sources.push(filePath);
-  };
-
-  const ingestVariablesFile = (filePath) => {
-    if (!fs.existsSync(filePath)) return;
-    if (filePath.endsWith('.json')) {
-      const data = readJsonSafe(filePath);
-      if (!data) return;
-      let touched = false;
-      if (Array.isArray(data)) {
-        data.forEach((v) => addVar(v));
-        touched = true;
-      } else if (typeof data === 'object') {
-        if (Array.isArray(data.variables) || data.variableOptions || data.variable_options) {
-          if (Array.isArray(data.variables)) data.variables.forEach((v) => addVar(v));
-          if (data.variableOptions) mergeVarMap(data.variableOptions);
-          if (data.variable_options) mergeVarMap(data.variable_options);
-          touched = true;
-        } else {
-          mergeVarMap(data);
-          touched = true;
-        }
-      }
-      if (touched) sources.push(filePath);
-      return;
-    }
-    const text = readTextSafe(filePath);
-    if (!text) return;
-    let found = false;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.replace(/#.*$/, '').trim();
-      if (!line) continue;
-      const kv = line.match(/^([a-zA-Z0-9_{}]+)\s*[:=]\s*(.+)$/);
-      if (kv) {
-        addVar(kv[1], kv[2]);
-        found = true;
-      } else {
-        for (const part of line.split(',')) {
-          if (part.trim()) {
-            addVar(part.trim());
-            found = true;
-          }
-        }
-      }
-    }
-    if (found) sources.push(filePath);
   };
 
   // Project-level files first (higher priority)
   const rootDir = projectDirs[0];
-  ingestConfigJson(path.join(rootDir, 'agenticworkflow.config.json'));
-  ingestConfigJson(path.join(rootDir, '.agenticWorkflows', 'config.json'));
-  ingestAssigneesFile(path.join(rootDir, '.agenticWorkflows', 'assignees.json'));
-  ingestAssigneesFile(path.join(rootDir, '.agenticWorkflows', 'assignees.txt'));
-  ingestVariablesFile(path.join(rootDir, '.agenticWorkflows', 'variables.json'));
-  ingestVariablesFile(path.join(rootDir, '.agenticWorkflows', 'variables.txt'));
+  ingest(path.join(rootDir, 'agenticworkflow.config.json'), 'config');
+  ingest(path.join(rootDir, '.agenticWorkflows', 'config.json'), 'config');
+  ingest(path.join(rootDir, '.agenticWorkflows', 'assignees.json'), 'assignees');
+  ingest(path.join(rootDir, '.agenticWorkflows', 'assignees.txt'), 'assignees');
+  ingest(path.join(rootDir, '.agenticWorkflows', 'variables.json'), 'variables');
+  ingest(path.join(rootDir, '.agenticWorkflows', 'variables.txt'), 'variables');
 
   // Global user defaults fallback
   const globalDir = path.join(home, '.agenticworkflow');
-  ingestConfigJson(path.join(globalDir, 'config.json'));
-  ingestAssigneesFile(path.join(globalDir, 'assignees.json'));
-  ingestAssigneesFile(path.join(globalDir, 'assignees.txt'));
-  ingestVariablesFile(path.join(globalDir, 'variables.json'));
-  ingestVariablesFile(path.join(globalDir, 'variables.txt'));
+  ingest(path.join(globalDir, 'config.json'), 'config');
+  ingest(path.join(globalDir, 'assignees.json'), 'assignees');
+  ingest(path.join(globalDir, 'assignees.txt'), 'assignees');
+  ingest(path.join(globalDir, 'variables.json'), 'variables');
+  ingest(path.join(globalDir, 'variables.txt'), 'variables');
 
   return {
     projectDir: rootDir,
-    assignees: uniqueStrings(assignees),
-    variables: uniqueStrings(variables),
-    variableOptions,
+    assignees: uniqueStrings(acc.assignees),
+    variables: uniqueStrings(acc.variables),
+    variableOptions: acc.variableOptions,
     sources: uniqueStrings(sources),
   };
 }
@@ -1372,7 +1040,6 @@ function main() {
   console.log(`\nServe this directory with any static web server (Nginx, Caddy, Docker, or python3 -m http.server 9090).`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -14,6 +14,9 @@ const DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "m
 const MAX_SNIPPET_CHARS = 2000;
 const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 export const LIVE_TERMINAL_STATES = TERMINAL_STATES;
+export const DEFAULT_SHELL_GATE_TIMEOUT_MS = 60000;
+export const DEFAULT_STEP_TIMEOUT_SEC = 300;
+export const MAX_TOTAL_EXECUTIONS = 200;
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -2474,7 +2477,7 @@ export async function executeWorkflowGraph(doc, hooks = {}) {
   const maxTotalExecutions =
     Number.isFinite(Number(hooks?.maxTotalExecutions)) && Number(hooks.maxTotalExecutions) > 0
       ? Number(hooks.maxTotalExecutions)
-      : 200;
+      : MAX_TOTAL_EXECUTIONS;
 
   let fatalOutcome = null;
   const isAborted = () => {

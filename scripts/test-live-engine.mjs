@@ -75,7 +75,24 @@ import {
   buildProviderInvocation,
   normalizeCheckpoint,
   createCheckpointPayload,
+  DEFAULT_SHELL_GATE_TIMEOUT_MS,
+  DEFAULT_STEP_TIMEOUT_SEC,
+  MAX_TOTAL_EXECUTIONS,
 } from "../core/live-engine.js";
+import {
+  dedupeStringList,
+  parseKiroListModelsOutput,
+  parseFrontmatter,
+  parseAgentFileMeta,
+  cleanWorkspaceVarName,
+  parseWorkspaceListFile,
+} from "../core/env-parsers.js";
+import {
+  getHerdrPalette,
+  getFlowToneColors,
+  getFlowPillStyles,
+  getStepStatusStyle,
+} from "../core/herdr-shared-ui.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2623,6 +2640,91 @@ test("Stage 3: canonical A2UI/OpenUI compilers and generateInstallPlan across ru
   const mergedAgain = mergeMarkedSection(merged, "awf:demo", "Updated");
   assert.equal(mergedAgain.includes("Hello"), false);
   assert.ok(mergedAgain.includes("Updated"));
+});
+
+test("Stage 4: env-parsers, live-engine policy constants, and safe CLI module imports", async () => {
+  assert.deepEqual(dedupeStringList([" a ", "b", "a", "", null, "b"]), ["a", "b"]);
+
+  const kiroParsed = parseKiroListModelsOutput(
+    "* claude-sonnet-4.5 (default)\n- claude-opus-4\n  auto\n"
+  );
+  assert.deepEqual(kiroParsed.models, ["claude-sonnet-4.5", "claude-opus-4", "auto"]);
+  assert.equal(kiroParsed.defaultModel, "claude-sonnet-4.5");
+
+  const fm = parseFrontmatter("---\nname: \"planner\"\ndescription: Design spec\nmodel: sonnet\n---\n# Body\n");
+  assert.equal(fm.name, "planner");
+  assert.equal(fm.description, "Design spec");
+  assert.equal(fm.model, "sonnet");
+
+  const metaMd = parseAgentFileMeta("---\nname: reviewer\nmodel: opus\n---\nReviews PRs", "ignored.md");
+  assert.equal(metaMd.name, "reviewer");
+  assert.equal(metaMd.model, "opus");
+  const metaJson = parseAgentFileMeta('{"name":"coder","description":"Writes code","model":"gpt-5"}', "fallback.json");
+  assert.equal(metaJson.name, "coder");
+
+  assert.equal(cleanWorkspaceVarName(" ${ticket_id} "), "ticket_id");
+  assert.equal(cleanWorkspaceVarName("{branch_name}"), "branch_name");
+
+  const acc = { assignees: [], variables: [], variableOptions: {} };
+  const okCfg = parseWorkspaceListFile(
+    JSON.stringify({ assignees: ["alice", "alice"], variables: ["{ticket_id}"], variableOptions: { env: ["dev", "prod"] } }),
+    "config.json",
+    "config",
+    acc
+  );
+  assert.equal(okCfg, true);
+  assert.deepEqual(dedupeStringList(acc.assignees), ["alice"]);
+  assert.deepEqual(dedupeStringList(acc.variables), ["ticket_id", "env"]);
+  assert.deepEqual(acc.variableOptions.env, ["dev", "prod"]);
+
+  assert.equal(DEFAULT_SHELL_GATE_TIMEOUT_MS, 60000);
+  assert.equal(DEFAULT_STEP_TIMEOUT_SEC, 300);
+  assert.equal(MAX_TOTAL_EXECUTIONS, 200);
+
+  const skillMod = await import("./install-skill.mjs");
+  const herdrInstallMod = await import("./install-herdr-mods.mjs");
+  assert.equal(typeof skillMod, "object");
+  assert.equal(typeof herdrInstallMod, "object");
+});
+
+test("Stage 4: herdr-shared-ui palette & status helpers contain zero transparent strings", () => {
+  const defaultPal = getHerdrPalette({});
+  const themedPal = getHerdrPalette({
+    background: "#101216",
+    foreground: "#eef2f6",
+    accent: "#2288ff",
+    idle: "#00cc88",
+    working: "#44aaff",
+    blocked: "#ffaa00",
+    ansi1: "#ff4455",
+  });
+  assert.equal(themedPal.bg, "#101216");
+  assert.equal(themedPal.fg, "#eef2f6");
+  assert.equal(themedPal.accent, "#2288ff");
+  assert.equal(themedPal.success, "#00cc88");
+  assert.equal(themedPal.warning, "#ffaa00");
+  assert.equal(themedPal.danger, "#ff4455");
+
+  const tones = getFlowToneColors(defaultPal);
+  assert.equal(tones.stroke.fail, defaultPal.danger);
+  assert.equal(tones.stroke.skip, defaultPal.skip);
+  const pills = getFlowPillStyles(defaultPal);
+  assert.equal(pills.start.bg, defaultPal.surfaceAlt);
+  assert.equal(pills.abort.border, defaultPal.danger);
+
+  assert.equal(getStepStatusStyle("running", themedPal).badge?.text, "● Running");
+  assert.equal(getStepStatusStyle("blocked", themedPal).badge?.text, "⚠ Input");
+  assert.equal(getStepStatusStyle("passed", themedPal).badge?.text, "✓ Pass");
+  assert.equal(getStepStatusStyle("failed", themedPal).badge?.text, "✕ Fail");
+  assert.equal(getStepStatusStyle("waiting_human", themedPal, { isEscalated: true }).badge?.text, "Escalate?");
+  assert.equal(getStepStatusStyle("waiting_human", themedPal, { isEscalated: false }).badge?.text, "Approve?");
+  assert.equal(getStepStatusStyle("idle", themedPal, { hasHumanGate: true }).badge?.text, "Human Gate");
+  assert.equal(getStepStatusStyle("idle", themedPal, { hasGate: true }).badge?.text, "Gate");
+  assert.equal(getStepStatusStyle("idle", themedPal, { isSelected: true }).borderColor, themedPal.accent);
+
+  const herdrUiSource = fs.readFileSync(path.join(ROOT, "core", "herdr-shared-ui.js"), "utf8");
+  assert.equal(/transparent/i.test(herdrUiSource), false);
+  assert.equal(/transparent/i.test(JSON.stringify({ defaultPal, themedPal, tones, pills })), false);
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

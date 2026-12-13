@@ -62,6 +62,12 @@ import {
   saveCheckpoint,
   type RunCheckpoint,
 } from "./yaml";
+import {
+  dedupeStringList,
+  parseAgentFileMeta,
+  parseKiroListModelsOutput,
+  parseWorkspaceListFile,
+} from "../shared/env-parsers";
 
 const MAX_SUBWORKFLOW_DEPTH = 6;
 const MAX_STEPS_PER_RUN = 200;
@@ -129,14 +135,6 @@ function isReadableAgentFile(dir: string, entry: fs.Dirent): boolean {
   return false;
 }
 
-function parseMarkdownFrontmatterField(text: string, field: string): string | null {
-  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!m) return null;
-  const re = new RegExp(`^\\s*${field}\\s*:\\s*["']?([^"'\\r\\n#]+)["']?`, "m");
-  const hit = m[1].match(re);
-  return hit?.[1]?.trim() || null;
-}
-
 function scanProviderAgentFiles(dirs: string[]): { agents: string[]; models: string[] } {
   const agents = new Set<string>();
   const models = new Set<string>();
@@ -145,34 +143,14 @@ function scanProviderAgentFiles(dirs: string[]): { agents: string[]; models: str
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (!isReadableAgentFile(dir, entry)) continue;
-        const lower = entry.name.toLowerCase();
-        if (!/\.(md|ya?ml|json|toml)$/i.test(lower)) continue;
-        if (/^readme\.(md|ya?ml|json|toml)$/i.test(lower)) continue;
-        const fullPath = path.join(dir, entry.name);
-        let parsedName = "";
-        let parsedModel = "";
         try {
-          const text = fs.readFileSync(fullPath, "utf8");
-          if (lower.endsWith(".json")) {
-            const data = JSON.parse(text) as { name?: unknown; model?: unknown };
-            if (typeof data?.name === "string" && data.name.trim()) parsedName = data.name.trim();
-            if (typeof data?.model === "string" && data.model.trim()) parsedModel = data.model.trim();
-          } else if (lower.endsWith(".md")) {
-            parsedName = parseMarkdownFrontmatterField(text, "name") || "";
-            parsedModel = parseMarkdownFrontmatterField(text, "model") || "";
-          } else {
-            const nm = text.match(/^\s*name\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
-            const mm = text.match(/^\s*model\s*[:=]\s*["']?([^"'\r\n#]+)["']?/m);
-            if (nm?.[1]) parsedName = nm[1].trim();
-            if (mm?.[1]) parsedModel = mm[1].trim();
-          }
+          const text = fs.readFileSync(path.join(dir, entry.name), "utf8");
+          const meta = parseAgentFileMeta(text, entry.name);
+          if (meta.name) agents.add(meta.name);
+          if (meta.model) models.add(meta.model);
         } catch {
-          // fallback to filename stem
+          // ignore unreadable entry
         }
-        const fallbackName = entry.name.replace(/\.(md|ya?ml|json|toml)$/i, "").trim();
-        const finalName = parsedName || fallbackName;
-        if (finalName && finalName.toLowerCase() !== "readme") agents.add(finalName);
-        if (parsedModel) models.add(parsedModel);
       }
     } catch {
       // ignore unreadable dirs
@@ -316,68 +294,6 @@ function findKiroCliBinary(): string | null {
   return null;
 }
 
-function parseKiroListModelsOutput(rawOutput: string): { models: string[]; defaultModel: string | null } {
-  const models: string[] = [];
-  let defaultModel: string | null = null;
-  const clean = String(rawOutput || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "\n").trim();
-  if (!clean) return { models: [], defaultModel: null };
-
-  if (clean.startsWith("[") || clean.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(clean) as unknown;
-      const list = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === "object" && Array.isArray((parsed as { models?: unknown }).models)
-          ? (parsed as { models: unknown[] }).models
-          : parsed && typeof parsed === "object" && Array.isArray((parsed as { data?: unknown }).data)
-            ? (parsed as { data: unknown[] }).data
-            : null;
-      if (list) {
-        for (const item of list) {
-          if (typeof item === "string" && item.trim()) {
-            models.push(item.trim());
-          } else if (item && typeof item === "object") {
-            const obj = item as Record<string, unknown>;
-            const id = String(obj.id || obj.model || obj.name || obj.slug || "").trim();
-            if (id) {
-              models.push(id);
-              if ((obj.isDefault || obj.default || obj.current) && !defaultModel) {
-                defaultModel = id;
-              }
-            }
-          }
-        }
-        return { models: Array.from(new Set(models)), defaultModel };
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  const nonModelTokens = new Set([
-    "available", "model", "models", "name", "id", "credits", "description",
-    "default", "current", "error", "warning", "note", "tip", "usage", "none",
-  ]);
-  for (const rawLine of clean.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || /^[-=─━_*•.\s]+$/.test(line) || /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
-    if (/^(available\s+models|fetching|loading|usage:|error:|warning:|note:|tip:)/i.test(line)) continue;
-    if (line.endsWith(":")) continue;
-
-    const isDefault = /^\*\s+/.test(line) || /\(\s*(default|current)\s*\)/i.test(line) || /\[\s*(default|current)\s*\]/i.test(line);
-    const stripped = line.replace(/^[*•\-–—>]\s+/, "").trim();
-    const tokMatch = stripped.match(/^([a-z0-9][a-z0-9._:/-]*)(?:\s|$)/i);
-    if (!tokMatch) continue;
-    const candidate = tokMatch[1].trim();
-    if (!candidate || nonModelTokens.has(candidate.toLowerCase()) || /^\d+(\.\d+)?x?$/i.test(candidate)) continue;
-
-    models.push(candidate);
-    if (isDefault && !defaultModel) defaultModel = candidate;
-  }
-
-  return { models: Array.from(new Set(models)), defaultModel };
-}
-
 function probeKiroCliModelsCached(): { binPath: string | null; models: string[]; defaultModel: string | null } {
   const now = Date.now();
   if (cachedKiroProbe && now - cachedKiroProbe.ts < KIRO_PROBE_TTL_MS) {
@@ -480,201 +396,45 @@ export function scanWorkspaceLists(cwd?: string): WorkspaceLists {
       ? path.dirname(rawProject)
       : rawProject;
 
-  const assignees: string[] = [];
-  const variables: string[] = [];
-  const variableOptions: Record<string, string[]> = {};
+  const acc = {
+    assignees: [] as string[],
+    variables: [] as string[],
+    variableOptions: {} as Record<string, string[]>,
+  };
   const sources: string[] = [];
 
-  const uniq = (list: string[]): string[] => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of list) {
-      const s = item.trim();
-      if (!s || seen.has(s)) continue;
-      seen.add(s);
-      out.push(s);
-    }
-    return out;
-  };
-
-  const cleanVarName = (raw: unknown): string =>
-    String(raw ?? "")
-      .trim()
-      .replace(/^\{+|\}+$/g, "")
-      .replace(/[^a-zA-Z0-9_]+/g, "_")
-      .replace(/^_+|_+$/g, "");
-
-  const addAssignee = (raw: unknown) => {
-    const s = String(raw ?? "").trim();
-    if (s) assignees.push(s);
-  };
-
-  const addVar = (rawName: unknown, rawOpts?: unknown) => {
-    const k = cleanVarName(rawName);
-    if (!k) return;
-    variables.push(k);
-    if (rawOpts) {
-      const list = Array.isArray(rawOpts)
-        ? rawOpts.map((v) => String(v ?? ""))
-        : typeof rawOpts === "string"
-          ? rawOpts.split(",")
-          : [];
-      const cleaned = uniq(list);
-      if (cleaned.length > 0) {
-        variableOptions[k] = uniq([...(variableOptions[k] || []), ...cleaned]);
-      }
-    }
-  };
-
-  const mergeVarMap = (mapObj: unknown) => {
-    if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) return;
-    for (const [k, v] of Object.entries(mapObj as Record<string, unknown>)) {
-      addVar(k, v);
-    }
-  };
-
-  const readJson = (fp: string): Record<string, unknown> | unknown[] | null => {
+  const ingest = (fp: string, kind: "config" | "assignees" | "variables") => {
     try {
-      if (!fs.existsSync(fp)) return null;
-      return JSON.parse(fs.readFileSync(fp, "utf8")) as Record<string, unknown> | unknown[];
-    } catch {
-      return null;
-    }
-  };
-
-  const readText = (fp: string): string | null => {
-    try {
-      if (!fs.existsSync(fp)) return null;
-      return fs.readFileSync(fp, "utf8");
-    } catch {
-      return null;
-    }
-  };
-
-  const ingestConfigJson = (fp: string) => {
-    const data = readJson(fp);
-    if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    const obj = data as Record<string, unknown>;
-    let touched = false;
-    if (Array.isArray(obj.assignees)) {
-      obj.assignees.forEach(addAssignee);
-      touched = true;
-    }
-    if (Array.isArray(obj.variables)) {
-      obj.variables.forEach((v) => addVar(v));
-      touched = true;
-    } else if (obj.variables && typeof obj.variables === "object") {
-      mergeVarMap(obj.variables);
-      touched = true;
-    }
-    if (obj.variableOptions && typeof obj.variableOptions === "object") {
-      mergeVarMap(obj.variableOptions);
-      touched = true;
-    }
-    if (obj.variable_options && typeof obj.variable_options === "object") {
-      mergeVarMap(obj.variable_options);
-      touched = true;
-    }
-    if (touched) sources.push(fp);
-  };
-
-  const ingestAssigneesFile = (fp: string) => {
-    if (!fs.existsSync(fp)) return;
-    if (fp.endsWith(".json")) {
-      const data = readJson(fp);
-      const list = Array.isArray(data)
-        ? data
-        : data && typeof data === "object" && Array.isArray((data as { assignees?: unknown }).assignees)
-          ? ((data as { assignees: unknown[] }).assignees)
-          : null;
-      if (list) {
-        list.forEach(addAssignee);
+      if (!fs.existsSync(fp)) return;
+      const text = fs.readFileSync(fp, "utf8");
+      if (text && parseWorkspaceListFile(text, fp, kind, acc)) {
         sources.push(fp);
       }
-      return;
+    } catch {
+      // ignore unreadable list file
     }
-    const text = readText(fp);
-    if (!text) return;
-    let found = false;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.replace(/#.*$/, "").trim();
-      if (!line) continue;
-      for (const part of line.split(",")) {
-        if (part.trim()) {
-          addAssignee(part);
-          found = true;
-        }
-      }
-    }
-    if (found) sources.push(fp);
   };
 
-  const ingestVariablesFile = (fp: string) => {
-    if (!fs.existsSync(fp)) return;
-    if (fp.endsWith(".json")) {
-      const data = readJson(fp);
-      if (!data) return;
-      let touched = false;
-      if (Array.isArray(data)) {
-        data.forEach((v) => addVar(v));
-        touched = true;
-      } else if (typeof data === "object") {
-        const obj = data as Record<string, unknown>;
-        if (Array.isArray(obj.variables) || obj.variableOptions || obj.variable_options) {
-          if (Array.isArray(obj.variables)) obj.variables.forEach((v) => addVar(v));
-          if (obj.variableOptions) mergeVarMap(obj.variableOptions);
-          if (obj.variable_options) mergeVarMap(obj.variable_options);
-          touched = true;
-        } else {
-          mergeVarMap(obj);
-          touched = true;
-        }
-      }
-      if (touched) sources.push(fp);
-      return;
-    }
-    const text = readText(fp);
-    if (!text) return;
-    let found = false;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.replace(/#.*$/, "").trim();
-      if (!line) continue;
-      const kv = line.match(/^([a-zA-Z0-9_{}]+)\s*[:=]\s*(.+)$/);
-      if (kv) {
-        addVar(kv[1], kv[2]);
-        found = true;
-      } else {
-        for (const part of line.split(",")) {
-          if (part.trim()) {
-            addVar(part);
-            found = true;
-          }
-        }
-      }
-    }
-    if (found) sources.push(fp);
-  };
-
-  ingestConfigJson(path.join(rootDir, "agenticworkflow.config.json"));
-  ingestConfigJson(path.join(rootDir, ".agenticWorkflows", "config.json"));
-  ingestAssigneesFile(path.join(rootDir, ".agenticWorkflows", "assignees.json"));
-  ingestAssigneesFile(path.join(rootDir, ".agenticWorkflows", "assignees.txt"));
-  ingestVariablesFile(path.join(rootDir, ".agenticWorkflows", "variables.json"));
-  ingestVariablesFile(path.join(rootDir, ".agenticWorkflows", "variables.txt"));
+  ingest(path.join(rootDir, "agenticworkflow.config.json"), "config");
+  ingest(path.join(rootDir, ".agenticWorkflows", "config.json"), "config");
+  ingest(path.join(rootDir, ".agenticWorkflows", "assignees.json"), "assignees");
+  ingest(path.join(rootDir, ".agenticWorkflows", "assignees.txt"), "assignees");
+  ingest(path.join(rootDir, ".agenticWorkflows", "variables.json"), "variables");
+  ingest(path.join(rootDir, ".agenticWorkflows", "variables.txt"), "variables");
 
   const globalDir = path.join(home, ".agenticworkflow");
-  ingestConfigJson(path.join(globalDir, "config.json"));
-  ingestAssigneesFile(path.join(globalDir, "assignees.json"));
-  ingestAssigneesFile(path.join(globalDir, "assignees.txt"));
-  ingestVariablesFile(path.join(globalDir, "variables.json"));
-  ingestVariablesFile(path.join(globalDir, "variables.txt"));
+  ingest(path.join(globalDir, "config.json"), "config");
+  ingest(path.join(globalDir, "assignees.json"), "assignees");
+  ingest(path.join(globalDir, "assignees.txt"), "assignees");
+  ingest(path.join(globalDir, "variables.json"), "variables");
+  ingest(path.join(globalDir, "variables.txt"), "variables");
 
   return {
     projectDir: rootDir,
-    assignees: uniq(assignees),
-    variables: uniq(variables),
-    variableOptions,
-    sources: uniq(sources),
+    assignees: dedupeStringList(acc.assignees),
+    variables: dedupeStringList(acc.variables),
+    variableOptions: acc.variableOptions,
+    sources: dedupeStringList(sources),
   };
 }
 

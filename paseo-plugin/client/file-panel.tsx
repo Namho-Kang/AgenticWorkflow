@@ -8,10 +8,11 @@ import {
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import { type WorkflowDoc, workflowParseRpc } from "../shared/contracts";
 import { WorkflowBuilderCore } from "./builder";
 import { WorkflowCanvasCore } from "./canvas";
+import { CenteredStateCard, SegmentedControl } from "./shared-ui";
 
 const AGENTIC_WORKFLOW_KIND_RE = /^\s*kind:\s*['"]?AgenticWorkflow['"]?\s*(?:#.*)?$/m;
 
@@ -64,80 +65,34 @@ export function WorkflowFilePanel({
 
   if (fileText.status === "error") {
     return (
-      <View
-        style={{
-          flex: 1,
-          alignItems: "center",
-          justifyContent: "center",
-          padding: layout.compact ? 16 : 24,
-          backgroundColor: theme.colors.surface0,
-          gap: 8,
-        }}
-      >
-        <Icon name="AlertTriangle" size={24} color={theme.colors.statusDanger} />
-        <Text style={{ fontSize: 14, fontWeight: "700", color: theme.colors.foreground }}>
-          Unable to read file
-        </Text>
-        <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}>
-          {fileText.error.message}
-        </Text>
-      </View>
+      <CenteredStateCard
+        theme={theme}
+        icon="AlertTriangle"
+        title="Unable to read file"
+        message={fileText.error.message}
+        danger
+        compact={layout.compact}
+      />
     );
   }
 
   if (!isWorkflowFile) {
     return (
-      <View
-        style={{
-          flex: 1,
-          alignItems: "center",
-          justifyContent: "center",
-          padding: layout.compact ? 16 : 24,
-          backgroundColor: theme.colors.surface0,
-          gap: 10,
+      <CenteredStateCard
+        theme={theme}
+        icon="FileCode"
+        title="Not an AgenticWorkflow file"
+        message={`${file.name} does not declare "kind: AgenticWorkflow". Open it with the default file editor, or open Workflow Canvas to view workspace workflows.`}
+        actionLabel="Open Workflow Canvas"
+        onAction={() => {
+          try {
+            workspaceLayout.open({ panelId: "workflow-canvas" });
+          } catch {
+            // ignore if workspace unavailable
+          }
         }}
-      >
-        <Icon name="FileCode" size={28} color={theme.colors.foregroundMuted} />
-        <Text style={{ fontSize: 15, fontWeight: "700", color: theme.colors.foreground }}>
-          Not an AgenticWorkflow file
-        </Text>
-        <Text
-          style={{
-            fontSize: 12,
-            color: theme.colors.foregroundMuted,
-            textAlign: "center",
-            maxWidth: 360,
-          }}
-        >
-          {`${file.name} does not declare "kind: AgenticWorkflow". Open it with the default file editor, or open Workflow Canvas to view workspace workflows.`}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => {
-            try {
-              workspaceLayout.open({ panelId: "workflow-canvas" });
-            } catch {
-              // ignore if workspace unavailable
-            }
-          }}
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 7,
-            borderRadius: 6,
-            backgroundColor: theme.colors.accent,
-          }}
-        >
-          <Text
-            style={{
-              fontSize: 12,
-              fontWeight: "700",
-              color: theme.colors.accentForeground,
-            }}
-          >
-            Open Workflow Canvas
-          </Text>
-        </Pressable>
-      </View>
+        compact={layout.compact}
+      />
     );
   }
 
@@ -167,84 +122,31 @@ export function WorkflowFilePanel({
           </Text>
         </View>
 
-        <View
-          style={{
-            flexDirection: "row",
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            overflow: "hidden",
-          }}
-        >
-          {(["canvas", "builder"] as const).map((t) => {
-            const active = activeTab === t;
-            return (
-              <Pressable
-                key={t}
-                accessibilityRole="button"
-                onPress={() => setActiveTab(t)}
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: "700",
-                    color: active ? theme.colors.accentForeground : theme.colors.foreground,
-                  }}
-                >
-                  {t === "canvas" ? "Canvas" : "Builder"}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+        <SegmentedControl
+          theme={theme}
+          options={[
+            { value: "canvas", label: "Canvas" },
+            { value: "builder", label: "Builder" },
+          ]}
+          value={activeTab}
+          onChange={setActiveTab}
+        />
       </View>
 
       {activeTab === "canvas" ? (
         parseQuery.isLoading ? (
           <Loading />
         ) : parseQuery.data?.error || !parseQuery.data?.doc ? (
-          <View
-            style={{
-              flex: 1,
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 24,
-              gap: 8,
-            }}
-          >
-            <Icon name="AlertTriangle" size={24} color={theme.colors.statusDanger} />
-            <Text style={{ fontSize: 14, fontWeight: "700", color: theme.colors.statusDanger }}>
-              Invalid AgenticWorkflow YAML
-            </Text>
-            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}>
-              {parseQuery.data?.error || "Switch to Builder > YAML to fix syntax errors."}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setActiveTab("builder")}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: 6,
-                backgroundColor: theme.colors.accent,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: "700",
-                  color: theme.colors.accentForeground,
-                }}
-              >
-                Open in Builder
-              </Text>
-            </Pressable>
-          </View>
+          <CenteredStateCard
+            theme={theme}
+            icon="AlertTriangle"
+            title="Invalid AgenticWorkflow YAML"
+            message={parseQuery.data?.error || "Switch to Builder > YAML to fix syntax errors."}
+            actionLabel="Open in Builder"
+            onAction={() => setActiveTab("builder")}
+            danger
+            compact={layout.compact}
+          />
         ) : (
           <WorkflowCanvasCore
             theme={theme}

@@ -43,6 +43,7 @@ import {
   parseGitLogCommits,
   resolveSubworkflowCandidates,
   buildProviderInvocation,
+  DEFAULT_STEP_TIMEOUT_SEC,
 } from '../core/live-engine.js';
 
 export { matchesCron };
@@ -821,7 +822,7 @@ export async function executeWorkflowHeadless(
       : step;
 
     const stepStart = Date.now();
-    const timeoutSec = Math.max(1, Number(effectiveStep.executor?.budget?.timeoutSec) || 300);
+    const timeoutSec = Math.max(1, Number(effectiveStep.executor?.budget?.timeoutSec) || DEFAULT_STEP_TIMEOUT_SEC);
 
     emit('step.started', {
       stepId: step.id,
@@ -1004,7 +1005,7 @@ export async function executeWorkflowHeadless(
             });
           } else {
             logStep(`Running deterministic gate "${gateId}": $ ${cmd}`, 'cmd');
-            const cmdTimeout = Math.min(timeoutSec, 300) * 1000;
+            const cmdTimeout = Math.min(timeoutSec, DEFAULT_STEP_TIMEOUT_SEC) * 1000;
             const res = await spawnAsync(cmd, [], {
               cwd: workingDir,
               shell: true,

@@ -79,6 +79,7 @@ import {
 } from "../shared/spec-meta";
 import { validateWorkflowDoc } from "../shared/yaml-core";
 import type { WorkflowPanelParams } from "./canvas";
+import { ProviderPickerModal, WorkflowPickerModal } from "./shared-ui";
 import {
   getWorkspaceSync,
   subscribeWorkspaceSync,
@@ -5058,89 +5059,42 @@ export function WorkflowBuilderCore({
       )}
 
       {/* Workflow Picker Modal */}
-      <Modal title="Open Workflow" open={filePickerOpen} onOpenChange={setFilePickerOpen}>
-        <Modal.Content>
-          <View style={{ gap: 8 }}>
-            {(listQuery.data?.files ?? []).map((wf) => {
-              const active = wf.filePath === selectedFilePath;
-              return (
-                <Pressable
-                  key={wf.filePath}
-                  accessibilityRole="button"
-                  onPress={() => {
-                    lastLoadedPathRef.current = undefined;
-                    setDirty(false);
-                    setSelectedFilePath(wf.filePath);
-                    updateWorkspaceSync(workspaceKey, {
-                      doc: undefined,
-                      filePath: wf.filePath,
-                      dirty: false,
-                      focusSource: "builder",
-                    });
-                    setFilePickerOpen(false);
-                  }}
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                    gap: 2,
-                  }}
-                >
-                  <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
-                    {wf.name}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {`${wf.fileName} · ${wf.stepCount} steps`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </Modal.Content>
-      </Modal>
+      <WorkflowPickerModal
+        theme={theme}
+        title="Open Workflow"
+        open={filePickerOpen}
+        onOpenChange={setFilePickerOpen}
+        files={listQuery.data?.files ?? []}
+        folder={listQuery.data?.folder}
+        selectedFilePath={selectedFilePath}
+        showTriggerMeta={false}
+        onSelect={(wf) => {
+          lastLoadedPathRef.current = undefined;
+          setDirty(false);
+          setSelectedFilePath(wf.filePath);
+          updateWorkspaceSync(workspaceKey, {
+            doc: undefined,
+            filePath: wf.filePath,
+            dirty: false,
+            focusSource: "builder",
+          });
+        }}
+      />
 
       {/* Provider Picker Modal */}
-      <Modal
+      <ProviderPickerModal
+        theme={theme}
         title="Select Provider Catalog"
         open={providerPickerOpen}
         onOpenChange={setProviderPickerOpen}
-      >
-        <Modal.Content>
-          <View style={{ gap: 8 }}>
-            {providers.map((p) => {
-              const active = p.id === selectedProvider;
-              return (
-                <Pressable
-                  key={p.id}
-                  accessibilityRole="button"
-                  onPress={() => {
-                    setSelectedProvider(p.id);
-                    updateWorkspaceSync(workspaceKey, { selectedProvider: p.id });
-                    setProviderPickerOpen(false);
-                  }}
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                    gap: 2,
-                  }}
-                >
-                  <Text style={{ fontSize: 13, fontWeight: "700", color: theme.colors.foreground }}>
-                    {p.name}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {`${p.models.length} models · ${p.available ? "Available" : "Unavailable"}`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </Modal.Content>
-      </Modal>
+        providers={providers}
+        selectedProvider={selectedProvider}
+        showDefaultModel={false}
+        onSelect={(p) => {
+          setSelectedProvider(p.id);
+          updateWorkspaceSync(workspaceKey, { selectedProvider: p.id });
+        }}
+      />
 
       {/* File Extension Picker Modal */}
       <Modal

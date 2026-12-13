@@ -213,4 +213,7 @@ function main() {
   console.log(`\n${args.dryRun ? 'Dry run complete (no files written).' : 'Done! Your agent(s) can now author and run AgenticWorkflow YAML files.'}`);
 }
 
-main();
+const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
+if (isMain) {
+  main();
+}
