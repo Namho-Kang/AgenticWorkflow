@@ -1,7 +1,7 @@
 /**
- * Exact 1:1 Flow SVG + Layout Geometry Generator (mirrors index.html buildNativeFlowSVG)
+ * Shared Flow Layout & Geometry Engine for Herdr AgenticWorkflow Canvas
  *
- * Outputs full-color vector SVG containing:
+ * Outputs full-color vector SVG + geometry primitives containing:
  *   - Start / Complete Workflow / Side Terminal pills (Escalate to Human, Abort)
  *   - Dashed forward pass connectors + circular T port badges
  *   - Parallel fork brackets + conditional "or: ..." badges + symmetric Join buses
@@ -9,9 +9,7 @@
  *   - Nearest-outer-side sky-blue dashed Bypass / Skip arrows (true transitive-path check!)
  *   - Collision-free badges avoiding both other badges and step cards
  *
- * Usage:
- *   node scripts/render-flow-svg.mjs <workflow.json> <out.svg> [TD|LR]
- *   Stdout: JSON { totalWidth, totalHeight, svgPath, nodes: [...] }
+ *   (Synced in Stage 3 from core/flow-layout.js)
  */
 
 
@@ -49,14 +47,12 @@ function computeWorkflowStepRanks(validSteps) {
   const trackByStep = new Map();
   validSteps.forEach((s) => forwardAdj.set(s.id, new Set()));
 
-  const parallelForks = [];
   validSteps.forEach((step, idx) => {
     getStepEdges(step.transitions?.on_pass).forEach((edge) => {
       if (!edge) return;
       if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
         const group = edge.parallel.filter((id) => stepMap.has(id));
         if (group.length >= 2) {
-          parallelForks.push({ srcId: step.id, targets: group });
           group.forEach((tid, tIdx) => {
             forwardAdj.get(step.id).add(tid);
             if (!trackByStep.has(tid)) trackByStep.set(tid, tIdx);
@@ -299,7 +295,7 @@ export function buildFlowLayoutAndSvg(doc, direction = 'TD') {
   const CARD_H = 152;
   const PILL_W = 168;
   const PILL_H = 38;
-  const SIBLING_GAP = isLR ? 44 : 44;
+  const SIBLING_GAP = 44;
   const LAYER_GAP = isLR ? 96 : 84;
   const SIDE_LANE_STEP = 48;
 
@@ -405,7 +401,6 @@ export function buildFlowLayoutAndSvg(doc, direction = 'TD') {
     cardBorder: 'rgba(255,255,255,0.14)',
     pillBg: '#1d2027',
     ink: '#f3f4f6',
-    muted: '#848c99',
     pass: '#5b6678',
     passText: '#d1d7e2',
     fail: '#f87171',

@@ -18,7 +18,6 @@ export interface FlowHLine {
   x: number;
   y: number;
   w: number;
-  color: string;
   tone: FlowTone;
   dashed: boolean;
 }
@@ -27,7 +26,6 @@ export interface FlowVLine {
   x: number;
   y: number;
   h: number;
-  color: string;
   tone: FlowTone;
   dashed: boolean;
 }
@@ -38,7 +36,6 @@ export interface FlowULoop {
   w: number;
   h: number;
   side: FlowSide;
-  color: string;
   tone: FlowTone;
 }
 
@@ -46,7 +43,6 @@ export interface FlowArrow {
   x: number;
   y: number;
   dir: FlowArrowDir;
-  color: string;
   tone: FlowTone;
 }
 
@@ -55,8 +51,6 @@ export interface FlowBadge {
   cy: number;
   w: number;
   text: string;
-  borderColor: string;
-  textColor: string;
   tone: FlowTone;
 }
 
@@ -73,9 +67,6 @@ export interface FlowPill {
   h: number;
   text: string;
   kind: FlowPillKind;
-  bg: string;
-  borderColor: string;
-  textColor: string;
   tone: FlowTone;
 }
 
@@ -612,21 +603,6 @@ export function buildFlowLayout(
     ? Math.ceil(CENTER + mainBreadth / 2 + farLaneSpace + farTermSpace + 44)
     : Math.ceil(mainAxisEnd);
 
-  const C = {
-    cardBg: "#16181d",
-    pillBg: "#1d2027",
-    ink: "#f3f4f6",
-    pass: "#5b6678",
-    passText: "#d1d7e2",
-    fail: "#f87171",
-    failText: "#fca5a5",
-    skip: "#38bdf8",
-    skipText: "#7dd3fc",
-    warn: "#fbbf24",
-    warnText: "#fcd34d",
-    neutral: "#5b6678",
-  };
-
   const primitives: FlowPrimitives = {
     hLines: [],
     vLines: [],
@@ -637,26 +613,25 @@ export function buildFlowLayout(
     pills: [],
   };
 
-  const addH = (x1: number, x2: number, y: number, color: string, tone: FlowTone, dashed = true) => {
+  const addH = (x1: number, x2: number, y: number, tone: FlowTone, dashed = true) => {
     const x = Math.round(Math.min(x1, x2));
     const w = Math.max(2, Math.round(Math.abs(x2 - x1)));
-    primitives.hLines.push({ x, y: Math.round(y), w, color, tone, dashed });
+    primitives.hLines.push({ x, y: Math.round(y), w, tone, dashed });
   };
 
-  const addV = (x: number, y1: number, y2: number, color: string, tone: FlowTone, dashed = true) => {
+  const addV = (x: number, y1: number, y2: number, tone: FlowTone, dashed = true) => {
     const y = Math.round(Math.min(y1, y2));
     const h = Math.max(2, Math.round(Math.abs(y2 - y1)));
-    primitives.vLines.push({ x: Math.round(x), y, h, color, tone, dashed });
+    primitives.vLines.push({ x: Math.round(x), y, h, tone, dashed });
   };
 
-  const addULoop = (x: number, y: number, w: number, h: number, side: FlowSide, color: string, tone: FlowTone) => {
+  const addULoop = (x: number, y: number, w: number, h: number, side: FlowSide, tone: FlowTone) => {
     primitives.uLoops.push({
       x: Math.round(x),
       y: Math.round(y),
       w: Math.max(8, Math.round(w)),
       h: Math.max(8, Math.round(h)),
       side,
-      color,
       tone,
     });
   };
@@ -673,8 +648,6 @@ export function buildFlowLayout(
     cx: number,
     cy: number,
     text: string,
-    strokeColor: string,
-    textColor: string,
     tone: FlowTone,
     nudgeAxis: "x" | "y" = "y",
   ) => {
@@ -736,8 +709,6 @@ export function buildFlowLayout(
       cy: Math.round(by),
       w: Math.round(approxW),
       text: display,
-      borderColor: strokeColor,
-      textColor,
       tone,
     });
   };
@@ -746,8 +717,8 @@ export function buildFlowLayout(
     primitives.ports.push({ cx: Math.round(cx), cy: Math.round(cy), glyph });
   };
 
-  const addArrowHead = (x: number, y: number, dir: FlowArrowDir, color: string, tone: FlowTone) => {
-    primitives.arrows.push({ x: Math.round(x), y: Math.round(y), dir, color, tone });
+  const addArrowHead = (x: number, y: number, dir: FlowArrowDir, tone: FlowTone) => {
+    primitives.arrows.push({ x: Math.round(x), y: Math.round(y), dir, tone });
   };
 
   // 1. Start -> Step 1
@@ -757,12 +728,12 @@ export function buildFlowLayout(
     const dst = nodes.get(firstLayerIds[0]);
     if (dst) {
       if (!isLR) {
-        addV(startNode.cx, startNode.y + startNode.h, dst.y - 6, C.neutral, "neutral", true);
-        addArrowHead(dst.cx, dst.y - 1, "down", C.neutral, "neutral");
+        addV(startNode.cx, startNode.y + startNode.h, dst.y - 6, "neutral", true);
+        addArrowHead(dst.cx, dst.y - 1, "down", "neutral");
         addPortBadge(startNode.cx, (startNode.y + startNode.h + dst.y) / 2, "T");
       } else {
-        addH(startNode.x + startNode.w, dst.x - 6, startNode.cy, C.neutral, "neutral", true);
-        addArrowHead(dst.x - 1, dst.cy, "right", C.neutral, "neutral");
+        addH(startNode.x + startNode.w, dst.x - 6, startNode.cy, "neutral", true);
+        addArrowHead(dst.x - 1, dst.cy, "right", "neutral");
         addPortBadge((startNode.x + startNode.w + dst.x) / 2, startNode.cy, "T");
       }
     }
@@ -782,22 +753,20 @@ export function buildFlowLayout(
       const midY = hasCond ? y1 + 38 : y1 + (y2 - y1) * 0.5;
       const minX = Math.min(...dstNodes.map((n) => n.cx));
       const maxX = Math.max(...dstNodes.map((n) => n.cx));
-      addV(src.cx, y1, midY, C.pass, "pass", true);
-      addH(minX, maxX, midY, C.pass, "pass", true);
+      addV(src.cx, y1, midY, "pass", true);
+      addH(minX, maxX, midY, "pass", true);
       addBadge(
         src.cx,
         y1 + (midY - y1) * 0.48,
         hasCond ? "Default: both (parallel)" : "∥ Parallel",
-        C.pass,
-        C.passText,
         "pass",
       );
       dstNodes.forEach((dn) => {
-        addV(dn.cx, midY, dn.y - 6, C.pass, "pass", true);
-        addArrowHead(dn.cx, dn.y - 1, "down", C.pass, "pass");
+        addV(dn.cx, midY, dn.y - 6, "pass", true);
+        addArrowHead(dn.cx, dn.y - 1, "down", "pass");
         const condEdge = forkCondByPair.get(`${srcId}->${dn.id}`);
         if (condEdge?.when) {
-          addBadge(dn.cx, midY + (dn.y - midY) * 0.44, `or: ${condEdge.when}`, C.skip, C.skipText, "skip");
+          addBadge(dn.cx, midY + (dn.y - midY) * 0.44, `or: ${condEdge.when}`, "skip");
         }
       });
     } else {
@@ -806,27 +775,23 @@ export function buildFlowLayout(
       const midX = hasCond ? x1 + 48 : x1 + (x2 - x1) * 0.5;
       const minY = Math.min(...dstNodes.map((n) => n.cy));
       const maxY = Math.max(...dstNodes.map((n) => n.cy));
-      addH(x1, midX, src.cy, C.pass, "pass", true);
-      addV(midX, minY, maxY, C.pass, "pass", true);
+      addH(x1, midX, src.cy, "pass", true);
+      addV(midX, minY, maxY, "pass", true);
       addBadge(
         x1 + (midX - x1) * 0.48,
         src.cy - 14,
         hasCond ? "Default: both (parallel)" : "∥ Parallel",
-        C.pass,
-        C.passText,
         "pass",
       );
       dstNodes.forEach((dn) => {
-        addH(midX, dn.x - 6, dn.cy, C.pass, "pass", true);
-        addArrowHead(dn.x - 1, dn.cy, "right", C.pass, "pass");
+        addH(midX, dn.x - 6, dn.cy, "pass", true);
+        addArrowHead(dn.x - 1, dn.cy, "right", "pass");
         const condEdge = forkCondByPair.get(`${srcId}->${dn.id}`);
         if (condEdge?.when) {
           addBadge(
             midX + (dn.x - midX) * 0.5,
             dn.cy - 14,
             `or: ${condEdge.when}`,
-            C.skip,
-            C.skipText,
             "skip",
             "x",
           );
@@ -855,15 +820,15 @@ export function buildFlowLayout(
         const y2 = dst.y - 6;
         const midY = (y1 + y2) / 2;
         if (Math.abs(src.cx - dst.cx) < 1) {
-          addV(src.cx, y1, y2, C.pass, "pass", true);
+          addV(src.cx, y1, y2, "pass", true);
         } else {
-          addV(src.cx, y1, midY, C.pass, "pass", true);
-          addH(src.cx, dst.cx, midY, C.pass, "pass", true);
-          addV(dst.cx, midY, y2, C.pass, "pass", true);
+          addV(src.cx, y1, midY, "pass", true);
+          addH(src.cx, dst.cx, midY, "pass", true);
+          addV(dst.cx, midY, y2, "pass", true);
         }
-        addArrowHead(dst.cx, dst.y - 1, "down", C.pass, "pass");
+        addArrowHead(dst.cx, dst.y - 1, "down", "pass");
         if (whenExpr) {
-          addBadge((src.cx + dst.cx) / 2, midY - 4, whenExpr, C.pass, C.passText, "pass");
+          addBadge((src.cx + dst.cx) / 2, midY - 4, whenExpr, "pass");
         } else {
           addPortBadge((src.cx + dst.cx) / 2, midY - 4, "T");
         }
@@ -872,15 +837,15 @@ export function buildFlowLayout(
         const x2 = dst.x - 6;
         const midX = (x1 + x2) / 2;
         if (Math.abs(src.cy - dst.cy) < 1) {
-          addH(x1, x2, src.cy, C.pass, "pass", true);
+          addH(x1, x2, src.cy, "pass", true);
         } else {
-          addH(x1, midX, src.cy, C.pass, "pass", true);
-          addV(midX, src.cy, dst.cy, C.pass, "pass", true);
-          addH(midX, x2, dst.cy, C.pass, "pass", true);
+          addH(x1, midX, src.cy, "pass", true);
+          addV(midX, src.cy, dst.cy, "pass", true);
+          addH(midX, x2, dst.cy, "pass", true);
         }
-        addArrowHead(dst.x - 1, dst.cy, "right", C.pass, "pass");
+        addArrowHead(dst.x - 1, dst.cy, "right", "pass");
         if (whenExpr) {
-          addBadge(midX, (src.cy + dst.cy) / 2, whenExpr, C.pass, C.passText, "pass");
+          addBadge(midX, (src.cy + dst.cy) / 2, whenExpr, "pass");
         } else {
           addPortBadge(midX, (src.cy + dst.cy) / 2, "T");
         }
@@ -899,12 +864,12 @@ export function buildFlowLayout(
         const minX = Math.min(...srcNodes.map((n) => n.cx));
         const maxX = Math.max(...srcNodes.map((n) => n.cx));
         srcNodes.forEach((sn) => {
-          addV(sn.cx, sn.y + sn.h, midY, C.pass, "pass", true);
+          addV(sn.cx, sn.y + sn.h, midY, "pass", true);
         });
-        addH(minX, maxX, midY, C.pass, "pass", true);
-        addV(dst.cx, midY, y2, C.pass, "pass", true);
-        addArrowHead(dst.cx, dst.y - 1, "down", C.pass, "pass");
-        addBadge(dst.cx, midY + (y2 - midY) * 0.42, joinTxt, C.pass, C.passText, "pass");
+        addH(minX, maxX, midY, "pass", true);
+        addV(dst.cx, midY, y2, "pass", true);
+        addArrowHead(dst.cx, dst.y - 1, "down", "pass");
+        addBadge(dst.cx, midY + (y2 - midY) * 0.42, joinTxt, "pass");
       } else {
         const x1 = Math.max(...srcNodes.map((n) => n.x + n.w));
         const x2 = dst.x - 6;
@@ -912,12 +877,12 @@ export function buildFlowLayout(
         const minY = Math.min(...srcNodes.map((n) => n.cy));
         const maxY = Math.max(...srcNodes.map((n) => n.cy));
         srcNodes.forEach((sn) => {
-          addH(sn.x + sn.w, midX, sn.cy, C.pass, "pass", true);
+          addH(sn.x + sn.w, midX, sn.cy, "pass", true);
         });
-        addV(midX, minY, maxY, C.pass, "pass", true);
-        addH(midX, x2, dst.cy, C.pass, "pass", true);
-        addArrowHead(dst.x - 1, dst.cy, "right", C.pass, "pass");
-        addBadge(midX + (x2 - midX) * 0.5, dst.cy - 14, joinTxt, C.pass, C.passText, "pass");
+        addV(midX, minY, maxY, "pass", true);
+        addH(midX, x2, dst.cy, "pass", true);
+        addArrowHead(dst.x - 1, dst.cy, "right", "pass");
+        addBadge(midX + (x2 - midX) * 0.5, dst.cy - 14, joinTxt, "pass");
       }
     }
   });
@@ -930,29 +895,28 @@ export function buildFlowLayout(
     p1Main: number,
     p2Edge: number,
     p2Main: number,
-    color: string,
     tone: FlowTone,
   ) => {
     if (side === "left") {
       const innerX = Math.min(p1Edge, p2Edge);
-      addULoop(laneCoord, Math.min(p1Main, p2Main), innerX - laneCoord, Math.abs(p2Main - p1Main), "left", color, tone);
-      if (p1Edge > innerX + 1) addH(innerX, p1Edge, p1Main, color, tone, true);
-      if (p2Edge > innerX + 1) addH(innerX, p2Edge, p2Main, color, tone, true);
+      addULoop(laneCoord, Math.min(p1Main, p2Main), innerX - laneCoord, Math.abs(p2Main - p1Main), "left", tone);
+      if (p1Edge > innerX + 1) addH(innerX, p1Edge, p1Main, tone, true);
+      if (p2Edge > innerX + 1) addH(innerX, p2Edge, p2Main, tone, true);
     } else if (side === "right") {
       const innerX = Math.max(p1Edge, p2Edge);
-      addULoop(innerX, Math.min(p1Main, p2Main), laneCoord - innerX, Math.abs(p2Main - p1Main), "right", color, tone);
-      if (p1Edge < innerX - 1) addH(p1Edge, innerX, p1Main, color, tone, true);
-      if (p2Edge < innerX - 1) addH(p2Edge, innerX, p2Main, color, tone, true);
+      addULoop(innerX, Math.min(p1Main, p2Main), laneCoord - innerX, Math.abs(p2Main - p1Main), "right", tone);
+      if (p1Edge < innerX - 1) addH(p1Edge, innerX, p1Main, tone, true);
+      if (p2Edge < innerX - 1) addH(p2Edge, innerX, p2Main, tone, true);
     } else if (side === "top") {
       const innerY = Math.min(p1Edge, p2Edge);
-      addULoop(Math.min(p1Main, p2Main), laneCoord, Math.abs(p2Main - p1Main), innerY - laneCoord, "top", color, tone);
-      if (p1Edge > innerY + 1) addV(p1Main, innerY, p1Edge, color, tone, true);
-      if (p2Edge > innerY + 1) addV(p2Main, innerY, p2Edge, color, tone, true);
+      addULoop(Math.min(p1Main, p2Main), laneCoord, Math.abs(p2Main - p1Main), innerY - laneCoord, "top", tone);
+      if (p1Edge > innerY + 1) addV(p1Main, innerY, p1Edge, tone, true);
+      if (p2Edge > innerY + 1) addV(p2Main, innerY, p2Edge, tone, true);
     } else {
       const innerY = Math.max(p1Edge, p2Edge);
-      addULoop(Math.min(p1Main, p2Main), innerY, Math.abs(p2Main - p1Main), laneCoord - innerY, "bottom", color, tone);
-      if (p1Edge < innerY - 1) addV(p1Main, p1Edge, innerY, color, tone, true);
-      if (p2Edge < innerY - 1) addV(p2Main, p2Edge, innerY, color, tone, true);
+      addULoop(Math.min(p1Main, p2Main), innerY, Math.abs(p2Main - p1Main), laneCoord - innerY, "bottom", tone);
+      if (p1Edge < innerY - 1) addV(p1Main, p1Edge, innerY, tone, true);
+      if (p2Edge < innerY - 1) addV(p2Main, p2Edge, innerY, tone, true);
     }
   };
 
@@ -968,26 +932,26 @@ export function buildFlowLayout(
     if (!isLR) {
       if (isNear) {
         const laneX = CENTER - mainBreadth / 2 - 38 - lIdx * SIDE_LANE_STEP;
-        emitSideLoop("left", laneX, src.x, src.cy, dst.x - 6, dst.cy, C.skip, "skip");
-        addArrowHead(dst.x - 1, dst.cy, "right", C.skip, "skip");
-        addBadge(laneX, (src.cy + dst.cy) / 2, b.label, C.skip, C.skipText, "skip");
+        emitSideLoop("left", laneX, src.x, src.cy, dst.x - 6, dst.cy, "skip");
+        addArrowHead(dst.x - 1, dst.cy, "right", "skip");
+        addBadge(laneX, (src.cy + dst.cy) / 2, b.label, "skip");
       } else {
         const laneX = CENTER + mainBreadth / 2 + 38 + lIdx * SIDE_LANE_STEP;
-        emitSideLoop("right", laneX, src.x + src.w, src.cy, dst.x + dst.w + 6, dst.cy, C.skip, "skip");
-        addArrowHead(dst.x + dst.w + 1, dst.cy, "left", C.skip, "skip");
-        addBadge(laneX, (src.cy + dst.cy) / 2, b.label, C.skip, C.skipText, "skip");
+        emitSideLoop("right", laneX, src.x + src.w, src.cy, dst.x + dst.w + 6, dst.cy, "skip");
+        addArrowHead(dst.x + dst.w + 1, dst.cy, "left", "skip");
+        addBadge(laneX, (src.cy + dst.cy) / 2, b.label, "skip");
       }
     } else {
       if (isNear) {
         const laneY = CENTER - mainBreadth / 2 - 38 - lIdx * SIDE_LANE_STEP;
-        emitSideLoop("top", laneY, src.y, src.cx, dst.y - 6, dst.cx, C.skip, "skip");
-        addArrowHead(dst.cx, dst.y - 1, "down", C.skip, "skip");
-        addBadge((src.cx + dst.cx) / 2, laneY, b.label, C.skip, C.skipText, "skip", "x");
+        emitSideLoop("top", laneY, src.y, src.cx, dst.y - 6, dst.cx, "skip");
+        addArrowHead(dst.cx, dst.y - 1, "down", "skip");
+        addBadge((src.cx + dst.cx) / 2, laneY, b.label, "skip", "x");
       } else {
         const laneY = CENTER + mainBreadth / 2 + 38 + lIdx * SIDE_LANE_STEP;
-        emitSideLoop("bottom", laneY, src.y + src.h, src.cx, dst.y + dst.h + 6, dst.cx, C.skip, "skip");
-        addArrowHead(dst.cx, dst.y + dst.h + 1, "up", C.skip, "skip");
-        addBadge((src.cx + dst.cx) / 2, laneY, b.label, C.skip, C.skipText, "skip", "x");
+        emitSideLoop("bottom", laneY, src.y + src.h, src.cx, dst.y + dst.h + 6, dst.cx, "skip");
+        addArrowHead(dst.cx, dst.y + dst.h + 1, "up", "skip");
+        addBadge((src.cx + dst.cx) / 2, laneY, b.label, "skip", "x");
       }
     }
   });
@@ -1005,32 +969,32 @@ export function buildFlowLayout(
         const laneX = CENTER - mainBreadth / 2 - 38 - lIdx * SIDE_LANE_STEP;
         const sy = isSelf ? src.y + src.h * 0.72 : src.cy + 8;
         const ey = isSelf ? dst.y + dst.h * 0.28 : dst.cy - 8;
-        emitSideLoop("left", laneX, src.x, sy, dst.x - 6, ey, C.fail, "fail");
-        addArrowHead(dst.x - 1, ey, "right", C.fail, "fail");
-        addBadge(laneX, (sy + ey) / 2, loop.label, C.fail, C.failText, "fail");
+        emitSideLoop("left", laneX, src.x, sy, dst.x - 6, ey, "fail");
+        addArrowHead(dst.x - 1, ey, "right", "fail");
+        addBadge(laneX, (sy + ey) / 2, loop.label, "fail");
       } else {
         const laneX = CENTER + mainBreadth / 2 + 38 + lIdx * SIDE_LANE_STEP;
         const sy = isSelf ? src.y + src.h * 0.72 : src.cy + 8;
         const ey = isSelf ? dst.y + dst.h * 0.28 : dst.cy - 8;
-        emitSideLoop("right", laneX, src.x + src.w, sy, dst.x + dst.w + 6, ey, C.fail, "fail");
-        addArrowHead(dst.x + dst.w + 1, ey, "left", C.fail, "fail");
-        addBadge(laneX, (sy + ey) / 2, loop.label, C.fail, C.failText, "fail");
+        emitSideLoop("right", laneX, src.x + src.w, sy, dst.x + dst.w + 6, ey, "fail");
+        addArrowHead(dst.x + dst.w + 1, ey, "left", "fail");
+        addBadge(laneX, (sy + ey) / 2, loop.label, "fail");
       }
     } else {
       if (isNear) {
         const laneY = CENTER - mainBreadth / 2 - 38 - lIdx * SIDE_LANE_STEP;
         const sx = isSelf ? src.x + src.w * 0.72 : src.cx + 8;
         const ex = isSelf ? dst.x + dst.w * 0.28 : dst.cx - 8;
-        emitSideLoop("top", laneY, src.y, sx, dst.y - 6, ex, C.fail, "fail");
-        addArrowHead(ex, dst.y - 1, "down", C.fail, "fail");
-        addBadge((sx + ex) / 2, laneY, loop.label, C.fail, C.failText, "fail", "x");
+        emitSideLoop("top", laneY, src.y, sx, dst.y - 6, ex, "fail");
+        addArrowHead(ex, dst.y - 1, "down", "fail");
+        addBadge((sx + ex) / 2, laneY, loop.label, "fail", "x");
       } else {
         const laneY = CENTER + mainBreadth / 2 + 38 + lIdx * SIDE_LANE_STEP;
         const sx = isSelf ? src.x + src.w * 0.72 : src.cx + 8;
         const ex = isSelf ? dst.x + dst.w * 0.28 : dst.cx - 8;
-        emitSideLoop("bottom", laneY, src.y + src.h, sx, dst.y + dst.h + 6, ex, C.fail, "fail");
-        addArrowHead(ex, dst.y + dst.h + 1, "up", C.fail, "fail");
-        addBadge((sx + ex) / 2, laneY, loop.label, C.fail, C.failText, "fail", "x");
+        emitSideLoop("bottom", laneY, src.y + src.h, sx, dst.y + dst.h + 6, ex, "fail");
+        addArrowHead(ex, dst.y + dst.h + 1, "up", "fail");
+        addBadge((sx + ex) / 2, laneY, loop.label, "fail", "x");
       }
     }
   });
@@ -1041,25 +1005,24 @@ export function buildFlowLayout(
     const dst = nodes.get(`__TERM_${se.side}_${se.termId}__`);
     if (!src || !dst) return;
     const isAbort = se.termId === "ABORT";
-    const stroke = isAbort ? C.fail : C.warn;
     const tone: FlowTone = isAbort ? "fail" : "warn";
     const isNear = se.side === nearSideKey;
     if (!isLR) {
       const sx = isNear ? src.x : src.x + src.w;
       const ex = isNear ? dst.x + dst.w + 6 : dst.x - 6;
       const midX = isNear ? ex + 16 : ex - 16;
-      addH(sx, midX, src.cy, stroke, tone, true);
-      addV(midX, src.cy, dst.cy, stroke, tone, true);
-      addH(midX, ex, dst.cy, stroke, tone, true);
-      addArrowHead(isNear ? dst.x + dst.w + 1 : dst.x - 1, dst.cy, isNear ? "left" : "right", stroke, tone);
+      addH(sx, midX, src.cy, tone, true);
+      addV(midX, src.cy, dst.cy, tone, true);
+      addH(midX, ex, dst.cy, tone, true);
+      addArrowHead(isNear ? dst.x + dst.w + 1 : dst.x - 1, dst.cy, isNear ? "left" : "right", tone);
     } else {
       const sy = isNear ? src.y : src.y + src.h;
       const ey = isNear ? dst.y + dst.h + 6 : dst.y - 6;
       const midY = isNear ? ey + 16 : ey - 16;
-      addV(src.cx, sy, midY, stroke, tone, true);
-      addH(src.cx, dst.cx, midY, stroke, tone, true);
-      addV(dst.cx, midY, ey, stroke, tone, true);
-      addArrowHead(dst.cx, isNear ? dst.y + dst.h + 1 : dst.y - 1, isNear ? "up" : "down", stroke, tone);
+      addV(src.cx, sy, midY, tone, true);
+      addH(src.cx, dst.cx, midY, tone, true);
+      addV(dst.cx, midY, ey, tone, true);
+      addArrowHead(dst.cx, isNear ? dst.y + dst.h + 1 : dst.y - 1, isNear ? "up" : "down", tone);
     }
   });
 
@@ -1080,9 +1043,6 @@ export function buildFlowLayout(
         h: Math.round(n.h),
         text: txt,
         kind: "start",
-        bg: C.pillBg,
-        borderColor: "#3a4150",
-        textColor: C.ink,
         tone: "neutral",
       });
     } else if (n.kind === "end") {
@@ -1093,15 +1053,10 @@ export function buildFlowLayout(
         h: Math.round(n.h),
         text: "Complete Workflow",
         kind: "end",
-        bg: C.cardBg,
-        borderColor: C.pass,
-        textColor: C.passText,
         tone: "pass",
       });
     } else if (n.kind === "side_term") {
       const isAbort = n.termId === "ABORT";
-      const stroke = isAbort ? C.fail : C.warn;
-      const textCol = isAbort ? C.failText : C.warnText;
       const label = isAbort ? "Abort Workflow" : "Escalate to Human";
       primitives.pills.push({
         x: Math.round(n.x),
@@ -1110,9 +1065,6 @@ export function buildFlowLayout(
         h: Math.round(n.h),
         text: `⚠ ${label}`,
         kind: isAbort ? "abort" : "escalation",
-        bg: C.cardBg,
-        borderColor: stroke,
-        textColor: textCol,
         tone: isAbort ? "fail" : "warn",
       });
     }

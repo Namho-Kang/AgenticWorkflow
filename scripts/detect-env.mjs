@@ -665,10 +665,6 @@ function scanAgentDirs(dirs) {
   return { agents: uniqueStrings(agents), models: uniqueStrings(models) };
 }
 
-function scanMarkdownAgents(dirs) {
-  return scanAgentDirs(dirs);
-}
-
 function parseCodexConfigAgents(tomlText) {
   if (!tomlText) return { agents: [], models: [] };
   const agents = [];
@@ -1064,7 +1060,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   // 2. OpenAI Codex CLI
   {
-    const base = baseRegistry.runtimes?.codex || {};
     const binInfo = findBinary(cliSpecs.codex);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
@@ -1139,7 +1134,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   // 4. OpenCode
   {
-    const base = baseRegistry.runtimes?.opencode || {};
     const binInfo = findBinary(cliSpecs.opencode);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
@@ -1187,7 +1181,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   // 5. Hermes
   {
-    const base = baseRegistry.runtimes?.hermes || {};
     const binInfo = findBinary(cliSpecs.hermes);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;
@@ -1216,7 +1209,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   // 6. Kiro (live `kiro-cli chat --list-models` + .md/.json agents in project & global ~/.kiro/agents)
   {
-    const base = baseRegistry.runtimes?.kiro || {};
     const kiroCliBin = findBinary(['kiro-cli']);
     const binInfo = kiroCliBin || findBinary(['kiro']);
     const bin = binInfo?.name || null;
@@ -1252,7 +1244,6 @@ function detectEnvironment({ projectDir, configPath, noOllama }) {
 
   // 7. Openbot & Grokbot
   for (const rtId of ['openbot', 'grokbot']) {
-    const base = baseRegistry.runtimes?.[rtId] || {};
     const binInfo = findBinary(cliSpecs[rtId]);
     const bin = binInfo?.name || null;
     const resolvedPath = binInfo?.path || null;

@@ -30,17 +30,17 @@ You can also click **Install** in **AgenticWorkflow Studio (`index.html`)** to p
 
 ## 2. Supported Runtimes & Capability Matrix
 
-Defined in [`runtime-profiles.json`](./runtime-profiles.json):
+Defined in [`spec/runtime-profiles.json`](../spec/runtime-profiles.json):
 
 | Runtime ID | Name | Model Discovery | Supported Efforts | Installed Files |
 | :--- | :--- | :--- | :--- | :--- |
 | `portable` | Portable / Custom | Aggregates live-detected host & Ollama models *(custom allowed)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml` |
-| `claude-code` | Claude Code | Live via `claude` CLI + `~/.claude.json` + evergreen aliases | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.claude/agents/<step>.md`, `CLAUDE.md` |
-| `codex` | OpenAI Codex CLI | Live via `codex app-server` + `~/.codex/models_cache.json` + `config.toml` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | `.agenticWorkflows/<id>.yaml`, `.codex/agents/<step>.toml`, `AGENTS.md` |
-| `antigravity` | Antigravity | Live via `agy models` + settings | `low`, `medium`, `high`, `xhigh` | `.agents/skills/<id>/SKILL.md`, `.agents/skills/<id>/references/workflow.yaml` |
-| `opencode` | OpenCode | Live via `opencode models` + `opencode.json` + Ollama | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.opencode/agents/<step>.md`, `AGENTS.md` |
-| `hermes` | Hermes Agent | Live via `~/.hermes/config.yaml` + Ollama | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.hermes/skills/<id>/SKILL.md`, `.hermes/workflow-profile.yaml` |
-| `kiro` | Kiro | Live via `~/.kiro/settings/cli.json` + `.kiro/agents/*.json` | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.kiro/steering/<id>.md`, `.kiro/agents/<step>.json` |
+| `claude-code` | Claude Code | Live via `claude` CLI + `~/.claude.json` + evergreen aliases | `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` | `.agenticWorkflows/<id>.yaml`, `.claude/commands/wf-*.md`, `CLAUDE.md` |
+| `codex` | OpenAI Codex CLI | Live via `codex app-server` + `~/.codex/models_cache.json` + `config.toml` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` | `.agenticWorkflows/<id>.yaml`, `.codex/prompts/wf-*.md`, `AGENTS.md` |
+| `antigravity` | Antigravity | Live via `agy models` + settings | `low`, `medium`, `high`, `xhigh` | `.agents/skills/<id>/SKILL.md`, `.agents/skills/<id>/references/workflow.yaml`, `.agents/workflows/wf-*.md` |
+| `opencode` | OpenCode | Live via `opencode models` + `opencode.json` + Ollama | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.opencode/commands/wf-*.md`, `AGENTS.md` |
+| `hermes` | Hermes Agent | Live via `~/.hermes/config.yaml` + Ollama | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.hermes/skills/<id>/SKILL.md` |
+| `kiro` | Kiro | Live via `kiro-cli chat --list-models` + `~/.kiro/settings/cli.json` + `.kiro/agents/*` | `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.kiro/steering/<id>.md`, `.kiro/prompts/wf-*.md` |
 | `openbot` | Openbot | Live / custom | `none`, `low`, `medium`, `high`, `xhigh`, `max` | `.agenticWorkflows/<id>.yaml`, `.openbot/workflows/<id>.adapter.yaml` |
 | `grokbot` | Grokbot | Live / custom | `low`, `medium`, `high`, `xhigh` | `.agenticWorkflows/<id>.yaml`, `.grokbot/workflows/<id>.adapter.yaml` |
 
@@ -49,25 +49,25 @@ Defined in [`runtime-profiles.json`](./runtime-profiles.json):
 ## 3. Runtime-Specific Notes
 
 ### Claude Code (`--runtime claude-code`)
-- Generates `.claude/agents/<step>.md` with YAML frontmatter (`name`, `description`, `model`, `effort`) and safely merges an idempotent workflow section into `CLAUDE.md` using marker comments (`<!-- agenticworkflow:<id>:start -->`).
+- Generates `.claude/commands/wf-<id>*.md` per workflow and single-step command, and safely merges an idempotent workflow section into `CLAUDE.md` using marker comments (`<!-- agenticworkflow:<id>:start -->`).
 - Supports `xhigh`, `max`, and `ultracode` (`xhigh` reasoning + autonomous multi-subagent orchestration via `/effort ultracode`).
 
 ### OpenAI Codex CLI (`--runtime codex`)
-- Generates `.codex/agents/<step>.toml` with `name`, `description`, `model`, `model_reasoning_effort`, and `developer_instructions`, plus an idempotent section in `AGENTS.md`.
+- Generates `.codex/prompts/wf-<id>*.md` chat commands and an idempotent section in `AGENTS.md` (with existing `.codex/agents/*` & `config.toml` agents auto-discovered).
 - Supports `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`. Workflows declaring `max` or `ultracode` automatically fall back to `xhigh`.
 
 ### Antigravity (`--runtime antigravity`)
-- Generates a self-contained skill bundle at `.agents/skills/<workflow-id>/SKILL.md` alongside `references/workflow.yaml`.
-- Maps portable models to Antigravity subagent tiers (`pro`, `flash`, `flash_lite`, `inherit`).
+- Generates a self-contained skill bundle at `.agents/skills/<workflow-id>/SKILL.md` alongside `references/workflow.yaml` and `.agents/workflows/wf-<id>*.md` slash commands.
+- Maps portable models via host-detected `agy models`.
 
 ### OpenCode (`--runtime opencode`)
-- Generates `.opencode/agents/<step>.md` with `mode: subagent`, `model` (`provider/model`), `variant`, and `reasoningEffort`, plus an idempotent section in `AGENTS.md`.
+- Generates `.opencode/commands/wf-<id>*.md` commands and an idempotent section in `AGENTS.md`.
 
 ### Hermes Agent (`--runtime hermes`)
-- Generates an `agentskills.io`-compatible `.hermes/skills/<id>/SKILL.md` and `.hermes/workflow-profile.yaml` mapping each step's `agent`, `model`, and `effort`.
+- Generates an `agentskills.io`-compatible `.hermes/skills/<id>/SKILL.md` and per-step files under `.hermes/skills/<id>/steps/<step>.md`.
 
 ### Kiro (`--runtime kiro`)
-- Generates `.kiro/steering/<id>.md` for persistent workflow rules and `.kiro/agents/<step>.json` per step.
+- Generates `.kiro/steering/<id>.md` for persistent workflow rules and `@wf-<id>-<step>` per-step prompt files in `.kiro/prompts/`.
 
 ### Openbot & Grokbot (`--runtime openbot` / `--runtime grokbot`)
 - Installs `.agenticWorkflows/<id>.yaml` alongside `.<runtime>/workflows/<id>.adapter.yaml` with resolved step agent, model, and effort values.

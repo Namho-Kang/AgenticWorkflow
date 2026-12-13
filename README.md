@@ -28,10 +28,10 @@ Open `http://127.0.0.1:9090` in your browser. Running locally detects your insta
 
 ```bash
 # Run a workflow once
-node scripts/workflow-runner.mjs --once --workflow examples/workflow.yaml
+node scripts/workflow-runner.mjs --once examples/workflow.yaml
 
 # Run cron schedules & webhook triggers as a background daemon
-node scripts/workflow-runner.mjs --daemon --dir .agenticWorkflows --port 0
+node scripts/workflow-runner.mjs --daemon --dir .agenticWorkflows
 ```
 
 ### Herdr Desktop App Mods

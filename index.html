@@ -6607,7 +6607,6 @@ steps:
       workspaceLists: { assignees: [], variables: [], variableOptions: {}, sources: [] },
       customAgentSteps: new Set(),
       customModelSteps: new Set(),
-      promptSnapshots: new Map(),
       runState: {
         status: 'idle', // idle | running | paused | done
         mode: 'dry-run', // dry-run | live
@@ -10639,80 +10638,6 @@ steps:
       return details;
     }
 
-    function getDownstreamForEachRequirements(step, doc) {
-      if (!step || !step.id || !Array.isArray(doc?.steps)) return [];
-      const reqs = [];
-      const outPrefix = `steps.${step.id}.outputs.`;
-      const commitsRef = `steps.${step.id}.commits`;
-      doc.steps.forEach((ds) => {
-        if (!ds || !ds.id || ds.id === step.id || ds.execution?.mode !== 'for_each') return;
-        const items = String(ds.execution.items || '').trim();
-        if (!items) return;
-        const dsName = ds.name || humanizeIdentifier(ds.id);
-        if (items.startsWith(outPrefix)) {
-          reqs.push({
-            kind: 'output',
-            outputName: items.slice(outPrefix.length),
-            targetStepId: ds.id,
-            targetStepName: dsName,
-            itemKey: String(ds.execution.item_key || '').trim(),
-            depField: String(ds.execution.dependency_field || '').trim(),
-          });
-        } else if (items === commitsRef) {
-          reqs.push({
-            kind: 'commits',
-            targetStepId: ds.id,
-            targetStepName: dsName,
-          });
-        }
-      });
-      return reqs;
-    }
-
-    function getPromptContextSnapshot(step, doc) {
-      return {
-        name: step?.name || '',
-        agent: step?.executor?.agent || step?.executor?.role || '',
-        wfDir: doc?.workspace?.dir || '',
-        execution: JSON.stringify(step?.execution || null),
-        inputs: JSON.stringify((step?.inputs || []).map((i) => ({ name: i?.name, from: i?.from, dir: i?.dir, path: i?.path, required: i?.required !== false }))),
-        outputs: JSON.stringify((step?.outputs || []).map((o) => ({ name: o?.name, dir: o?.dir, path: o?.path, mode: o?.mode || '' }))),
-        verification: JSON.stringify((step?.verification || []).map((v) => ({ type: v?.type, command: v?.command, rule: v?.rule, rubric: v?.rubric, message: v?.message }))),
-        downstreamForEach: JSON.stringify(getDownstreamForEachRequirements(step, doc)),
-      };
-    }
-
-    function getPromptStaleReasons(step, doc) {
-      if (!step || !step.id || step.uses) return [];
-      if (!step.instructions || !String(step.instructions).trim()) return [];
-      const current = getPromptContextSnapshot(step, doc);
-      const saved = state.promptSnapshots.get(step.id);
-      if (!saved) {
-        state.promptSnapshots.set(step.id, current);
-        return [];
-      }
-      const labels = {
-        name: 'Step name',
-        agent: 'Agent',
-        wfDir: 'Working dir',
-        execution: 'Execution mode',
-        inputs: 'Inputs',
-        outputs: 'Outputs',
-        verification: 'Verification gates',
-        downstreamForEach: 'Downstream parallel contract',
-      };
-      const changed = [];
-      Object.keys(labels).forEach((key) => {
-        if (saved[key] !== current[key]) changed.push(labels[key]);
-      });
-      return changed;
-    }
-
-    function markPromptSnapshotClean(step, doc) {
-      if (!step || !step.id) return;
-      state.promptSnapshots.set(step.id, getPromptContextSnapshot(step, doc));
-    }
-
     function generateStructuredStepPrompt(step, doc) {
       return AWF_BUILDER_CORE.generateStructuredStepPrompt(step, doc);
     }
@@ -10886,11 +10811,6 @@ steps:
         state.customModelSteps.delete(oldId);
         state.customModelSteps.add(newId);
       }
-      if (state.promptSnapshots.has(oldId)) {
-        const snap = state.promptSnapshots.get(oldId);
-        state.promptSnapshots.delete(oldId);
-        state.promptSnapshots.set(newId, snap);
-      }
       if (state.selectedStepId === oldId) state.selectedStepId = newId;
       return true;
     }
@@ -10959,21 +10879,6 @@ steps:
         });
 
         syncRetryInjectSlots(doc, prunedHints);
-        return true;
-      }
-
-      if (field === 'type') {
-        outObj.type = val;
-        const ref = `steps.${step.id}.outputs.${outObj.name}`;
-        steps.forEach((s) => {
-          if (!s || !Array.isArray(s.inputs)) return;
-          s.inputs.forEach((inp) => {
-            if (inp && inp.from === ref) {
-              inp.type = val;
-            }
-          });
-        });
-        syncRetryInjectSlots(doc);
         return true;
       }
 
@@ -12149,7 +12054,6 @@ steps:
         const isForEach = step.execution?.mode === 'for_each';
         const incomingPassCount = (incomingTransitionsMap.get(step.id) || []).filter((d) => d.kind === 'pass' || d.kind === 'parallel').length;
         const hasRetryIncoming = retryInjectInputs.length > 0 || (incomingTransitionsMap.get(step.id) || []).some((d) => d.kind === 'fail');
-        const stepStaleReasons = isSubworkflow ? [] : getPromptStaleReasons(step, doc);
 
         const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
         const stepAssigneeOptions = AWF_BUILDER_CORE.getStepAssigneeOptions(doc, step, state.workspaceLists?.assignees);
@@ -12888,36 +12792,6 @@ steps:
         });
       });
 
-      el.vbStepsList.querySelectorAll('.vb-in-field').forEach((elField) => {
-        elField.addEventListener('change', () => {
-          const sIdx = parseInt(elField.dataset.stepIdx, 10);
-          const iIdx = parseInt(elField.dataset.inIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          const inpObj = step?.inputs?.[iIdx];
-          if (!inpObj) return;
-          const field = elField.dataset.field;
-          const val = elField.value.trim();
-          if (field === 'name') {
-            if (!val || !/^[a-zA-Z0-9_{}*][a-zA-Z0-9._\-{}*]*\.[a-zA-Z0-9]+$/.test(val)) {
-              showToast('Input filename must include an extension (e.g. Feature_Ticket_{id}.md)', true);
-              elField.value = inpObj.name || '';
-              return;
-            }
-            if (step.inputs.some((other, oi) => oi !== iIdx && other && other.name === val)) {
-              showToast(`Input "${val}" already exists in ${step.id}`, true);
-              elField.value = inpObj.name || '';
-              return;
-            }
-            inpObj.name = val;
-            delete inpObj.type;
-            syncBuilderToYAML(true);
-            return;
-          }
-          inpObj[field] = val;
-          syncBuilderToYAML(false);
-        });
-      });
-
       el.vbStepsList.querySelectorAll('.vb-in-source').forEach((sel) => {
         sel.addEventListener('change', () => {
           const sIdx = parseInt(sel.dataset.stepIdx, 10);
@@ -13338,20 +13212,6 @@ steps:
         });
       });
 
-      el.vbStepsList.querySelectorAll('.vb-out-field').forEach((elField) => {
-        elField.addEventListener('change', () => {
-          const sIdx = parseInt(elField.dataset.stepIdx, 10);
-          const oIdx = parseInt(elField.dataset.outIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          if (!step) return;
-          if (syncOutputChangeInWorkflow(state.currentWorkflow, step, oIdx, elField.dataset.field, elField.value)) {
-            syncBuilderToYAML(true);
-          } else if (step.outputs?.[oIdx]) {
-            elField.value = step.outputs[oIdx][elField.dataset.field] || '';
-          }
-        });
-      });
-
       el.vbStepsList.querySelectorAll('.vb-out-del').forEach((btn) => {
         btn.addEventListener('click', () => {
           const sIdx = parseInt(btn.dataset.stepIdx, 10);
@@ -13573,44 +13433,6 @@ steps:
           if (!step || !step.trigger) return;
           step.trigger.join = sel.value;
           syncBuilderToYAML(false);
-        });
-      });
-
-      el.vbStepsList.querySelectorAll('.vb-gen-prompt').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const sIdx = parseInt(btn.dataset.stepIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          if (!step) return;
-          step.instructions = generateStructuredStepPrompt(step, state.currentWorkflow);
-          const incomingFails = (getIncomingTransitionDetails(state.currentWorkflow).get(step.id) || []).some((d) => d.kind === 'fail');
-          const hasRetrySlots = (step.inputs || []).some((i) => i && i.required === false && !i.from && !i.source);
-          if (incomingFails || hasRetrySlots) {
-            step.retry_instruction = getDefaultRetryAppendix(step);
-          }
-          markPromptSnapshotClean(step, state.currentWorkflow);
-          syncBuilderToYAML(true);
-          showToast(`Generated prompt${incomingFails || hasRetrySlots ? ' + retry appendix' : ''} for ${step.name || step.id}`);
-        });
-      });
-
-      el.vbStepsList.querySelectorAll('.vb-dismiss-prompt-stale').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const sIdx = parseInt(btn.dataset.stepIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          if (!step) return;
-          markPromptSnapshotClean(step, state.currentWorkflow);
-          renderVisualBuilder();
-        });
-      });
-
-      el.vbStepsList.querySelectorAll('.vb-gen-retry-prompt').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const sIdx = parseInt(btn.dataset.stepIdx, 10);
-          const step = state.currentWorkflow?.steps?.[sIdx];
-          if (!step) return;
-          step.retry_instruction = getDefaultRetryAppendix(step);
-          syncBuilderToYAML(true);
-          showToast(`Generated retry appendix for ${step.name || step.id}`);
         });
       });
 
@@ -14203,7 +14025,6 @@ steps:
       state.selectedStepId = null;
       state.customAgentSteps.clear();
       state.customModelSteps.clear();
-      state.promptSnapshots.clear();
       const meta = PRESET_FILES[presetKey] || null;
       state.currentFilePath = meta?.filePath || null;
       if (meta?.folder) state.loadedFolderPath = meta.folder;
@@ -14700,7 +14521,6 @@ steps:
       state.expandedBuilderSteps = new Set(['step_1']);
       state.customAgentSteps.clear();
       state.customModelSteps.clear();
-      state.promptSnapshots.clear();
       state.currentFilePath = null;
       state.isDirty = false;
       syncBuilderToYAML(true, false);
@@ -14926,7 +14746,6 @@ steps:
           state.selectedStepId = null;
           state.customAgentSteps.clear();
           state.customModelSteps.clear();
-          state.promptSnapshots.clear();
           state.currentFilePath = null;
           state.isDirty = true;
           processYAML();
@@ -14954,7 +14773,6 @@ steps:
         state.selectedStepId = null;
         state.customAgentSteps.clear();
         state.customModelSteps.clear();
-      state.promptSnapshots.clear();
         processYAML();
         showToast(`Restored ${state.importedFileName || 'imported workflow'}`);
         return;
@@ -15074,12 +14892,12 @@ steps:
         });
       }
 
-      if (profile.workspaceLists && typeof profile.workspaceLists === 'object') {
+      if (envData.workspaceLists && typeof envData.workspaceLists === 'object') {
         state.workspaceLists = {
-          assignees: AWF_BUILDER_CORE.normalizeAssignees(profile.workspaceLists.assignees),
-          variables: AWF_BUILDER_CORE.normalizeVariableNames(profile.workspaceLists.variables),
-          variableOptions: AWF_BUILDER_CORE.normalizeVariableOptions(profile.workspaceLists.variableOptions),
-          sources: Array.isArray(profile.workspaceLists.sources) ? profile.workspaceLists.sources : [],
+          assignees: AWF_BUILDER_CORE.normalizeAssignees(envData.workspaceLists.assignees),
+          variables: AWF_BUILDER_CORE.normalizeVariableNames(envData.workspaceLists.variables),
+          variableOptions: AWF_BUILDER_CORE.normalizeVariableOptions(envData.workspaceLists.variableOptions),
+          sources: Array.isArray(envData.workspaceLists.sources) ? envData.workspaceLists.sources : [],
         };
       }
 
@@ -15133,7 +14951,6 @@ steps:
       state.targetRuntime = runtimeId;
       saveStudioPrefs({ targetRuntime: runtimeId });
       state.customModelSteps.clear();
-      state.promptSnapshots.clear();
       el.runtimeSelect.value = runtimeId;
       el.installRuntimeSelect.value = runtimeId;
       const profile = getActiveRuntimeProfile(runtimeId);

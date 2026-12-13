@@ -23,7 +23,6 @@ import { getHerdrStatus, runHcCmd } from './herdr-bridge.mjs';
 import { SPEC_VERSION } from './spec-version.mjs';
 import {
   substituteVars,
-  resolveArtifactPath,
   buildStepPrompt,
   evaluateCondition,
   loadStepOutputsContext,

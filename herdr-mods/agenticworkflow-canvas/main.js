@@ -856,6 +856,38 @@ export default class AgenticWorkflowCanvas extends View {
     cx.notify();
   }
 
+  abortActiveRun() {
+    this.runSeq = (this.runSeq || 0) + 1;
+    this.abortRequested = true;
+    for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
+    this.pendingHumans.clear();
+    this.clearAllLiveResolvers("abort");
+    this.clearRejectInput();
+  }
+
+  renameTabWhenReady(termAddr, tabTitle, cx) {
+    cx.spawn(async (cx) => {
+      for (let attempt = 0; attempt < 25; attempt++) {
+        await cx.sleep(150);
+        const p = panes().find((x) => x.terminal === termAddr);
+        if (p?.tab) {
+          run("tab.rename", { id: p.tab, name: tabTitle });
+          break;
+        }
+      }
+    });
+  }
+
+  makeListCommits(stepOutputs, cwd) {
+    return async (producerId) => {
+      if (producerId && stepOutputs && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
+        const recorded = stepOutputs[producerId]?.commits;
+        if (Array.isArray(recorded)) return recorded;
+      }
+      return this.getGitCommitsFallback(cwd);
+    };
+  }
+
   clearAllLiveResolvers(outcome = "abort") {
     for (const list of this.liveResolvers.values()) {
       for (const entry of list) {
@@ -959,16 +991,7 @@ export default class AgenticWorkflowCanvas extends View {
     }
 
     // Rename the new tab once Herdr finishes attaching the pane asynchronously
-    cx.spawn(async (cx) => {
-      for (let attempt = 0; attempt < 25; attempt++) {
-        await cx.sleep(150);
-        const p = panes().find((x) => x.terminal === termAddr);
-        if (p?.tab) {
-          run("tab.rename", { id: p.tab, name: tabTitle });
-          break;
-        }
-      }
-    });
+    this.renameTabWhenReady(termAddr, tabTitle, cx);
 
     let manualResult = null;
     let removeResolver = () => {};
@@ -1203,13 +1226,7 @@ export default class AgenticWorkflowCanvas extends View {
     const activeRunId = runId || makeRunId();
     const cwd = cwdOverride || this.resolveWorkingDir(st, doc, filePath);
     const listMatches = this.makeListMatches(cwd);
-    const listCommits = async (producerId) => {
-      if (producerId && stepOutputs && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
-        const recorded = stepOutputs[producerId]?.commits;
-        if (Array.isArray(recorded)) return recorded;
-      }
-      return this.getGitCommitsFallback(cwd);
-    };
+    const listCommits = this.makeListCommits(stepOutputs, cwd);
     const extraCtx = {
       run: { id: activeRunId },
       workspace: doc?.workspace || {},
@@ -2247,12 +2264,11 @@ export default class AgenticWorkflowCanvas extends View {
   }
 
   resetWorkflowRun(cx) {
-    this.runSeq = (this.runSeq || 0) + 1;
-    this.abortRequested = true;
-    for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
-    this.pendingHumans.clear();
-    this.clearAllLiveResolvers("abort");
-    this.clearRejectInput();
+    this.abortActiveRun();
+    this.resumableCheckpoint = null;
+    this.activeRunCheckpoint = null;
+    this.panX = 0;
+    this.panY = 0;
     updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
     cx.notify();
   }
@@ -2280,12 +2296,7 @@ export default class AgenticWorkflowCanvas extends View {
     const prevStepEscalation = { ...(st.stepEscalation || {}) };
 
     if (st.runStatus === "running" || st.runStatus === "paused") {
-      this.runSeq = (this.runSeq || 0) + 1;
-      this.abortRequested = true;
-      for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
-      this.pendingHumans.clear();
-      this.clearAllLiveResolvers("abort");
-      this.clearRejectInput();
+      this.abortActiveRun();
       if (!startStepId) {
         if (this.activeRunCheckpoint) {
           const snap = this.activeRunCheckpoint.build("paused");
@@ -2512,16 +2523,7 @@ export default class AgenticWorkflowCanvas extends View {
       run("terminal.keep", { terminal: termAddr, place: "tab" });
       appendLog("", `[Trigger] ${tabName} running in tab (${termAddr}).`, "ok");
       cx.notify();
-      cx.spawn(async (cx) => {
-        for (let attempt = 0; attempt < 25; attempt++) {
-          await cx.sleep(150);
-          const p = panes().find((x) => x.terminal === termAddr);
-          if (p?.tab) {
-            run("tab.rename", { id: p.tab, name: tabName });
-            break;
-          }
-        }
-      });
+      this.renameTabWhenReady(termAddr, tabName, cx);
     } catch (err) {
       appendLog("", `[Trigger] Error launching daemon: ${String(err)}`, "error");
       cx.notify();
@@ -3369,24 +3371,6 @@ export default class AgenticWorkflowCanvas extends View {
                   .on_click(() => run("pane.split", { direction: "right", mod: "agenticworkflow-builder" }))
                   .child("◧ Builder")
               )
-              .child(
-                div().id("awf-reset").px(7).py(4).rounded(7).bg("#1d2027").text_color("#848c99").text_size(10.5).cursor_pointer()
-                  .hover((s) => s.bg("#242832"))
-                  .on_click((_, cx) => {
-                    this.abortRequested = true;
-                    for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
-                    this.pendingHumans.clear();
-                    this.clearAllLiveResolvers("abort");
-                    this.clearRejectInput();
-                    this.resumableCheckpoint = null;
-                    this.activeRunCheckpoint = null;
-                    this.panX = 0;
-                    this.panY = 0;
-                    updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
-                    cx.notify();
-                  })
-                  .child("↺")
-              )
           )
       )
       // Loaded Folder Path + Workflow File Switcher Bar (floating Popup — zero layout shift!)
@@ -3460,6 +3444,7 @@ export default class AgenticWorkflowCanvas extends View {
                 const inp = this.varInputs.get(v);
                 const rawOpts = [
                   ...(Array.isArray(doc.workspace?.variableOptions?.[v]) ? doc.workspace.variableOptions[v] : []),
+                  ...(Array.isArray(doc.workspace?.variable_options?.[v]) ? doc.workspace.variable_options[v] : []),
                   ...(Array.isArray(st.workspaceLists?.variableOptions?.[v]) ? st.workspaceLists.variableOptions[v] : []),
                 ];
                 const opts = [...new Set(rawOpts.map((o) => String(o || "").trim()).filter(Boolean))];
@@ -3483,7 +3468,7 @@ export default class AgenticWorkflowCanvas extends View {
                           .cursor_pointer()
                           .on_click((_, cx) => {
                             if (inp) inp.set_value(opt);
-                            setState({ varValues: { ...(getState().varValues || {}), [v]: opt } });
+                            updateSharedState({ varValues: { ...(getOrInitSharedState().varValues || {}), [v]: opt } });
                             cx.notify();
                           })
                           .child(opt);

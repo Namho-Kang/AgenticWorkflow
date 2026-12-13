@@ -34,7 +34,7 @@ function Apply-Sparse([string]$RepoPath) {
     "herdr"  { git -C $RepoPath sparse-checkout set "/core/" "/spec/" "/scripts/" "/herdr-mods/" "/skills/" }
     "paseo"  { git -C $RepoPath sparse-checkout set "/paseo-plugin/" }
     "web"    { git -C $RepoPath sparse-checkout set "/index.html" "/core/" "/spec/" "/scripts/" "/skills/" "/examples/" }
-    "skills" { git -C $RepoPath sparse-checkout set "/spec/" "/scripts/install-skill.mjs" "/scripts/spec-version.mjs" "/skills/" }
+    "skills" { git -C $RepoPath sparse-checkout set "/scripts/install-skill.mjs" "/skills/" }
   }
 }
 

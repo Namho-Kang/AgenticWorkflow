@@ -36,8 +36,10 @@
         "sonnet[1m]": "1M context",
         "opus[1m]": "1M context"
       },
-      "efforts": ["low", "medium", "high", "xhigh", "max"],
-      "effortNotes": {},
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultracode"],
+      "effortNotes": {
+        "ultracode": "xhigh + subagents"
+      },
       "effortFallbackMap": {
         "none": "low",
         "minimal": "low"

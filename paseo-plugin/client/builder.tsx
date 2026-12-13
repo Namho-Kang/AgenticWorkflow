@@ -39,7 +39,6 @@ import {
   workflowStringifyRpc,
 } from "../shared/contracts";
 import {
-  DEFAULT_RETRY_INSTRUCTION,
   slugifyId,
   asArray,
   generateStructuredStepPrompt as buildAutoPromptPreview,
@@ -167,8 +166,6 @@ export function WorkflowBuilderCore({
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
-  const [modelPickerStepId, setModelPickerStepId] = useState<string | null>(null);
-  const [agentPickerStepId, setAgentPickerStepId] = useState<string | null>(null);
   const [customAgentSteps, setCustomAgentSteps] = useState<Record<string, boolean>>({});
   const [customModelSteps, setCustomModelSteps] = useState<Record<string, boolean>>({});
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -745,7 +742,6 @@ export function WorkflowBuilderCore({
   );
 
   const stepIds = (doc?.steps ?? []).map((s) => s.id);
-  const allTargets = [...stepIds, ...TERMINAL_TARGETS];
   const declaredVars = normalizeVariableNames([
     ...(doc?.workspace?.variables ?? []),
     ...(workspaceLists?.variables ?? []),
@@ -1765,10 +1761,9 @@ export function WorkflowBuilderCore({
             const renderStepCard = (
               step: WorkflowStep,
               idx: number,
-              opts?: { inFork?: boolean; isTwoColCard?: boolean; hideBottomConnector?: boolean },
+              opts?: { inFork?: boolean; hideBottomConnector?: boolean },
             ) => {
             const inFork = Boolean(opts?.inFork);
-            const isTwoColCard = Boolean(opts?.isTwoColCard);
             const hideBottomConnector = Boolean(opts?.hideBottomConnector);
             const expanded = Boolean(expandedSteps[step.id]);
             const skipNotes = gutterInfo.bypassByStep.get(step.id) ?? [];
@@ -1960,10 +1955,10 @@ export function WorkflowBuilderCore({
                         flexDirection: "row",
                         alignItems: "center",
                         justifyContent: "space-between",
-                        paddingHorizontal: isTwoColCard ? 9 : 12,
-                        paddingVertical: isTwoColCard ? 8 : 10,
+                        paddingHorizontal: 12,
+                        paddingVertical: 10,
                         backgroundColor: theme.colors.surface2,
-                        gap: isTwoColCard ? 6 : 8,
+                        gap: 8,
                       }}
                     >
                       <View style={{ flex: 1, gap: 2 }}>
@@ -2040,7 +2035,7 @@ export function WorkflowBuilderCore({
                       </View>
 
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                        {!isTwoColCard && idx > 0 && (
+                        {idx > 0 && (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel="Move step up"
@@ -2057,7 +2052,7 @@ export function WorkflowBuilderCore({
                             <Icon name="ArrowUp" size={14} color={theme.colors.foregroundMuted} />
                           </Pressable>
                         )}
-                        {!isTwoColCard && idx < doc.steps.length - 1 && (
+                        {idx < doc.steps.length - 1 && (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel="Move step down"
@@ -4910,7 +4905,6 @@ export function WorkflowBuilderCore({
                                   <View key={`fstep-${item.id}-${br.index}-${st.id}`}>
                                     {renderStepCard(st, sIdx, {
                                       inFork: true,
-                                      isTwoColCard: false,
                                       hideBottomConnector: true,
                                     })}
                                     {pos < br.stepIndices.length - 1 ? (
@@ -5136,48 +5130,6 @@ export function WorkflowBuilderCore({
         </Modal.Content>
       </Modal>
 
-      {/* Live Model Picker Modal */}
-      <Modal
-        title="Select Model"
-        open={Boolean(modelPickerStepId)}
-        onOpenChange={(open) => {
-          if (!open) setModelPickerStepId(null);
-        }}
-      >
-        <Modal.Content>
-          <View style={{ gap: 6 }}>
-            {["orchestrator", ...providerModels].map((m) => (
-              <Pressable
-                key={m}
-                accessibilityRole="button"
-                onPress={() => {
-                  if (!modelPickerStepId || !doc) return;
-                  const sIdx = doc.steps.findIndex((s) => s.id === modelPickerStepId);
-                  if (sIdx >= 0) {
-                    updateStep(sIdx, (s) => ({
-                      ...s,
-                      executor: { ...(s.executor ?? {}), model: m },
-                    }));
-                  }
-                  setModelPickerStepId(null);
-                }}
-                style={{
-                  padding: 10,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                }}
-              >
-                <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
-                  {m}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </Modal.Content>
-      </Modal>
-
       {/* File Extension Picker Modal */}
       <Modal
         title="File Extension"
@@ -5268,60 +5220,6 @@ export function WorkflowBuilderCore({
                 </Pressable>
               </View>
             </View>
-          </View>
-        </Modal.Content>
-      </Modal>
-
-      {/* Agent Picker Modal */}
-      <Modal
-        title={`Select Agent (${currentProviderObj?.name || selectedProvider || "Provider"})`}
-        open={Boolean(agentPickerStepId)}
-        onOpenChange={(open) => {
-          if (!open) setAgentPickerStepId(null);
-        }}
-      >
-        <Modal.Content>
-          <View style={{ gap: 6 }}>
-            {["orchestrator", ...providerAgents].map((agentName) => (
-              <Pressable
-                key={agentName}
-                accessibilityRole="button"
-                onPress={() => {
-                  const targetIdx = (doc?.steps ?? []).findIndex((s) => s.id === agentPickerStepId);
-                  if (targetIdx >= 0) {
-                    updateStep(targetIdx, (s) => ({
-                      ...s,
-                      executor: { ...(s.executor ?? {}), agent: agentName },
-                    }));
-                  }
-                  setAgentPickerStepId(null);
-                }}
-                style={{
-                  padding: 10,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 12,
-                    fontWeight: "600",
-                    color: theme.colors.foreground,
-                    fontFamily: "monospace",
-                  }}
-                >
-                  {agentName === "orchestrator" ? "Auto (orchestrator decides)" : agentName}
-                </Text>
-              </Pressable>
-            ))}
-            {providerAgents.length === 0 && (
-              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                No custom agent files detected for this provider. You can type any custom agent name
-                directly in the Agent field.
-              </Text>
-            )}
           </View>
         </Modal.Content>
       </Modal>

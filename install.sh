@@ -110,9 +110,7 @@ apply_sparse() {
       ;;
     skills)
       git -C "$repo" sparse-checkout set \
-        "/spec/" \
         "/scripts/install-skill.mjs" \
-        "/scripts/spec-version.mjs" \
         "/skills/"
       ;;
   esac

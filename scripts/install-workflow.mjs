@@ -471,10 +471,6 @@ function buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepResolutio
   return lines.join('\n');
 }
 
-function escapeTomlString(str) {
-  return String(str ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
-
 function escapeYamlScalar(str) {
   const s = String(str ?? '');
   if (/[:#\[\]{},&*!?|>\'"%@`\n]/.test(s) || s.trim() !== s || s === '') {
