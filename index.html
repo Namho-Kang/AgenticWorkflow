@@ -1370,6 +1370,8 @@
        * Edit ONLY this file, then run `node scripts/sync-core.mjs`.
        */
 
+      const DEFAULT_SPEC_VERSION = "0.4";
+
       const BUILDER_TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 
       const DEFAULT_RETRY_INSTRUCTION =
@@ -1811,6 +1813,51 @@
         return extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
       }
 
+      function syncAfterStepTriggers(doc) {
+        if (!doc || !Array.isArray(doc.steps)) return new Map();
+        const incoming = new Map();
+        for (const s of doc.steps) {
+          if (s?.id) incoming.set(s.id, []);
+        }
+        for (const src of doc.steps) {
+          if (!src?.id) continue;
+          const allTargets = [
+            ...asArray(src.transitions?.on_pass),
+            ...asArray(src.transitions?.on_fail),
+          ];
+          for (const edge of allTargets) {
+            if (!edge) continue;
+            const targets = Array.isArray(edge.parallel)
+              ? edge.parallel
+              : edge.goto
+                ? [edge.goto]
+                : [];
+            for (const tId of targets) {
+              if (!tId || BUILDER_TERMINAL_STATES.has(tId) || tId === src.id) continue;
+              const list = incoming.get(tId);
+              if (list && !list.includes(src.id)) list.push(src.id);
+            }
+          }
+        }
+        doc.steps.forEach((step, idx) => {
+          if (!step?.id || !step.trigger || typeof step.trigger !== "object") return;
+          const sources = incoming.get(step.id) || [];
+          if (step.trigger.type === "after_step") {
+            if (sources.length === 0 && idx === 0) {
+              step.trigger = { type: "manual" };
+            } else {
+              step.trigger.from = sources;
+              delete step.trigger.or_after_step;
+            }
+          } else if (sources.length > 0) {
+            step.trigger.or_after_step = sources;
+          } else {
+            delete step.trigger.or_after_step;
+          }
+        });
+        return incoming;
+      }
+
       function syncAutoStepInstructions(doc) {
         if (!doc || !Array.isArray(doc.steps)) return doc;
         const retryTargets = new Set();
@@ -1823,7 +1870,7 @@
         }
         const steps = doc.steps.map((step) => {
           if (!step || typeof step !== "object") return step;
-          if (step.uses !== undefined && step.uses !== null) return step;
+          if (step.uses && String(step.uses).trim()) return step;
           const next = {
             ...step,
             instructions: buildFullStepInstructions(step, doc),
@@ -1866,7 +1913,7 @@
         };
       }
 
-      function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) {
+      function createBlankWorkflow(specVersion = DEFAULT_SPEC_VERSION, workspaceLists = null) {
         const step1 = createEmptyStep(0);
         const seedVars = normalizeVariableNames(workspaceLists?.variables);
         const seedVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions);
@@ -1882,7 +1929,7 @@
           workspace.assignees = seedAssignees;
         }
         const doc = {
-          specVersion: String(specVersion || "0.4"),
+          specVersion: String(specVersion || DEFAULT_SPEC_VERSION),
           kind: "AgenticWorkflow",
           orchestration: "orchestrator",
           metadata: {
@@ -1896,8 +1943,27 @@
         return syncAutoStepInstructions(doc);
       }
 
-      function computeBuilderGraph(steps = []) {
+      function computeBuilderGraph(steps = [], options = {}) {
         const list = Array.isArray(steps) ? steps : [];
+        const opts = options && typeof options === "object" ? options : {};
+        const excludeForkLanes = Boolean(opts.excludeForkLanes);
+
+        let forkStepIds = opts.forkStepIds instanceof Set ? opts.forkStepIds : null;
+        let forkSourceIds = opts.forkSourceIds instanceof Set ? opts.forkSourceIds : null;
+        if (!forkStepIds || !forkSourceIds) {
+          forkStepIds = new Set();
+          forkSourceIds = new Set();
+          const tree = buildBuilderRenderTree({ steps: list });
+          for (const it of tree.items) {
+            if (it.type === "fork") {
+              forkSourceIds.add(it.sourceStepId);
+              for (const br of it.branches || []) {
+                for (const sid of br.stepIds || []) forkStepIds.add(sid);
+              }
+            }
+          }
+        }
+
         const idxById = new Map();
         list.forEach((s, i) => {
           if (s?.id) idxById.set(s.id, i);
@@ -1946,7 +2012,7 @@
           for (const fe of asArray(s.transitions?.on_fail)) {
             if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto)) {
               retryTargetIds.add(fe.goto);
-              if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
+              if (incomingByStep.has(fe.goto)) {
                 incomingByStep.get(fe.goto).push({ stepId: s.id, stepName: srcName, kind: "fail" });
               }
             }
@@ -1991,11 +2057,23 @@
           if (!s?.id) return;
           const skips = [];
           for (const pe of asArray(s.transitions?.on_pass)) {
-            if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto) && isTrueBypass(s.id, pe.goto)) {
-              skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+            if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto)) {
               const dstIdx = idxById.get(pe.goto);
-              if (typeof dstIdx === "number" && dstIdx > srcIdx) {
-                skipLanes.push({ srcIdx, dstIdx });
+              if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+                if (!excludeForkLanes || (!forkStepIds.has(s.id) && !forkStepIds.has(pe.goto))) {
+                  retryLanes.push({ srcIdx, dstIdx, max: pe.bounds?.max ?? 1 });
+                }
+              } else if (isTrueBypass(s.id, pe.goto)) {
+                if (!forkSourceIds.has(s.id)) {
+                  skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+                }
+                if (
+                  typeof dstIdx === "number" &&
+                  dstIdx > srcIdx &&
+                  (!excludeForkLanes || (!forkSourceIds.has(s.id) && !forkStepIds.has(s.id)))
+                ) {
+                  skipLanes.push({ srcIdx, dstIdx });
+                }
               }
             }
           }
@@ -2007,7 +2085,9 @@
               retries.push(`↺ ${fe.goto} (max ${fe.bounds?.max ?? 1})`);
               const dstIdx = idxById.get(fe.goto);
               if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
-                retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+                if (!excludeForkLanes || (!forkStepIds.has(s.id) && !forkStepIds.has(fe.goto))) {
+                  retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+                }
               }
             }
           }
@@ -2026,104 +2106,266 @@
           skipLanes,
           retryLanes,
           isTrueBypass,
+          forkStepIds,
+          forkSourceIds,
         };
       }
 
       function deleteStepAndRewire(doc, idx) {
         const steps = Array.isArray(doc?.steps) ? doc.steps : [];
-        if (idx < 0 || idx >= steps.length) return doc;
-        const deletedId = steps[idx]?.id;
-        const replacementTarget = steps[idx + 1]?.id || "END";
+        if (steps.length <= 1 || idx < 0 || idx >= steps.length) return doc;
+        const removed = steps[idx];
+        const deletedId = removed?.id;
+        if (!deletedId) return doc;
+
+        const removedPassEdges = asArray(removed.transitions?.on_pass);
+        const replacementTarget =
+          removedPassEdges.find((e) => e && e.default && e.goto)?.goto ||
+          removedPassEdges.find((e) => e && e.goto && e.goto !== deletedId)?.goto ||
+          "END";
+
         const remaining = steps
           .filter((_, i) => i !== idx)
-          .map((s, newIdx) => {
-            const nextStep = { ...s };
-            if (nextStep.transitions?.on_pass) {
-              const passArr = asArray(nextStep.transitions.on_pass).map((pe) => {
-                if (Array.isArray(pe.parallel)) {
-                  const filtered = pe.parallel.filter((id) => id !== deletedId);
-                  return filtered.length >= 2
-                    ? { ...pe, parallel: filtered }
-                    : { when: pe.when, goto: filtered[0] || replacementTarget };
+          .map((s) => JSON.parse(JSON.stringify(s)));
+
+        if (removed.trigger?.join && !BUILDER_TERMINAL_STATES.has(replacementTarget)) {
+          const fbStep = remaining.find((s) => s?.id === replacementTarget);
+          if (fbStep && fbStep.trigger?.type === "after_step" && !fbStep.trigger.join) {
+            fbStep.trigger.join = removed.trigger.join;
+          }
+        }
+
+        remaining.forEach((nextStep, newIdx) => {
+          if (!nextStep || typeof nextStep !== "object") return;
+          if (nextStep.transitions?.on_pass) {
+            const fixPassEdge = (pe) => {
+              if (!pe || typeof pe !== "object") return pe;
+              if (Array.isArray(pe.parallel)) {
+                const mapped = [];
+                for (const target of pe.parallel) {
+                  const candidate =
+                    target === deletedId
+                      ? !BUILDER_TERMINAL_STATES.has(replacementTarget)
+                        ? replacementTarget
+                        : null
+                      : target;
+                  if (candidate && !mapped.includes(candidate)) mapped.push(candidate);
                 }
-                if (pe.goto === deletedId) {
-                  return { ...pe, goto: replacementTarget };
+                if (mapped.length >= 2) {
+                  return { ...pe, parallel: mapped };
                 }
-                return pe;
-              });
-              nextStep.transitions = {
-                ...nextStep.transitions,
-                on_pass: passArr.length === 1 ? passArr[0] : passArr,
-              };
-            }
-            if (nextStep.transitions?.on_fail) {
-              const failArr = asArray(nextStep.transitions.on_fail).filter(
-                (fe) => fe.goto !== deletedId,
-              );
-              nextStep.transitions = {
-                ...nextStep.transitions,
-                on_fail:
-                  failArr.length === 0 ? undefined : failArr.length === 1 ? failArr[0] : failArr,
-              };
-            }
-            if (nextStep.inputs?.length) {
-              nextStep.inputs = nextStep.inputs.map((inp) =>
-                inp.from === deletedId ? { ...inp, from: undefined } : inp,
-              );
-            }
-            if (nextStep.trigger) {
-              const trig = { ...nextStep.trigger };
-              if (Array.isArray(trig.from)) {
-                trig.from = trig.from.filter((id) => id !== deletedId);
+                const single = mapped[0] || replacementTarget;
+                const next = { ...pe, goto: single };
+                delete next.parallel;
+                return next;
               }
-              if (Array.isArray(trig.or_after_step)) {
-                const filtered = trig.or_after_step.filter((id) => id !== deletedId);
-                trig.or_after_step = filtered.length > 0 ? filtered : undefined;
+              if (pe.goto === deletedId) {
+                return { ...pe, goto: replacementTarget };
               }
-              if (newIdx === 0 && trig.type === "after_step") {
-                trig.type = "manual";
-              }
-              nextStep.trigger = trig;
+              return pe;
+            };
+            if (Array.isArray(nextStep.transitions.on_pass)) {
+              nextStep.transitions.on_pass = nextStep.transitions.on_pass.map(fixPassEdge);
+            } else {
+              nextStep.transitions.on_pass = fixPassEdge(nextStep.transitions.on_pass);
             }
-            return nextStep;
-          });
+          }
+          if (nextStep.transitions?.on_fail) {
+            const failArr = asArray(nextStep.transitions.on_fail).filter(
+              (fe) => fe && fe.goto !== deletedId,
+            );
+            if (failArr.length === 0) {
+              delete nextStep.transitions.on_fail;
+            } else {
+              nextStep.transitions.on_fail = failArr.length === 1 ? failArr[0] : failArr;
+            }
+          }
+          if (Array.isArray(nextStep.inputs)) {
+            nextStep.inputs = nextStep.inputs.map((inp) => {
+              if (
+                inp &&
+                (inp.from === deletedId ||
+                  (typeof inp.from === "string" && inp.from.startsWith(`steps.${deletedId}.outputs.`)))
+              ) {
+                const rest = { ...inp };
+                delete rest.from;
+                return rest;
+              }
+              return inp;
+            });
+          }
+          if (
+            nextStep.execution &&
+            typeof nextStep.execution.items === "string" &&
+            nextStep.execution.items.startsWith(`steps.${deletedId}.`)
+          ) {
+            nextStep.execution = { ...nextStep.execution, items: "" };
+          }
+          if (nextStep.trigger && typeof nextStep.trigger === "object") {
+            if (Array.isArray(nextStep.trigger.from)) {
+              nextStep.trigger.from = nextStep.trigger.from.filter((id) => id !== deletedId);
+            }
+            if (Array.isArray(nextStep.trigger.or_after_step)) {
+              const filtered = nextStep.trigger.or_after_step.filter((id) => id !== deletedId);
+              if (filtered.length > 0) nextStep.trigger.or_after_step = filtered;
+              else delete nextStep.trigger.or_after_step;
+            }
+            if (
+              newIdx === 0 &&
+              nextStep.trigger.type === "after_step" &&
+              (!Array.isArray(nextStep.trigger.from) || nextStep.trigger.from.length === 0)
+            ) {
+              nextStep.trigger.type = "manual";
+            }
+          }
+        });
+
         return syncAutoStepInstructions({ ...doc, steps: remaining });
       }
 
-      function insertStepAndRewire(doc, afterIdx) {
-        const steps = Array.isArray(doc?.steps) ? doc.steps.map((s) => ({ ...s })) : [];
-        const prevStep = steps[afterIdx];
-        const afterStep = steps[afterIdx + 1];
-        const existingIds = new Set(steps.map((s) => s.id));
+      function insertStepAndRewire(doc, afterIdx, options = {}) {
+        const opts = options && typeof options === "object" ? options : {};
+        const steps = Array.isArray(doc?.steps)
+          ? doc.steps.map((s) => JSON.parse(JSON.stringify(s)))
+          : [];
+        const insertIdx = Math.max(0, Math.min(steps.length, (afterIdx ?? steps.length - 1) + 1));
+
+        const existingIds = new Set(steps.map((s) => s?.id).filter(Boolean));
         let n = steps.length + 1;
         while (existingIds.has(`step_${n}`)) n += 1;
-        const newStep = createEmptyStep(n - 1, prevStep?.id);
-        newStep.id = `step_${n}`;
-        newStep.name = `Step ${n}`;
-        if (afterStep) {
-          newStep.transitions = { on_pass: { goto: afterStep.id } };
-          if (
-            prevStep?.transitions?.on_pass &&
-            !Array.isArray(prevStep.transitions.on_pass) &&
-            prevStep.transitions.on_pass.goto === afterStep.id
-          ) {
-            prevStep.transitions = {
-              ...prevStep.transitions,
-              on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
-            };
-          }
-        } else if (
-          prevStep?.transitions?.on_pass &&
-          !Array.isArray(prevStep.transitions.on_pass) &&
-          (!prevStep.transitions.on_pass.goto || prevStep.transitions.on_pass.goto === "END") &&
-          !Array.isArray(prevStep.transitions.on_pass.parallel)
-        ) {
-          prevStep.transitions = {
-            ...prevStep.transitions,
-            on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
-          };
+        const newId = `step_${n}`;
+
+        const isDash = doc?.orchestration === "dashboard";
+        const prevStep = insertIdx > 0 ? steps[insertIdx - 1] : null;
+        const nextStep = insertIdx < steps.length ? steps[insertIdx] : null;
+
+        const prevPassEdges = prevStep ? asArray(prevStep.transitions?.on_pass) : [];
+        const prevIsParallel = prevPassEdges.some(
+          (e) => e && Array.isArray(e.parallel) && e.parallel.length > 0,
+        );
+        const prevDirectToNext = Boolean(
+          prevStep &&
+            nextStep &&
+            !prevIsParallel &&
+            prevPassEdges.some((e) => e && e.goto === nextStep.id),
+        );
+
+        // When inserting inside a branch (e.g. Paseo branch add-step), splice prevStep -> newStep -> prevStep's own pass target
+        const prevOwnGoto =
+          opts.inBranch && prevStep && !prevIsParallel
+            ? prevPassEdges.find((e) => e && e.default && e.goto)?.goto ||
+              prevPassEdges.find((e) => e && e.goto && e.goto !== prevStep.id)?.goto ||
+              ""
+            : "";
+
+        let spliceParents = [];
+        let isJoinInsert = false;
+        let isPrependAtStart = false;
+        let isAppendAtEnd = false;
+        let branchTargetStep = null;
+
+        if (opts.inBranch && prevStep && !prevDirectToNext && prevOwnGoto) {
+          spliceParents = [prevStep];
+          branchTargetStep = !BUILDER_TERMINAL_STATES.has(prevOwnGoto)
+            ? steps.find((s) => s?.id === prevOwnGoto) || null
+            : null;
+        } else {
+          const allDirectParentsOfNext = nextStep
+            ? steps.filter((s) => {
+                if (!s?.id || s.id === nextStep.id) return false;
+                const pEdges = asArray(s.transitions?.on_pass);
+                return (
+                  !pEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) &&
+                  pEdges.some((e) => e && e.goto === nextStep.id)
+                );
+              })
+            : [];
+
+          isJoinInsert = Boolean(nextStep && allDirectParentsOfNext.length >= 2);
+          spliceParents = isJoinInsert
+            ? allDirectParentsOfNext
+            : prevDirectToNext
+              ? [prevStep]
+              : allDirectParentsOfNext.length === 1
+                ? [allDirectParentsOfNext[0]]
+                : [];
+
+          isPrependAtStart = !prevStep && Boolean(nextStep);
+          isAppendAtEnd = Boolean(prevStep) && !nextStep && !prevIsParallel;
         }
-        steps.splice(afterIdx + 1, 0, newStep);
+
+        const effectiveNextStep = branchTargetStep || nextStep;
+        const shouldSplice =
+          spliceParents.length > 0 || isPrependAtStart || isAppendAtEnd;
+        const effectiveParents =
+          spliceParents.length > 0 ? spliceParents : isAppendAtEnd && prevStep ? [prevStep] : [];
+
+        const nextTarget = branchTargetStep
+          ? branchTargetStep.id
+          : prevOwnGoto && BUILDER_TERMINAL_STATES.has(prevOwnGoto)
+            ? prevOwnGoto
+            : spliceParents.length > 0 && nextStep
+              ? nextStep.id
+              : isPrependAtStart && nextStep
+                ? nextStep.id
+                : "END";
+
+        const newStep = createEmptyStep(n - 1, effectiveParents[0]?.id);
+        newStep.id = newId;
+        newStep.name = opts.stepName || `Step ${n}`;
+        newStep.trigger =
+          shouldSplice && effectiveParents.length > 0
+            ? {
+                type: "after_step",
+                from: effectiveParents.map((p) => p.id),
+                ...(isJoinInsert && nextStep?.trigger?.join ? { join: nextStep.trigger.join } : {}),
+              }
+            : { type: "manual" };
+        newStep.executor = {
+          agent: isDash ? opts.defaultAgent || "" : "orchestrator",
+          model: isDash ? opts.defaultModel || "" : "orchestrator",
+          effort: opts.defaultEffort || "medium",
+        };
+        newStep.transitions = { on_pass: { goto: nextTarget } };
+
+        if (shouldSplice && effectiveParents.length > 0) {
+          effectiveParents.forEach((parent) => {
+            if (!parent.transitions) parent.transitions = {};
+            if (!parent.transitions.on_pass) {
+              parent.transitions.on_pass = { goto: newId };
+            } else if (Array.isArray(parent.transitions.on_pass)) {
+              const targetIdForMatch = effectiveNextStep?.id;
+              const matching = targetIdForMatch
+                ? parent.transitions.on_pass.find((b) => b && b.goto === targetIdForMatch)
+                : parent.transitions.on_pass.find((b) => b && b.default) ||
+                  parent.transitions.on_pass[parent.transitions.on_pass.length - 1];
+              if (matching) matching.goto = newId;
+            } else {
+              parent.transitions.on_pass.goto = newId;
+            }
+          });
+        }
+
+        if (shouldSplice && effectiveNextStep && (spliceParents.length > 0 || isPrependAtStart)) {
+          if (isJoinInsert && effectiveNextStep.trigger) {
+            delete effectiveNextStep.trigger.join;
+          }
+          if (!effectiveNextStep.trigger || effectiveNextStep.trigger.type === "manual") {
+            effectiveNextStep.trigger = { type: "after_step", from: [newId] };
+          } else if (effectiveNextStep.trigger.type === "after_step") {
+            const parentIdSet = new Set(effectiveParents.map((p) => p.id));
+            const remainingFrom = (
+              Array.isArray(effectiveNextStep.trigger.from) ? effectiveNextStep.trigger.from : []
+            ).filter((id) => !parentIdSet.has(id));
+            if (branchTargetStep && remainingFrom.length > 0) {
+              effectiveNextStep.trigger.from = [...remainingFrom, newId];
+            } else {
+              effectiveNextStep.trigger.from = [newId, ...remainingFrom];
+            }
+          }
+        }
+
+        steps.splice(insertIdx, 0, newStep);
         return { doc: syncAutoStepInstructions({ ...doc, steps }), newStep };
       }
 
@@ -2630,7 +2872,7 @@
             dataModel: {
               workflowId: wfId,
               workflowName: wfName,
-              specVersion: doc?.specVersion || "0.4",
+              specVersion: doc?.specVersion || DEFAULT_SPEC_VERSION,
               variables: Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [],
             },
             components,
@@ -2730,7 +2972,7 @@
         ].join("\n");
       }
 
-      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
+      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAfterStepTriggers, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, DEFAULT_SPEC_VERSION, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -6064,9 +6306,1877 @@
     })();
     // === END CORE: live-engine.js ===
 
-    const TERMINAL_STATES = new Set(['END', 'ABORT', 'HUMAN_ESCALATION']);
-    const SPEC_VERSION_PATTERN = /^\d+\.\d+$/;
-    let SPEC_VERSION = '0.4';
+    // === BEGIN CORE: spec-meta.js ===
+    // AUTO-GENERATED FROM core/spec-meta.js — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
+    const AWF_SPEC_META = (() => {
+      // AUTO-GENERATED FROM spec/*.json BY scripts/sync-core.mjs — DO NOT EDIT DIRECTLY.
+
+      const SPEC_VERSION = "0.4";
+      const SPEC_VERSION_PATTERN = new RegExp("^\\d+\\.\\d+$");
+      const STEP_ID_PATTERN = new RegExp("^[a-zA-Z0-9][a-zA-Z0-9_-]*$");
+      const ARTIFACT_NAME_PATTERN = new RegExp("^[a-zA-Z0-9_{}*][a-zA-Z0-9._\\-{}*]*\\.[a-zA-Z0-9]+$");
+      const TERMINAL_STATES = ["END","ABORT","HUMAN_ESCALATION"];
+      const STANDARD_EFFORTS = ["none","minimal","low","medium","high","xhigh","max"];
+      const ALLOWED_EFFORTS = ["orchestrator","auto","none","minimal","low","medium","high","xhigh","max","ultracode"];
+      const ESCALATE_EFFORTS = ["+1","none","minimal","low","medium","high","xhigh","max","ultracode"];
+      const ALLOWED_TOP_KEYS = ["specVersion","kind","orchestration","metadata","workspace","steps"];
+      const ALLOWED_STEP_KEYS = ["id","name","assignee","uses","with","bounds","trigger","execution","instructions","custom_instructions","retry_instruction","inputs","executor","verification","outputs","transitions"];
+      const ALLOWED_TRIGGER_TYPES = ["manual","after_step","webhook","schedule"];
+      const ALLOWED_VER_TYPES = ["deterministic","judge","human"];
+      const ALLOWED_MODEL_POLICIES = ["fast","balanced","reasoning"];
+      const VALID_EVENT_TYPES = ["run.started","run.completed","run.failed","run.aborted","step.started","step.log","step.passed","step.failed","branch.forked","branch.joined","gate.checked","gate.waiting_human","gate.human_resolved","loop.retrying","loop.exhausted"];
+      const RUNTIME_PROFILES = {
+        "portable": {
+          "id": "portable",
+          "name": "Portable / Custom",
+          "shortName": "Portable",
+          "description": "Environment-neutral workflow authoring using standard effort levels and custom model names.",
+          "defaultModel": "",
+          "defaultEffort": "medium",
+          "models": [],
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "portable",
+            "summary": ".agenticWorkflows/<workflow-id>.yaml",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml"
+          }
+        },
+        "claude-code": {
+          "id": "claude-code",
+          "name": "Claude Code",
+          "shortName": "Claude Code",
+          "description": "Anthropic Claude Code CLI using CLAUDE.md orchestrator rules and installed agents.",
+          "defaultModel": "",
+          "defaultEffort": "medium",
+          "models": [],
+          "evergreenAliases": [
+            "opus",
+            "sonnet",
+            "haiku",
+            "opusplan",
+            "sonnet[1m]",
+            "opus[1m]"
+          ],
+          "modelNotes": {
+            "opusplan": "Opus plan / Sonnet exec",
+            "sonnet[1m]": "1M context",
+            "opus[1m]": "1M context"
+          },
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultracode"
+          ],
+          "effortNotes": {
+            "ultracode": "xhigh + subagents"
+          },
+          "effortFallbackMap": {
+            "none": "low",
+            "minimal": "low"
+          },
+          "modelTierMap": {
+            "fast": "haiku",
+            "balanced": "sonnet",
+            "reasoning": "opus"
+          },
+          "modelAliasMap": {
+            "claude-opus": "opus",
+            "claude-sonnet": "sonnet",
+            "claude-haiku": "haiku"
+          },
+          "install": {
+            "strategy": "claude-code",
+            "summary": ".agenticWorkflows/<id>.yaml + CLAUDE.md",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "agentDir": ".claude/agents",
+            "entrypointFile": "CLAUDE.md"
+          }
+        },
+        "codex": {
+          "id": "codex",
+          "name": "OpenAI Codex CLI",
+          "shortName": "Codex",
+          "description": "OpenAI Codex CLI using AGENTS.md orchestrator rules and model_reasoning_effort.",
+          "defaultModel": "",
+          "defaultEffort": "high",
+          "models": [],
+          "efforts": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "max": "xhigh",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "codex",
+            "summary": ".agenticWorkflows/<id>.yaml + AGENTS.md",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "agentDir": ".codex/agents",
+            "entrypointFile": "AGENTS.md"
+          }
+        },
+        "antigravity": {
+          "id": "antigravity",
+          "name": "Antigravity",
+          "shortName": "Antigravity",
+          "description": "Google Antigravity workspace skills (.agents/skills/<workflow>/SKILL.md).",
+          "defaultModel": "",
+          "defaultEffort": "high",
+          "models": [],
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "none": "low",
+            "minimal": "low",
+            "max": "xhigh",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "antigravity",
+            "summary": ".agents/skills/<id>/SKILL.md + references/workflow.yaml",
+            "workflowPath": ".agents/skills/{workflowId}/references/workflow.yaml",
+            "skillDir": ".agents/skills/{workflowId}",
+            "entrypointFile": ".agents/skills/{workflowId}/SKILL.md"
+          }
+        },
+        "opencode": {
+          "id": "opencode",
+          "name": "OpenCode",
+          "shortName": "OpenCode",
+          "description": "OpenCode CLI using AGENTS.md orchestrator rules with provider/model and effort.",
+          "defaultModel": "",
+          "defaultEffort": "high",
+          "models": [],
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "none": "low",
+            "minimal": "low",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "opencode",
+            "summary": ".agenticWorkflows/<id>.yaml + AGENTS.md",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "agentDir": ".opencode/agents",
+            "entrypointFile": "AGENTS.md"
+          }
+        },
+        "hermes": {
+          "id": "hermes",
+          "name": "Hermes Agent",
+          "shortName": "Hermes",
+          "description": "Nous Research Hermes Agent using SKILL.md (agentskills.io).",
+          "defaultModel": "",
+          "defaultEffort": "medium",
+          "models": [],
+          "efforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "minimal": "low",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "hermes",
+            "summary": ".agenticWorkflows/<id>.yaml + .hermes/skills/<id>/SKILL.md",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "skillDir": ".hermes/skills/{workflowId}",
+            "configPath": ".hermes/workflow-profile.yaml"
+          }
+        },
+        "kiro": {
+          "id": "kiro",
+          "name": "Kiro",
+          "shortName": "Kiro",
+          "description": "Kiro spec-driven workspace using .kiro/steering/*.md orchestrator rules.",
+          "defaultModel": "",
+          "defaultEffort": "medium",
+          "models": [],
+          "modelNotes": {
+            "auto": "Auto-routed"
+          },
+          "noEffortModels": [
+            "auto"
+          ],
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "none": "low",
+            "minimal": "low",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "kiro",
+            "summary": ".agenticWorkflows/<id>.yaml + .kiro/steering/<id>.md",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "steeringPath": ".kiro/steering/{workflowId}.md",
+            "agentDir": ".kiro/agents"
+          }
+        },
+        "openbot": {
+          "id": "openbot",
+          "name": "Openbot",
+          "shortName": "Openbot",
+          "description": "Openbot harness using .agenticWorkflows/<id>.yaml and a portable adapter profile.",
+          "defaultModel": "",
+          "defaultEffort": "medium",
+          "models": [],
+          "efforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "minimal": "low",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "bot-adapter",
+            "summary": ".agenticWorkflows/<id>.yaml + .openbot/workflows/<id>.adapter.yaml",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "adapterPath": ".openbot/workflows/{workflowId}.adapter.yaml"
+          }
+        },
+        "grokbot": {
+          "id": "grokbot",
+          "name": "Grokbot",
+          "shortName": "Grokbot",
+          "description": "Grokbot harness using Grok model profiles and a portable workflow adapter.",
+          "defaultModel": "",
+          "defaultEffort": "high",
+          "models": [],
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "effortNotes": {},
+          "effortFallbackMap": {
+            "none": "low",
+            "minimal": "low",
+            "max": "xhigh",
+            "ultracode": "xhigh"
+          },
+          "modelTierMap": {},
+          "modelAliasMap": {},
+          "install": {
+            "strategy": "bot-adapter",
+            "summary": ".agenticWorkflows/<id>.yaml + .grokbot/workflows/<id>.adapter.yaml",
+            "workflowPath": ".agenticWorkflows/{workflowId}.yaml",
+            "adapterPath": ".grokbot/workflows/{workflowId}.adapter.yaml"
+          }
+        }
+      };
+      const RUNTIME_REGISTRY = {
+        standardEfforts: STANDARD_EFFORTS,
+        runtimes: RUNTIME_PROFILES,
+      };
+
+      return { SPEC_VERSION, SPEC_VERSION_PATTERN, STEP_ID_PATTERN, ARTIFACT_NAME_PATTERN, TERMINAL_STATES, STANDARD_EFFORTS, ALLOWED_EFFORTS, ESCALATE_EFFORTS, ALLOWED_TOP_KEYS, ALLOWED_STEP_KEYS, ALLOWED_TRIGGER_TYPES, ALLOWED_VER_TYPES, ALLOWED_MODEL_POLICIES, VALID_EVENT_TYPES, RUNTIME_PROFILES, RUNTIME_REGISTRY };
+    })();
+    // === END CORE: spec-meta.js ===
+
+    // === BEGIN CORE: yaml-core.js ===
+    // AUTO-GENERATED FROM core/yaml-core.js — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
+    const AWF_YAML_CORE = (() => {
+      /**
+       * AgenticWorkflow YAML Core & Canonical Schema/Graph Validator (Pure ESM, Zero Imports)
+       *
+       * SINGLE SOURCE OF TRUTH for:
+       *   - Dependency-free YAML parsing (block scalars, chomp indicators, inline flow collections)
+       *   - Key-ordered lossless YAML serialization (AgenticWorkflow canonical field ordering)
+       *   - Canonical static, semantic & graph validation across CLI, Studio, Herdr, and Paseo
+       *
+       * Edit ONLY this file, then run `node scripts/sync-core.mjs`.
+       */
+
+      const TOP_KEY_ORDER = [
+        "specVersion",
+        "kind",
+        "orchestration",
+        "metadata",
+        "workspace",
+        "steps",
+      ];
+
+      const METADATA_KEY_ORDER = ["id", "name", "version", "description"];
+
+      const WORKSPACE_KEY_ORDER = [
+        "dir",
+        "variables",
+        "variableOptions",
+        "assignees",
+        "artifactRoot",
+      ];
+
+      const STEP_KEY_ORDER = [
+        "id",
+        "name",
+        "assignee",
+        "uses",
+        "with",
+        "bounds",
+        "trigger",
+        "execution",
+        "inputs",
+        "executor",
+        "instructions",
+        "custom_instructions",
+        "retry_instruction",
+        "verification",
+        "outputs",
+        "transitions",
+      ];
+
+      const DEFAULT_TERMINAL_STATES = ["END", "ABORT", "HUMAN_ESCALATION"];
+      const DEFAULT_ALLOWED_TOP_KEYS = [
+        "specVersion",
+        "kind",
+        "orchestration",
+        "metadata",
+        "workspace",
+        "steps",
+      ];
+      const DEFAULT_ALLOWED_STEP_KEYS = [
+        "id",
+        "name",
+        "assignee",
+        "uses",
+        "with",
+        "bounds",
+        "trigger",
+        "execution",
+        "instructions",
+        "custom_instructions",
+        "retry_instruction",
+        "inputs",
+        "executor",
+        "verification",
+        "outputs",
+        "transitions",
+      ];
+      const DEFAULT_TRIGGER_TYPES = ["manual", "after_step", "webhook", "schedule"];
+      const DEFAULT_VER_TYPES = ["deterministic", "judge", "human"];
+      const DEFAULT_MODEL_POLICIES = ["fast", "balanced", "reasoning"];
+      const DEFAULT_STANDARD_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+      const DEFAULT_ALLOWED_EFFORTS = [
+        "orchestrator",
+        "auto",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultracode",
+      ];
+
+      // ---------------------------------------------------------------------------
+      // Zero-Dependency YAML Parser (AgenticWorkflow subset + block scalars)
+      // ---------------------------------------------------------------------------
+
+      function stripInlineComment(raw) {
+        let inSingle = false;
+        let inDouble = false;
+        for (let i = 0; i < raw.length; i += 1) {
+          const ch = raw[i];
+          if (ch === "'" && !inDouble) {
+            inSingle = !inSingle;
+          } else if (ch === '"' && !inSingle && raw[i - 1] !== "\\") {
+            inDouble = !inDouble;
+          } else if (ch === "#" && !inSingle && !inDouble) {
+            if (i === 0 || /\s/.test(raw[i - 1])) {
+              return raw.slice(0, i).trimEnd();
+            }
+          }
+        }
+        return raw.trimEnd();
+      }
+
+      function splitTopLevel(str, delimiter = ",") {
+        const parts = [];
+        let cur = "";
+        let inSingle = false;
+        let inDouble = false;
+        let depthBracket = 0;
+        let depthBrace = 0;
+        for (let i = 0; i < str.length; i += 1) {
+          const ch = str[i];
+          if (ch === "'" && !inDouble) inSingle = !inSingle;
+          else if (ch === '"' && !inSingle && str[i - 1] !== "\\") inDouble = !inDouble;
+          else if (!inSingle && !inDouble) {
+            if (ch === "[") depthBracket += 1;
+            else if (ch === "]") depthBracket -= 1;
+            else if (ch === "{") depthBrace += 1;
+            else if (ch === "}") depthBrace -= 1;
+            else if (ch === delimiter && depthBracket === 0 && depthBrace === 0) {
+              parts.push(cur.trim());
+              cur = "";
+              continue;
+            }
+          }
+          cur += ch;
+        }
+        if (cur.trim().length > 0) parts.push(cur.trim());
+        return parts;
+      }
+
+      function findUnquotedColon(str) {
+        let inSingle = false;
+        let inDouble = false;
+        let depthBracket = 0;
+        let depthBrace = 0;
+        for (let i = 0; i < str.length; i += 1) {
+          const ch = str[i];
+          if (ch === "'" && !inDouble) inSingle = !inSingle;
+          else if (ch === '"' && !inSingle && str[i - 1] !== "\\") inDouble = !inDouble;
+          else if (!inSingle && !inDouble) {
+            if (ch === "[") depthBracket += 1;
+            else if (ch === "]") depthBracket -= 1;
+            else if (ch === "{") depthBrace += 1;
+            else if (ch === "}") depthBrace -= 1;
+            else if (ch === ":" && depthBracket === 0 && depthBrace === 0) {
+              const next = str[i + 1];
+              if (next === undefined || /\s/.test(next)) return i;
+            }
+          }
+        }
+        return -1;
+      }
+
+      function parseKey(raw) {
+        const s = raw.trim();
+        if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+          return s.slice(1, -1);
+        }
+        return s;
+      }
+
+      function parseScalar(raw) {
+        const s = raw.trim();
+        if (s === "" || s === "null" || s === "~") return null;
+        if (s === "true") return true;
+        if (s === "false") return false;
+        if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+        if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+          const inner = s.slice(1, -1);
+          return s.startsWith('"')
+            ? inner.replace(/\\"/g, '"').replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\\\/g, "\\")
+            : inner.replace(/''/g, "'");
+        }
+        if (s.startsWith("[") && s.endsWith("]")) {
+          const inner = s.slice(1, -1).trim();
+          if (!inner) return [];
+          return splitTopLevel(inner, ",").map(parseScalar);
+        }
+        if (s.startsWith("{") && s.endsWith("}")) {
+          const inner = s.slice(1, -1).trim();
+          const obj = {};
+          if (!inner) return obj;
+          for (const pair of splitTopLevel(inner, ",")) {
+            const idx = findUnquotedColon(pair);
+            if (idx !== -1) {
+              const k = parseKey(pair.slice(0, idx));
+              const v = parseScalar(pair.slice(idx + 1));
+              obj[k] = v;
+            }
+          }
+          return obj;
+        }
+        return s;
+      }
+
+      function parseYaml(text) {
+        const rawLines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+        const lines = [];
+        for (let i = 0; i < rawLines.length; i += 1) {
+          const cleaned = stripInlineComment(rawLines[i]);
+          if (!cleaned.trim()) continue;
+          const indent = cleaned.length - cleaned.trimStart().length;
+          lines.push({ indent, text: cleaned.trim(), raw: rawLines[i], rawIndex: i });
+        }
+
+        let pos = 0;
+
+        function readBlockScalar(minIndent, style, headerRawIndex) {
+          const fold = style.startsWith(">");
+          const chomp = style.endsWith("-") ? "strip" : style.endsWith("+") ? "keep" : "clip";
+
+          let baseIndent = null;
+          let lastRawIndex = headerRawIndex;
+          const rawBlock = [];
+
+          let idx = headerRawIndex + 1;
+          while (idx < rawLines.length) {
+            const rLine = rawLines[idx];
+            if (!rLine.trim()) {
+              rawBlock.push("");
+              lastRawIndex = idx;
+              idx += 1;
+              continue;
+            }
+            const lineIndent = rLine.length - rLine.trimStart().length;
+            if (lineIndent < minIndent) {
+              break;
+            }
+            if (baseIndent === null) {
+              baseIndent = lineIndent;
+            } else if (lineIndent < baseIndent) {
+              break;
+            }
+            rawBlock.push(rLine.slice(baseIndent));
+            lastRawIndex = idx;
+            idx += 1;
+          }
+
+          while (pos < lines.length && lines[pos].rawIndex <= lastRawIndex) {
+            pos += 1;
+          }
+
+          let trailingCount = 0;
+          while (rawBlock.length > 0 && rawBlock[rawBlock.length - 1] === "") {
+            rawBlock.pop();
+            trailingCount += 1;
+          }
+
+          let body = fold ? rawBlock.join(" ").replace(/\s{2,}/g, "\n").trim() : rawBlock.join("\n");
+          if (chomp === "keep" && trailingCount > 0) {
+            body += "\n".repeat(trailingCount);
+          }
+          return body;
+        }
+
+        function parseBlock(minIndent) {
+          if (pos >= lines.length) return null;
+          const first = lines[pos];
+          if (first.indent < minIndent) return null;
+          if (first.text === "-" || first.text.startsWith("- ")) {
+            return parseSequence(first.indent);
+          }
+          return parseMapping(first.indent);
+        }
+
+        function parseSequence(seqIndent) {
+          const arr = [];
+          while (pos < lines.length) {
+            const line = lines[pos];
+            if (line.indent !== seqIndent) break;
+            if (!(line.text === "-" || line.text.startsWith("- "))) break;
+
+            const rest = line.text === "-" ? "" : line.text.slice(2).trim();
+            const headerRawIdx = line.rawIndex;
+            pos += 1;
+
+            if (!rest) {
+              if (pos < lines.length && lines[pos].indent > seqIndent) {
+                arr.push(parseBlock(lines[pos].indent));
+              } else {
+                arr.push(null);
+              }
+              continue;
+            }
+
+            const colonIdx = findUnquotedColon(rest);
+            if (colonIdx !== -1 && !rest.startsWith("{") && !rest.startsWith("[")) {
+              const item = {};
+              const key = parseKey(rest.slice(0, colonIdx));
+              const valStr = rest.slice(colonIdx + 1).trim();
+              if (/^[|>][+-]?$/.test(valStr)) {
+                item[key] = readBlockScalar(seqIndent + 2, valStr, headerRawIdx);
+              } else if (valStr === "") {
+                if (pos < lines.length && lines[pos].indent > seqIndent + 1) {
+                  item[key] = parseBlock(lines[pos].indent);
+                } else {
+                  item[key] = null;
+                }
+              } else {
+                item[key] = parseScalar(valStr);
+              }
+
+              if (pos < lines.length && lines[pos].indent > seqIndent) {
+                const nestedIndent = lines[pos].indent;
+                const extra = parseMapping(nestedIndent);
+                Object.assign(item, extra);
+              }
+              arr.push(item);
+            } else {
+              arr.push(parseScalar(rest));
+            }
+          }
+          return arr;
+        }
+
+        function parseMapping(mapIndent) {
+          const obj = {};
+          while (pos < lines.length) {
+            const line = lines[pos];
+            if (line.indent !== mapIndent) break;
+            if (line.text === "-" || line.text.startsWith("- ")) break;
+
+            const colonIdx = findUnquotedColon(line.text);
+            if (colonIdx === -1) {
+              pos += 1;
+              continue;
+            }
+            const key = parseKey(line.text.slice(0, colonIdx));
+            const valStr = line.text.slice(colonIdx + 1).trim();
+            const headerRawIdx = line.rawIndex;
+            pos += 1;
+
+            if (/^[|>][+-]?$/.test(valStr)) {
+              obj[key] = readBlockScalar(mapIndent + 1, valStr, headerRawIdx);
+            } else if (valStr === "") {
+              if (pos < lines.length && lines[pos].indent > mapIndent) {
+                obj[key] = parseBlock(lines[pos].indent);
+              } else {
+                obj[key] = null;
+              }
+            } else {
+              obj[key] = parseScalar(valStr);
+            }
+          }
+          return obj;
+        }
+
+        return parseBlock(0);
+      }
+
+      // ---------------------------------------------------------------------------
+      // Zero-Dependency YAML Serializer (Clean AgenticWorkflow field ordering)
+      // ---------------------------------------------------------------------------
+
+      function yamlScalar(v) {
+        if (v === null || v === undefined) return '""';
+        if (typeof v === "boolean" || typeof v === "number") return String(v);
+        const s = String(v);
+        if (
+          s === "" ||
+          /^[\s:#{}\[\],&*?|<>=!%@`'"-]|[\s:]$/.test(s) ||
+          /^(true|false|null|yes|no|on|off|\d+(\.\d+)?)$/i.test(s) ||
+          /:\s/.test(s) ||
+          /\s#/.test(s)
+        ) {
+          return JSON.stringify(s);
+        }
+        return s;
+      }
+
+      function orderEntries(obj, preferredOrder) {
+        const entries = Object.entries(obj).filter(([, v]) => v !== undefined);
+        if (!preferredOrder || preferredOrder.length === 0) return entries;
+        const rank = new Map(preferredOrder.map((k, idx) => [k, idx]));
+        return entries.sort(([a], [b]) => {
+          const ra = rank.has(a) ? rank.get(a) : 1000;
+          const rb = rank.has(b) ? rank.get(b) : 1000;
+          if (ra !== rb) return ra - rb;
+          return 0;
+        });
+      }
+
+      function formatKeyVal(k, v, indent, prefix, childOrder) {
+        if (typeof v === "string" && v.includes("\n")) {
+          const body = v
+            .split(/\r?\n/)
+            .map((line) => (line === "" ? "" : `${" ".repeat(indent + 2)}${line}`))
+            .join("\n");
+          return `${prefix}${k}: |-\n${body}`;
+        }
+        if (v !== null && typeof v === "object") {
+          if (Array.isArray(v) && v.length === 0) return `${prefix}${k}: []`;
+          if (!Array.isArray(v) && Object.keys(v).length === 0) return `${prefix}${k}: {}`;
+          const itemOrder = k === "steps" ? STEP_KEY_ORDER : undefined;
+          return `${prefix}${k}:\n${dumpYamlValue(v, indent + 2, childOrder, itemOrder)}`;
+        }
+        return `${prefix}${k}: ${yamlScalar(v)}`;
+      }
+
+      function dumpYamlValue(val, indent = 0, objectOrder, arrayItemOrder) {
+        const pad = " ".repeat(indent);
+        if (val === null || val === undefined) return "null";
+        if (typeof val !== "object") return yamlScalar(val);
+
+        if (Array.isArray(val)) {
+          if (val.length === 0) return "[]";
+          return val
+            .map((item) => {
+              if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+                const entries = orderEntries(item, arrayItemOrder);
+                if (entries.length === 0) return `${pad}- {}`;
+                const [firstK, firstV] = entries[0];
+                const rest = entries.slice(1);
+                const firstLine = formatKeyVal(firstK, firstV, indent + 2, `${pad}- `);
+                const restLines = rest.map(([k, v]) =>
+                  formatKeyVal(k, v, indent + 2, " ".repeat(indent + 2)),
+                );
+                return [firstLine, ...restLines].join("\n");
+              }
+              return `${pad}- ${dumpYamlValue(item, indent + 2)}`;
+            })
+            .join("\n");
+        }
+
+        const entries = orderEntries(val, objectOrder);
+        if (entries.length === 0) return "{}";
+        return entries
+          .map(([k, v]) => {
+            const nextOrder =
+              indent === 0 && k === "metadata"
+                ? METADATA_KEY_ORDER
+                : indent === 0 && k === "workspace"
+                  ? WORKSPACE_KEY_ORDER
+                  : undefined;
+            return formatKeyVal(k, v, indent, pad, nextOrder);
+          })
+          .join("\n");
+      }
+
+      function stringifyYaml(doc) {
+        return `${dumpYamlValue(doc, 0, TOP_KEY_ORDER)}\n`;
+      }
+
+      // ---------------------------------------------------------------------------
+      // Canonical Static, Semantic & Graph Workflow Validator
+      // ---------------------------------------------------------------------------
+
+      function toArr(v) {
+        if (!v) return [];
+        return Array.isArray(v) ? v : [v];
+      }
+
+      function toSet(val, fallback) {
+        if (val instanceof Set) return val;
+        if (Array.isArray(val)) return new Set(val);
+        return new Set(fallback);
+      }
+
+      function extractSingleBraceVars(text) {
+        const s = String(text || "");
+        const out = [];
+        const re = /\{([a-zA-Z0-9_]+)\}/g;
+        let m;
+        while ((m = re.exec(s)) !== null) {
+          const idx = m.index;
+          const prev = idx > 0 ? s[idx - 1] : "";
+          const next = s[idx + m[0].length] || "";
+          if (prev !== "{" && next !== "}") {
+            out.push(m[1]);
+          }
+        }
+        return out;
+      }
+
+      function resolveEffortFallbackValue(step, profile) {
+        if (!profile) return step?.executor?.effort || "medium";
+        if (step?.executor?.effort && profile.effortFallbackMap?.[step.executor.effort]) {
+          return profile.effortFallbackMap[step.executor.effort];
+        }
+        return profile.defaultEffort || "medium";
+      }
+
+      function collectAllowedEfforts(registry, baseAllowed) {
+        const set = new Set(baseAllowed);
+        for (const e of registry?.standardEfforts || DEFAULT_STANDARD_EFFORTS) {
+          set.add(e);
+        }
+        for (const rt of Object.values(registry?.runtimes || {})) {
+          for (const e of rt?.efforts || []) set.add(e);
+        }
+        return set;
+      }
+
+      function validateWorkflowDoc(doc, options = {}) {
+        const opts = options && typeof options === "object" ? options : {};
+        const registry = opts.registry || null;
+        const runtimeId = opts.runtimeId || null;
+        const defaultSpecVersion = String(opts.defaultSpecVersion || "0.4");
+        const specVersionPattern = opts.specVersionPattern || /^\d+\.\d+$/;
+        const stepIdPattern = opts.stepIdPattern || /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+        const terminalStates = toSet(opts.terminalStates, DEFAULT_TERMINAL_STATES);
+        const allowedTopKeys = toSet(opts.allowedTopKeys, DEFAULT_ALLOWED_TOP_KEYS);
+        const allowedStepKeys = toSet(opts.allowedStepKeys, DEFAULT_ALLOWED_STEP_KEYS);
+        const allowedTriggerTypes = toSet(opts.allowedTriggerTypes, DEFAULT_TRIGGER_TYPES);
+        const allowedVerTypes = toSet(opts.allowedVerTypes, DEFAULT_VER_TYPES);
+        const allowedModelPolicies = toSet(opts.allowedModelPolicies, DEFAULT_MODEL_POLICIES);
+        const baseEfforts = toSet(opts.allowedEfforts, DEFAULT_ALLOWED_EFFORTS);
+        const escalateEfforts = toSet(opts.escalateEfforts, DEFAULT_ALLOWED_EFFORTS);
+
+        const diagnostics = [];
+        const add = (severity, code, loc, message) => {
+          diagnostics.push({ severity, code, path: loc, message });
+        };
+
+        if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+          add("error", "E_ROOT_OBJECT", "root", "Workflow document must be a valid YAML mapping object.");
+          return diagnostics;
+        }
+
+        Object.keys(doc).forEach((k) => {
+          if (!allowedTopKeys.has(k)) {
+            add("warning", "W_UNKNOWN_TOP_KEY", k, `Unknown top-level key "${k}".`);
+          }
+        });
+
+        const specVer = String(doc.specVersion ?? "");
+        if (!specVersionPattern.test(specVer)) {
+          add(
+            "error",
+            "E_SPEC_VERSION",
+            "specVersion",
+            `Expected semantic specVersion (e.g. "${defaultSpecVersion}"), got "${doc.specVersion ?? "missing"}".`,
+          );
+        }
+        if (doc.kind !== "AgenticWorkflow") {
+          add("error", "E_KIND", "kind", `Expected kind "AgenticWorkflow", got "${doc.kind ?? "missing"}".`);
+        }
+        if (!doc.metadata || typeof doc.metadata !== "object" || !doc.metadata.id) {
+          add("error", "E_METADATA_ID", "metadata.id", "Missing required metadata.id field.");
+        }
+        if (
+          doc.orchestration !== undefined &&
+          doc.orchestration !== "orchestrator" &&
+          doc.orchestration !== "dashboard"
+        ) {
+          add(
+            "error",
+            "E_ORCHESTRATION_INVALID",
+            "orchestration",
+            `Invalid orchestration "${doc.orchestration}". Allowed: orchestrator, dashboard.`,
+          );
+        }
+        if (!Array.isArray(doc.steps) || doc.steps.length === 0) {
+          add("error", "E_NO_STEPS", "steps", "Workflow must define at least one step.");
+          return diagnostics;
+        }
+
+        const allowedEfforts = collectAllowedEfforts(registry, baseEfforts);
+        const allowedEscEfforts = collectAllowedEfforts(registry, escalateEfforts);
+        const runtimeProfile =
+          runtimeId && registry?.runtimes?.[runtimeId] ? registry.runtimes[runtimeId] : null;
+        const stepMap = new Map();
+        const stepIndexMap = new Map();
+        const isDashboardMode = doc.orchestration === "dashboard";
+
+        const wsObj =
+          doc.workspace && typeof doc.workspace === "object" && !Array.isArray(doc.workspace)
+            ? doc.workspace
+            : null;
+
+        const declaredAssignees = new Set();
+        if (wsObj && wsObj.assignees !== undefined) {
+          if (!Array.isArray(wsObj.assignees)) {
+            add(
+              "error",
+              "E_WORKSPACE_ASSIGNEES",
+              "workspace.assignees",
+              "workspace.assignees must be an array of non-empty strings.",
+            );
+          } else {
+            wsObj.assignees.forEach((a, idx) => {
+              const s = typeof a === "string" ? a.trim() : "";
+              if (!s) {
+                add(
+                  "error",
+                  "E_WORKSPACE_ASSIGNEE_EMPTY",
+                  `workspace.assignees[${idx}]`,
+                  "Assignee entries must be non-empty strings.",
+                );
+              } else {
+                declaredAssignees.add(s);
+              }
+            });
+          }
+        }
+
+        const declaredVarSet = new Set(
+          Array.isArray(wsObj?.variables)
+            ? wsObj.variables.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
+            : [],
+        );
+        if (wsObj && wsObj.variableOptions !== undefined) {
+          const vo = wsObj.variableOptions;
+          if (!vo || typeof vo !== "object" || Array.isArray(vo)) {
+            add(
+              "error",
+              "E_WORKSPACE_VARIABLE_OPTIONS",
+              "workspace.variableOptions",
+              "workspace.variableOptions must be a mapping of variable names to string arrays.",
+            );
+          } else {
+            for (const [vKey, vList] of Object.entries(vo)) {
+              if (!Array.isArray(vList)) {
+                add(
+                  "error",
+                  "E_WORKSPACE_VARIABLE_OPTIONS",
+                  `workspace.variableOptions.${vKey}`,
+                  `workspace.variableOptions.${vKey} must be an array of non-empty strings.`,
+                );
+                continue;
+              }
+              vList.forEach((opt, idx) => {
+                const s = typeof opt === "string" ? opt.trim() : "";
+                if (!s) {
+                  add(
+                    "error",
+                    "E_WORKSPACE_VARIABLE_OPTION_EMPTY",
+                    `workspace.variableOptions.${vKey}[${idx}]`,
+                    "Variable option entries must be non-empty strings.",
+                  );
+                }
+              });
+              if (declaredVarSet.size > 0 && !declaredVarSet.has(vKey)) {
+                add(
+                  "warning",
+                  "W_VARIABLE_OPTION_UNDECLARED",
+                  `workspace.variableOptions.${vKey}`,
+                  `Variable "${vKey}" in variableOptions is not declared in workspace.variables.`,
+                );
+              }
+            }
+          }
+        }
+
+        // First pass: step structure, duplicates, executor, verification, outputs
+        doc.steps.forEach((step, idx) => {
+          const prefix = `steps[${idx}]`;
+          if (!step || typeof step !== "object" || Array.isArray(step)) {
+            add("error", "E_STEP_OBJECT", prefix, "Step must be a YAML mapping object.");
+            return;
+          }
+
+          Object.keys(step).forEach((k) => {
+            if (!allowedStepKeys.has(k)) {
+              add("warning", "W_UNKNOWN_STEP_KEY", `${step.id || prefix}.${k}`, `Unknown step key "${k}".`);
+            }
+          });
+
+          if (!step.id || typeof step.id !== "string") {
+            add("error", "E_STEP_ID_MISSING", `${prefix}.id`, 'Step is missing required string "id".');
+            return;
+          }
+          if (!stepIdPattern.test(step.id)) {
+            add(
+              "error",
+              "E_STEP_ID_FORMAT",
+              `${step.id}.id`,
+              `Step ID "${step.id}" must match ${stepIdPattern.source}.`,
+            );
+          }
+          if (terminalStates.has(step.id)) {
+            add(
+              "error",
+              "E_STEP_ID_RESERVED",
+              `${step.id}.id`,
+              `Step ID "${step.id}" is a reserved terminal keyword.`,
+            );
+          }
+          if (stepMap.has(step.id)) {
+            add("error", "E_STEP_ID_DUPLICATE", `${step.id}.id`, `Duplicate step ID "${step.id}".`);
+          } else {
+            stepMap.set(step.id, step);
+            stepIndexMap.set(step.id, idx);
+          }
+
+          if (step.assignee !== undefined && step.assignee !== null) {
+            const asg = typeof step.assignee === "string" ? step.assignee.trim() : "";
+            if (!asg) {
+              add(
+                "error",
+                "E_STEP_ASSIGNEE_EMPTY",
+                `${step.id}.assignee`,
+                "Step assignee must be a non-empty string when specified.",
+              );
+            } else if (declaredAssignees.size > 0 && !declaredAssignees.has(asg)) {
+              add(
+                "warning",
+                "W_STEP_ASSIGNEE_UNLISTED",
+                `${step.id}.assignee`,
+                `Assignee "${asg}" is not listed in workspace.assignees.`,
+              );
+            }
+          }
+
+          if (step.bounds) {
+            if (typeof step.bounds.max !== "number" || step.bounds.max < 1) {
+              add(
+                "error",
+                "E_STEP_BOUNDS",
+                `${step.id}.bounds.max`,
+                "Step bounds.max must be an integer >= 1.",
+              );
+            }
+            if (
+              typeof step.bounds.min === "number" &&
+              typeof step.bounds.max === "number" &&
+              step.bounds.min > step.bounds.max
+            ) {
+              add(
+                "error",
+                "E_STEP_BOUNDS_RANGE",
+                `${step.id}.bounds`,
+                `bounds.min (${step.bounds.min}) cannot exceed bounds.max (${step.bounds.max}).`,
+              );
+            }
+          }
+
+          if (step.trigger) {
+            if (!allowedTriggerTypes.has(step.trigger.type)) {
+              add(
+                "error",
+                "E_TRIGGER_TYPE",
+                `${step.id}.trigger.type`,
+                `Invalid trigger type "${step.trigger.type}". Allowed: manual, after_step, webhook, schedule.`,
+              );
+            }
+            if (
+              step.trigger.type === "after_step" &&
+              (!Array.isArray(step.trigger.from) || step.trigger.from.length === 0)
+            ) {
+              add(
+                "warning",
+                "W_TRIGGER_FROM_EMPTY",
+                `${step.id}.trigger.from`,
+                'trigger.type is "after_step" but trigger.from is empty.',
+              );
+            }
+            if (step.trigger.type === "webhook" && !step.trigger.event && !step.trigger.path) {
+              add(
+                "warning",
+                "W_WEBHOOK_EMPTY",
+                `${step.id}.trigger`,
+                'Webhook trigger should declare "event" (e.g., github.pull_request.opened) or "path".',
+              );
+            }
+            if (step.trigger.type === "schedule") {
+              const cronExpr = String(step.trigger.cron || "").trim();
+              if (!cronExpr) {
+                add(
+                  "error",
+                  "E_SCHEDULE_CRON_MISSING",
+                  `${step.id}.trigger.cron`,
+                  'Schedule trigger requires a 5-field "cron" expression (e.g., "0 9 * * 1-5").',
+                );
+              } else if (cronExpr.split(/\s+/).length !== 5) {
+                add(
+                  "warning",
+                  "W_SCHEDULE_CRON_FORMAT",
+                  `${step.id}.trigger.cron`,
+                  `Cron expression "${cronExpr}" should have 5 whitespace-separated fields (min hour dom mon dow).`,
+                );
+              }
+            }
+          }
+
+          if (step.execution && typeof step.execution === "object") {
+            const mode = step.execution.mode || "single";
+            if (mode !== "single" && mode !== "for_each") {
+              add(
+                "error",
+                "E_EXEC_MODE",
+                `${step.id}.execution.mode`,
+                `Invalid execution.mode "${mode}". Allowed: single, for_each.`,
+              );
+            }
+            if (mode === "for_each" && (!step.execution.items || !String(step.execution.items).trim())) {
+              add(
+                "error",
+                "E_FOREACH_ITEMS",
+                `${step.id}.execution.items`,
+                'execution.mode "for_each" must specify "items" source.',
+              );
+            }
+            if (
+              step.execution.max_concurrency !== undefined &&
+              (typeof step.execution.max_concurrency !== "number" || step.execution.max_concurrency < 1)
+            ) {
+              add(
+                "error",
+                "E_FOREACH_CONCURRENCY",
+                `${step.id}.execution.max_concurrency`,
+                "execution.max_concurrency must be an integer >= 1.",
+              );
+            }
+          }
+
+          if (step.trigger?.join && step.trigger.join !== "all" && step.trigger.join !== "any") {
+            add(
+              "error",
+              "E_TRIGGER_JOIN",
+              `${step.id}.trigger.join`,
+              `Invalid trigger.join "${step.trigger.join}". Allowed: all, any.`,
+            );
+          }
+
+          const isSubworkflow = Boolean(step.uses && String(step.uses).trim());
+          if (!isSubworkflow) {
+            if (!step.executor || typeof step.executor !== "object") {
+              add(
+                "error",
+                "E_EXECUTOR_MISSING",
+                `${step.id}.executor`,
+                'Missing required executor block (or declare "uses" for a sub-workflow).',
+              );
+            } else {
+              if (!step.executor.agent && !step.executor.role) {
+                add("warning", "W_EXECUTOR_AGENT", `${step.id}.executor`, 'Executor should declare "agent" or "role".');
+              }
+              if (step.executor.modelPolicy && !allowedModelPolicies.has(step.executor.modelPolicy)) {
+                add(
+                  "error",
+                  "E_MODEL_POLICY",
+                  `${step.id}.executor.modelPolicy`,
+                  `Invalid modelPolicy "${step.executor.modelPolicy}". Allowed: fast, balanced, reasoning.`,
+                );
+              }
+              if (isDashboardMode) {
+                if (step.executor.agent === "orchestrator" || step.executor.agent === "auto") {
+                  add(
+                    "error",
+                    "E_DASHBOARD_AGENT",
+                    `${step.id}.executor.agent`,
+                    'Dashboard mode requires an explicit agent (cannot use "orchestrator").',
+                  );
+                }
+                if (step.executor.model === "orchestrator") {
+                  add(
+                    "error",
+                    "E_DASHBOARD_MODEL",
+                    `${step.id}.executor.model`,
+                    'Dashboard mode requires an explicit model (cannot use "orchestrator").',
+                  );
+                }
+                if (step.executor.effort === "orchestrator" || step.executor.effort === "auto") {
+                  add(
+                    "error",
+                    "E_DASHBOARD_EFFORT",
+                    `${step.id}.executor.effort`,
+                    'Dashboard mode requires an explicit effort (cannot use "orchestrator").',
+                  );
+                }
+              }
+              if (!step.executor.effort) {
+                add("error", "E_EFFORT_MISSING", `${step.id}.executor.effort`, "executor.effort is required.");
+              } else if (!allowedEfforts.has(step.executor.effort)) {
+                add(
+                  "error",
+                  "E_EFFORT_INVALID",
+                  `${step.id}.executor.effort`,
+                  `Invalid effort "${step.executor.effort}". Allowed: ${Array.from(allowedEfforts).join(", ")}.`,
+                );
+              } else if (
+                runtimeProfile &&
+                step.executor.effort !== "orchestrator" &&
+                step.executor.effort !== "auto" &&
+                !(runtimeProfile.efforts || []).includes(step.executor.effort)
+              ) {
+                const fb = resolveEffortFallbackValue(step, runtimeProfile);
+                add(
+                  "warning",
+                  "W_RUNTIME_EFFORT_FALLBACK",
+                  `${step.id}.executor.effort`,
+                  `"${step.executor.effort}" is not native to ${runtimeProfile.name}; installs as "${fb}".`,
+                );
+              }
+            }
+            if (!step.instructions || !String(step.instructions).trim()) {
+              add(
+                "error",
+                "E_INSTRUCTIONS_MISSING",
+                `${step.id}.instructions`,
+                `Step "${step.id}" is missing step instructions (prompt).`,
+              );
+            }
+          }
+
+          const inputNames = new Set();
+          if (Array.isArray(step.inputs)) {
+            step.inputs.forEach((inp, iIdx) => {
+              if (!inp || !inp.name) {
+                add(
+                  "error",
+                  "E_INPUT_NAME",
+                  `${step.id}.inputs[${iIdx}]`,
+                  'Input artifact is missing required "name".',
+                );
+                return;
+              }
+              if (!/\.[a-zA-Z0-9]+$/.test(String(inp.name))) {
+                add(
+                  "error",
+                  "E_INPUT_EXT",
+                  `${step.id}.inputs.${inp.name}`,
+                  `Input "${inp.name}" must include a file extension (e.g. .md, .json, .diff).`,
+                );
+              }
+              if (inputNames.has(inp.name)) {
+                add(
+                  "error",
+                  "E_INPUT_DUPLICATE",
+                  `${step.id}.inputs.${inp.name}`,
+                  `Duplicate input name "${inp.name}" in step "${step.id}".`,
+                );
+              }
+              inputNames.add(inp.name);
+              for (const vn of extractSingleBraceVars(inp.name)) {
+                if (!declaredVarSet.has(vn)) {
+                  add(
+                    "warning",
+                    "W_UNDECLARED_VAR",
+                    `${step.id}.inputs.${inp.name}`,
+                    `Undeclared variable {${vn}} in "${inp.name}" (step "${step.id}").`,
+                  );
+                }
+              }
+            });
+          }
+
+          if (Array.isArray(step.verification) && step.verification.length > 0) {
+            const verIds = new Set();
+            step.verification.forEach((v, vIdx) => {
+              const vPath = `${step.id}.verification[${vIdx}]`;
+              if (!v || typeof v !== "object") {
+                add("error", "E_VERIFICATION_OBJECT", vPath, "Verification gate must be an object.");
+                return;
+              }
+              if (!v.id) {
+                add("error", "E_VERIFICATION_ID", `${vPath}.id`, 'Verification gate is missing required "id".');
+              } else if (verIds.has(v.id)) {
+                add(
+                  "error",
+                  "E_VERIFICATION_DUPLICATE",
+                  `${step.id}.verification.${v.id}`,
+                  `Duplicate verification ID "${v.id}".`,
+                );
+              } else {
+                verIds.add(v.id);
+              }
+              if (!allowedVerTypes.has(v.type)) {
+                add(
+                  "error",
+                  "E_VERIFICATION_TYPE",
+                  `${vPath}.type`,
+                  `Invalid verification type "${v.type}". Allowed: deterministic, judge, human.`,
+                );
+              } else if (v.type === "deterministic" && !v.command && !v.rule) {
+                add(
+                  "error",
+                  "E_VERIFICATION_DET",
+                  vPath,
+                  'Deterministic verification must declare "command" or "rule".',
+                );
+              } else if (v.type === "judge") {
+                if (isDashboardMode) {
+                  add(
+                    "error",
+                    "E_DASHBOARD_JUDGE",
+                    vPath,
+                    "AI Review (judge) gate is not supported in Dashboard mode.",
+                  );
+                } else if (!v.rubric && !v.rule) {
+                  add(
+                    "error",
+                    "E_VERIFICATION_JUDGE",
+                    vPath,
+                    'Judge verification must declare "rubric" or "rule".',
+                  );
+                }
+              } else if (v.type === "human" && !v.message && !v.prompt) {
+                add(
+                  "warning",
+                  "W_VERIFICATION_HUMAN",
+                  vPath,
+                  'Human verification should declare a "message" prompt.',
+                );
+              }
+            });
+          }
+
+          if (Array.isArray(step.outputs) && step.outputs.length > 0) {
+            const outNames = new Set();
+            step.outputs.forEach((out, oIdx) => {
+              if (!out || !out.name) {
+                add(
+                  "error",
+                  "E_OUTPUT_NAME",
+                  `${step.id}.outputs[${oIdx}]`,
+                  'Output artifact is missing required "name".',
+                );
+                return;
+              }
+              if (!/\.[a-zA-Z0-9]+$/.test(String(out.name))) {
+                add(
+                  "error",
+                  "E_OUTPUT_EXT",
+                  `${step.id}.outputs.${out.name}`,
+                  `Output "${out.name}" must include a file extension (e.g. .md, .json, .diff).`,
+                );
+              }
+              if (outNames.has(out.name)) {
+                add(
+                  "error",
+                  "E_OUTPUT_DUPLICATE",
+                  `${step.id}.outputs.${out.name}`,
+                  `Duplicate output name "${out.name}" in step "${step.id}".`,
+                );
+              }
+              outNames.add(out.name);
+              for (const vn of extractSingleBraceVars(out.name)) {
+                if (!declaredVarSet.has(vn)) {
+                  add(
+                    "warning",
+                    "W_UNDECLARED_VAR",
+                    `${step.id}.outputs.${out.name}`,
+                    `Undeclared variable {${vn}} in "${out.name}" (step "${step.id}").`,
+                  );
+                }
+              }
+            });
+          }
+
+          if (!step.transitions || !step.transitions.on_pass) {
+            add("error", "E_ON_PASS_MISSING", `${step.id}.transitions.on_pass`, "Step must define transitions.on_pass.");
+          }
+        });
+
+        // Second pass: cross-step references, type consistency, loop bounds, inject integrity
+        const injectedSlotsByStep = new Map();
+        const graphAdj = new Map();
+        let canReachEnd = false;
+
+        doc.steps.forEach((step, idx) => {
+          if (!step || !step.id) return;
+          graphAdj.set(step.id, new Set());
+
+          for (const trigField of ["from", "or_after_step"]) {
+            if (Array.isArray(step.trigger?.[trigField])) {
+              step.trigger[trigField].forEach((refId) => {
+                if (refId === step.id) {
+                  add(
+                    "error",
+                    "E_TRIGGER_SELF",
+                    `${step.id}.trigger.${trigField}`,
+                    `Step "${step.id}" cannot reference itself in trigger.${trigField}.`,
+                  );
+                } else if (!stepMap.has(refId)) {
+                  add(
+                    "error",
+                    "E_TRIGGER_REF",
+                    `${step.id}.trigger.${trigField}`,
+                    `Referenced trigger step "${refId}" does not exist.`,
+                  );
+                }
+              });
+            }
+          }
+
+          if (Array.isArray(step.inputs)) {
+            step.inputs.forEach((inp) => {
+              if (!inp || !inp.from) return;
+              const match = String(inp.from).match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+              if (!match) {
+                add(
+                  "error",
+                  "E_INPUT_FROM_SYNTAX",
+                  `${step.id}.inputs.${inp.name}.from`,
+                  `Invalid "from" reference "${inp.from}". Expected "steps.<step_id>.outputs.<output_name>".`,
+                );
+                return;
+              }
+              const [, prodStepId, prodOutName] = match;
+              if (prodStepId === step.id) {
+                add(
+                  "error",
+                  "E_INPUT_SELF",
+                  `${step.id}.inputs.${inp.name}.from`,
+                  `Step "${step.id}" cannot consume its own output "${prodOutName}" as a 1st-run input.`,
+                );
+                return;
+              }
+              const prodStep = stepMap.get(prodStepId);
+              if (!prodStep) {
+                add(
+                  "error",
+                  "E_INPUT_STEP_REF",
+                  `${step.id}.inputs.${inp.name}.from`,
+                  `Referenced producer step "${prodStepId}" does not exist.`,
+                );
+                return;
+              }
+              const prodOut = (prodStep.outputs || []).find((o) => o && o.name === prodOutName);
+              if (!prodOut) {
+                add(
+                  "error",
+                  "E_INPUT_OUT_REF",
+                  `${step.id}.inputs.${inp.name}.from`,
+                  `Step "${prodStepId}" does not declare output "${prodOutName}".`,
+                );
+                return;
+              }
+              if (inp.type && prodOut.type && inp.type !== prodOut.type) {
+                add(
+                  "warning",
+                  "W_INPUT_TYPE_MISMATCH",
+                  `${step.id}.inputs.${inp.name}.type`,
+                  `Input type "${inp.type}" differs from producer "${prodStepId}.outputs.${prodOutName}" type "${prodOut.type}".`,
+                );
+              }
+              const prodIdx = stepIndexMap.get(prodStepId);
+              if (typeof prodIdx === "number" && prodIdx > idx && inp.required !== false) {
+                add(
+                  "warning",
+                  "W_INPUT_DOWNSTREAM",
+                  `${step.id}.inputs.${inp.name}.from`,
+                  `Required input references downstream step "${prodStepId}" (#${prodIdx + 1} > #${idx + 1}).`,
+                );
+              }
+            });
+          }
+
+          if (step.with && typeof step.with === "object") {
+            Object.entries(step.with).forEach(([paramKey, expr]) => {
+              const match = String(expr ?? "").match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+              if (!match) return;
+              const [, prodStepId, prodOutName] = match;
+              const prodStep = stepMap.get(prodStepId);
+              if (!prodStep) {
+                add(
+                  "error",
+                  "E_WITH_STEP_REF",
+                  `${step.id}.with.${paramKey}`,
+                  `Referenced producer step "${prodStepId}" does not exist.`,
+                );
+              } else if (!(prodStep.outputs || []).some((o) => o && o.name === prodOutName)) {
+                add(
+                  "error",
+                  "E_WITH_OUT_REF",
+                  `${step.id}.with.${paramKey}`,
+                  `Step "${prodStepId}" does not declare output "${prodOutName}".`,
+                );
+              }
+            });
+          }
+
+          if (step.execution?.mode === "for_each" && step.execution.items) {
+            const match = String(step.execution.items).match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)/);
+            if (match) {
+              const [, prodStepId, prodOutName] = match;
+              const prodStep = stepMap.get(prodStepId);
+              if (!prodStep) {
+                add(
+                  "error",
+                  "E_FOREACH_STEP_REF",
+                  `${step.id}.execution.items`,
+                  `Referenced step "${prodStepId}" does not exist.`,
+                );
+              } else if (!(prodStep.outputs || []).some((o) => o && o.name === prodOutName)) {
+                add(
+                  "error",
+                  "E_FOREACH_OUT_REF",
+                  `${step.id}.execution.items`,
+                  `Step "${prodStepId}" does not declare output "${prodOutName}".`,
+                );
+              }
+            }
+          }
+
+          const checkEdge = (edge, edgePath, isFailEdge) => {
+            if (!edge || typeof edge !== "object") {
+              add("error", "E_EDGE_OBJECT", edgePath, "Transition edge must be an object.");
+              return;
+            }
+
+            if (!isFailEdge && Array.isArray(edge.parallel)) {
+              if (edge.parallel.length < 2) {
+                add(
+                  "error",
+                  "E_PARALLEL_MIN",
+                  `${edgePath}.parallel`,
+                  "Parallel fork must list at least 2 target steps.",
+                );
+              }
+              const seenTargets = new Set();
+              edge.parallel.forEach((pTarget, pIdx) => {
+                if (pTarget === step.id) {
+                  add(
+                    "error",
+                    "E_PASS_SELF_LOOP",
+                    `${edgePath}.parallel[${pIdx}]`,
+                    `Step "${step.id}" cannot fork to itself.`,
+                  );
+                } else if (terminalStates.has(pTarget)) {
+                  add(
+                    "error",
+                    "E_PARALLEL_TERMINAL",
+                    `${edgePath}.parallel[${pIdx}]`,
+                    `Parallel fork target "${pTarget}" cannot be a terminal state.`,
+                  );
+                } else if (!stepMap.has(pTarget)) {
+                  add(
+                    "error",
+                    "E_EDGE_TARGET",
+                    `${edgePath}.parallel[${pIdx}]`,
+                    `Parallel target step "${pTarget}" does not exist.`,
+                  );
+                } else if (seenTargets.has(pTarget)) {
+                  add(
+                    "warning",
+                    "W_PARALLEL_DUP",
+                    `${edgePath}.parallel[${pIdx}]`,
+                    `Duplicate parallel target "${pTarget}".`,
+                  );
+                } else {
+                  seenTargets.add(pTarget);
+                  graphAdj.get(step.id).add(pTarget);
+                }
+              });
+              return;
+            }
+
+            if (!edge.goto) {
+              add("error", "E_EDGE_GOTO", `${edgePath}.goto`, 'Transition edge is missing required "goto".');
+              return;
+            }
+
+            const isTerminal = terminalStates.has(edge.goto);
+            const targetStep = stepMap.get(edge.goto);
+
+            if (edge.goto === "END") canReachEnd = true;
+            if (!isTerminal && targetStep) graphAdj.get(step.id).add(edge.goto);
+
+            if (!isTerminal && !targetStep) {
+              add("error", "E_EDGE_TARGET", `${edgePath}.goto`, `Target step "${edge.goto}" does not exist.`);
+            }
+
+            if (!isFailEdge && edge.goto === step.id) {
+              add(
+                "error",
+                "E_PASS_SELF_LOOP",
+                `${edgePath}.goto`,
+                `Step "${step.id}" cannot transition to itself on_pass (creates an unbounded loop).`,
+              );
+            }
+
+            if (isFailEdge && !isTerminal) {
+              if (!edge.bounds || typeof edge.bounds.max !== "number" || edge.bounds.max < 1) {
+                add(
+                  "error",
+                  "E_LOOP_UNBOUNDED",
+                  `${edgePath}.bounds.max`,
+                  `Loop edge "${step.id} -> ${edge.goto}" must specify bounds.max >= 1 to prevent infinite loops.`,
+                );
+              }
+              if (!edge.onExhausted || !edge.onExhausted.goto) {
+                add(
+                  "warning",
+                  "W_LOOP_NO_EXHAUSTED",
+                  `${edgePath}.onExhausted`,
+                  `Loop edge "${step.id} -> ${edge.goto}" should define onExhausted.goto (e.g., HUMAN_ESCALATION or ABORT).`,
+                );
+              }
+            }
+
+            if (
+              edge.bounds &&
+              typeof edge.bounds.min === "number" &&
+              typeof edge.bounds.max === "number" &&
+              edge.bounds.min > edge.bounds.max
+            ) {
+              add(
+                "error",
+                "E_EDGE_BOUNDS_RANGE",
+                `${edgePath}.bounds`,
+                `bounds.min (${edge.bounds.min}) cannot exceed bounds.max (${edge.bounds.max}).`,
+              );
+            }
+
+            if (edge.escalate && typeof edge.escalate === "object") {
+              if (isTerminal) {
+                add(
+                  "warning",
+                  "W_TERMINAL_ESCALATE",
+                  `${edgePath}.escalate`,
+                  `Escalation has no effect on terminal transition "${edge.goto}".`,
+                );
+              }
+              if (
+                edge.escalate.effort &&
+                edge.escalate.effort !== "+1" &&
+                !allowedEscEfforts.has(edge.escalate.effort)
+              ) {
+                add(
+                  "error",
+                  "E_ESCALATE_EFFORT",
+                  `${edgePath}.escalate.effort`,
+                  `Invalid escalation effort "${edge.escalate.effort}". Allowed: +1, ${Array.from(allowedEscEfforts).join(", ")}.`,
+                );
+              }
+            }
+
+            if (edge.onExhausted?.goto) {
+              const exTarget = edge.onExhausted.goto;
+              if (exTarget === "END") canReachEnd = true;
+              if (!terminalStates.has(exTarget) && !stepMap.has(exTarget)) {
+                add(
+                  "error",
+                  "E_EXHAUSTED_TARGET",
+                  `${edgePath}.onExhausted.goto`,
+                  `onExhausted target "${exTarget}" does not exist.`,
+                );
+              } else if (!terminalStates.has(exTarget)) {
+                graphAdj.get(step.id).add(exTarget);
+              }
+            }
+
+            if (edge.inject && typeof edge.inject === "object") {
+              if (isTerminal) {
+                add(
+                  "warning",
+                  "W_TERMINAL_INJECT",
+                  `${edgePath}.inject`,
+                  `Inject block has no effect on terminal transition "${edge.goto}".`,
+                );
+              } else if (targetStep) {
+                if (!injectedSlotsByStep.has(targetStep.id)) injectedSlotsByStep.set(targetStep.id, new Set());
+                const targetInputs = Array.isArray(targetStep.inputs) ? targetStep.inputs : [];
+
+                Object.entries(edge.inject).forEach(([slotName, exprRaw]) => {
+                  injectedSlotsByStep.get(targetStep.id).add(slotName);
+                  const expr = String(exprRaw ?? "");
+                  const targetInp = targetInputs.find((i) => i && i.name === slotName);
+
+                  if (!targetInp) {
+                    add(
+                      "error",
+                      "E_INJECT_TARGET_MISSING",
+                      `${edgePath}.inject.${slotName}`,
+                      `Target step "${edge.goto}" has no input slot named "${slotName}".`,
+                    );
+                  } else if (targetInp.required !== false && !targetInp.from && !targetInp.source) {
+                    add(
+                      "warning",
+                      "W_INJECT_SLOT_REQUIRED",
+                      `${edgePath}.inject.${slotName}`,
+                      `Retry inject slot "${edge.goto}.inputs.${slotName}" should set "required: false".`,
+                    );
+                  }
+
+                  const outMatch = expr.match(/^outputs\.([a-zA-Z0-9._\-{}*]+)$/);
+                  const verMatch = expr.match(/^verification\.([a-zA-Z0-9_-]+)(?:\..+)?$/);
+                  if (outMatch) {
+                    const outName = outMatch[1];
+                    const srcOut = (step.outputs || []).find((o) => o && o.name === outName);
+                    if (!srcOut) {
+                      add(
+                        "error",
+                        "E_INJECT_SRC_OUTPUT",
+                        `${edgePath}.inject.${slotName}`,
+                        `Inject expression "${expr}" references non-existent output "${outName}" on step "${step.id}".`,
+                      );
+                    } else if (
+                      targetInp &&
+                      targetInp.type &&
+                      srcOut.type &&
+                      expr === `outputs.${outName}` &&
+                      targetInp.type !== srcOut.type
+                    ) {
+                      add(
+                        "warning",
+                        "W_INJECT_TYPE_MISMATCH",
+                        `${edgePath}.inject.${slotName}`,
+                        `Injected output "${step.id}.outputs.${outName}" (${srcOut.type}) differs from target slot "${edge.goto}.inputs.${slotName}" (${targetInp.type}).`,
+                      );
+                    }
+                  } else if (verMatch) {
+                    const verId = verMatch[1];
+                    const srcVer = (step.verification || []).find((v) => v && v.id === verId);
+                    if (!srcVer) {
+                      add(
+                        "error",
+                        "E_INJECT_SRC_VER",
+                        `${edgePath}.inject.${slotName}`,
+                        `Inject expression "${expr}" references non-existent verification gate "${verId}" on step "${step.id}".`,
+                      );
+                    }
+                  }
+                });
+              }
+            }
+          };
+
+          const passEdges = toArr(step.transitions?.on_pass);
+          passEdges.forEach((e, i) =>
+            checkEdge(
+              e,
+              Array.isArray(step.transitions?.on_pass)
+                ? `${step.id}.transitions.on_pass[${i}]`
+                : `${step.id}.transitions.on_pass`,
+              false,
+            ),
+          );
+          if (passEdges.length > 1) {
+            const unguarded = passEdges.filter((e) => e && !e.when && !e.default);
+            if (unguarded.length > 0) {
+              add(
+                "warning",
+                "W_PASS_BRANCH_UNGUARDED",
+                `${step.id}.transitions.on_pass`,
+                'Multiple on_pass branches should each declare "when" or "default: true".',
+              );
+            }
+          }
+
+          const failEdges = toArr(step.transitions?.on_fail);
+          failEdges.forEach((e, i) =>
+            checkEdge(
+              e,
+              Array.isArray(step.transitions?.on_fail)
+                ? `${step.id}.transitions.on_fail[${i}]`
+                : `${step.id}.transitions.on_fail`,
+              true,
+            ),
+          );
+          if (failEdges.length > 1) {
+            const unguarded = failEdges.filter((e) => e && !e.when && !e.default);
+            if (unguarded.length > 0) {
+              add(
+                "warning",
+                "W_FAIL_BRANCH_UNGUARDED",
+                `${step.id}.transitions.on_fail`,
+                'Multiple on_fail branches should each declare "when" or "default: true".',
+              );
+            }
+          }
+        });
+
+        // Reachability & orphan retry-only slots & END transition reachability
+        const visited = new Set();
+        const queue = [];
+        doc.steps.forEach((s, i) => {
+          if (!s || !s.id) return;
+          if (i === 0 || (s.trigger && ["manual", "webhook", "schedule"].includes(s.trigger.type))) {
+            if (!visited.has(s.id)) {
+              visited.add(s.id);
+              queue.push(s.id);
+            }
+          }
+        });
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          const neighbors = graphAdj.get(cur) || new Set();
+          neighbors.forEach((n) => {
+            if (!visited.has(n)) {
+              visited.add(n);
+              queue.push(n);
+            }
+          });
+        }
+
+        doc.steps.forEach((step) => {
+          if (!step || !step.id) return;
+          if (!visited.has(step.id)) {
+            add("warning", "W_STEP_UNREACHABLE", step.id, `Step "${step.id}" is unreachable from any entry step.`);
+          }
+
+          const activeInjects = injectedSlotsByStep.get(step.id) || new Set();
+          if (Array.isArray(step.inputs)) {
+            step.inputs.forEach((inp) => {
+              if (
+                inp &&
+                inp.name &&
+                inp.required === false &&
+                !inp.from &&
+                !inp.source &&
+                !activeInjects.has(inp.name)
+              ) {
+                add(
+                  "warning",
+                  "W_ORPHAN_INJECT_SLOT",
+                  `${step.id}.inputs.${inp.name}`,
+                  `Optional input "${inp.name}" has no source/from and is not injected by any on_fail loop.`,
+                );
+              }
+            });
+          }
+        });
+
+        if (!canReachEnd) {
+          add("warning", "W_NO_END_TRANSITION", "steps", 'No step transitions to terminal state "END".');
+        }
+
+        return diagnostics;
+      }
+
+      return { parseYaml, stringifyYaml, validateWorkflowDoc, TOP_KEY_ORDER, METADATA_KEY_ORDER, WORKSPACE_KEY_ORDER, STEP_KEY_ORDER };
+    })();
+    // === END CORE: yaml-core.js ===
+
+    const TERMINAL_STATES = new Set(AWF_SPEC_META.TERMINAL_STATES);
+    const SPEC_VERSION_PATTERN = AWF_SPEC_META.SPEC_VERSION_PATTERN;
+    let SPEC_VERSION = AWF_SPEC_META.SPEC_VERSION;
 
     const IS_GITHUB_PAGES = /\.github\.io$/i.test(window.location.hostname || '');
     const GITHUB_PAGES_PRESET_META = [
@@ -6075,7 +8185,7 @@
     ];
     const GITHUB_PAGES_PRESETS = {
       "dev-review-test-loop": `# yaml-language-server: $schema=./spec/workflow.schema.json
-specVersion: "0.4"
+specVersion: "__SPEC_VERSION__"
 kind: AgenticWorkflow
 metadata:
   id: dev-review-test-loop
@@ -6104,7 +8214,7 @@ steps:
         required: false
     executor:
       agent: architect-agent
-      model: claude-opus
+      modelPolicy: reasoning
       effort: high
       budget:
         timeoutSec: 300
@@ -6167,7 +8277,7 @@ steps:
         required: false
     executor:
       agent: coding-agent
-      model: claude-sonnet
+      modelPolicy: balanced
       effort: high
       budget:
         timeoutSec: 600
@@ -6211,7 +8321,7 @@ steps:
         required: true
     executor:
       agent: review-agent
-      model: claude-opus
+      modelPolicy: reasoning
       effort: high
     instructions: |
       Your role is a Code Reviewer responsible for the "Peer Code Review" step.
@@ -6253,7 +8363,7 @@ steps:
         required: true
     executor:
       agent: tester-agent
-      model: claude-sonnet
+      modelPolicy: balanced
       effort: medium
     instructions: |
       Your role is a Product Code Tester responsible for the "Integration Testing" step.
@@ -6294,7 +8404,7 @@ steps:
             goto: ABORT
 `,
       "incident-triage-hotfix": `# yaml-language-server: $schema=./spec/workflow.schema.json
-specVersion: "0.4"
+specVersion: "__SPEC_VERSION__"
 kind: AgenticWorkflow
 metadata:
   id: incident-triage-hotfix
@@ -6349,7 +8459,7 @@ steps:
         required: false
     executor:
       agent: hotfix-coder
-      model: claude-sonnet
+      modelPolicy: balanced
       effort: high
       budget:
         timeoutSec: 360
@@ -6422,7 +8532,16 @@ steps:
         goto: ABORT
 `
     };
-    const PRESETS = IS_GITHUB_PAGES ? { ...GITHUB_PAGES_PRESETS } : {};
+    const PRESETS = {};
+    function syncGithubPagesPresets() {
+      if (!IS_GITHUB_PAGES) return;
+      for (const [k, tmpl] of Object.entries(GITHUB_PAGES_PRESETS)) {
+        if (!PRESETS[k]) {
+          PRESETS[k] = tmpl.replaceAll('__SPEC_VERSION__', SPEC_VERSION);
+        }
+      }
+    }
+    syncGithubPagesPresets();
     const PRESET_FILES = {};
 
     const SNIPPETS = {
@@ -6432,150 +8551,7 @@ steps:
       judge: `\n      - id: judge_gate\n        type: judge\n        rule: "outputs.review_doc.status == 'PASS'"\n        rubric: "Meets all specification criteria with zero regressions."\n`,
     };
 
-    const FALLBACK_RUNTIME_REGISTRY = {
-      standardEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-      runtimes: {
-        portable: {
-          id: 'portable',
-          name: 'Portable / Custom',
-          shortName: 'Portable',
-          description: 'Environment-neutral workflow authoring using standard effort levels and custom model names.',
-          defaultModel: '',
-          defaultEffort: 'medium',
-          models: [],
-          efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'portable', summary: '.agenticWorkflows/<workflow-id>.yaml', workflowPath: '.agenticWorkflows/{workflowId}.yaml' },
-        },
-        'claude-code': {
-          id: 'claude-code',
-          name: 'Claude Code',
-          shortName: 'Claude Code',
-          description: 'Anthropic Claude Code CLI using CLAUDE.md orchestrator rules and installed agents.',
-          defaultModel: '',
-          defaultEffort: 'medium',
-          models: [],
-          evergreenAliases: ['opus', 'sonnet', 'haiku', 'opusplan', 'sonnet[1m]', 'opus[1m]'],
-          modelNotes: { opusplan: 'Opus plan / Sonnet exec', 'sonnet[1m]': '1M context', 'opus[1m]': '1M context' },
-          efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { none: 'low', minimal: 'low' },
-          modelTierMap: { fast: 'haiku', balanced: 'sonnet', reasoning: 'opus' },
-          modelAliasMap: { 'claude-opus': 'opus', 'claude-sonnet': 'sonnet', 'claude-haiku': 'haiku' },
-          install: { strategy: 'claude-code', summary: '.agenticWorkflows/<id>.yaml + CLAUDE.md', workflowPath: '.agenticWorkflows/{workflowId}.yaml', entrypointFile: 'CLAUDE.md' },
-        },
-        codex: {
-          id: 'codex',
-          name: 'OpenAI Codex CLI',
-          shortName: 'Codex',
-          description: 'OpenAI Codex CLI using AGENTS.md orchestrator rules and model_reasoning_effort.',
-          defaultModel: '',
-          defaultEffort: 'high',
-          models: [],
-          efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-          effortNotes: {},
-          effortFallbackMap: { max: 'xhigh', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'codex', summary: '.agenticWorkflows/<id>.yaml + AGENTS.md', workflowPath: '.agenticWorkflows/{workflowId}.yaml', entrypointFile: 'AGENTS.md' },
-        },
-        antigravity: {
-          id: 'antigravity',
-          name: 'Antigravity',
-          shortName: 'Antigravity',
-          description: 'Google Antigravity workspace skills (.agents/skills/<workflow>/SKILL.md).',
-          defaultModel: '',
-          defaultEffort: 'high',
-          models: [],
-          efforts: ['low', 'medium', 'high', 'xhigh'],
-          effortNotes: {},
-          effortFallbackMap: { none: 'low', minimal: 'low', max: 'xhigh', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'antigravity', summary: '.agents/skills/<id>/SKILL.md + references/workflow.yaml', workflowPath: '.agents/skills/{workflowId}/references/workflow.yaml', skillDir: '.agents/skills/{workflowId}', entrypointFile: '.agents/skills/{workflowId}/SKILL.md' },
-        },
-        opencode: {
-          id: 'opencode',
-          name: 'OpenCode',
-          shortName: 'OpenCode',
-          description: 'OpenCode CLI using AGENTS.md orchestrator rules with provider/model and effort.',
-          defaultModel: '',
-          defaultEffort: 'high',
-          models: [],
-          efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { none: 'low', minimal: 'low', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'opencode', summary: '.agenticWorkflows/<id>.yaml + AGENTS.md', workflowPath: '.agenticWorkflows/{workflowId}.yaml', entrypointFile: 'AGENTS.md' },
-        },
-        hermes: {
-          id: 'hermes',
-          name: 'Hermes Agent',
-          shortName: 'Hermes',
-          description: 'Nous Research Hermes Agent using SKILL.md (agentskills.io) and workflow profile config.',
-          defaultModel: '',
-          defaultEffort: 'medium',
-          models: [],
-          efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { minimal: 'low', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'hermes', summary: '.agenticWorkflows/<id>.yaml + .hermes/skills/<id>/SKILL.md + .hermes/workflow-profile.yaml', workflowPath: '.agenticWorkflows/{workflowId}.yaml', skillDir: '.hermes/skills/{workflowId}', configPath: '.hermes/workflow-profile.yaml' },
-        },
-        kiro: {
-          id: 'kiro',
-          name: 'Kiro',
-          shortName: 'Kiro',
-          description: 'Kiro spec-driven workspace using .kiro/steering/*.md orchestrator rules.',
-          defaultModel: '',
-          defaultEffort: 'medium',
-          models: [],
-          modelNotes: { auto: 'Auto-routed' },
-          noEffortModels: ['auto'],
-          efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { none: 'low', minimal: 'low', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'kiro', summary: '.agenticWorkflows/<id>.yaml + .kiro/steering/<id>.md', workflowPath: '.agenticWorkflows/{workflowId}.yaml', steeringPath: '.kiro/steering/{workflowId}.md' },
-        },
-        openbot: {
-          id: 'openbot',
-          name: 'Openbot',
-          shortName: 'Openbot',
-          description: 'Openbot harness using .agenticWorkflows/<id>.yaml and a portable adapter profile.',
-          defaultModel: '',
-          defaultEffort: 'medium',
-          models: [],
-          efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-          effortNotes: {},
-          effortFallbackMap: { minimal: 'low', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'bot-adapter', summary: '.agenticWorkflows/<id>.yaml + .openbot/workflows/<id>.adapter.yaml', workflowPath: '.agenticWorkflows/{workflowId}.yaml', adapterPath: '.openbot/workflows/{workflowId}.adapter.yaml' },
-        },
-        grokbot: {
-          id: 'grokbot',
-          name: 'Grokbot',
-          shortName: 'Grokbot',
-          description: 'Grokbot harness using Grok model profiles and a portable workflow adapter.',
-          defaultModel: '',
-          defaultEffort: 'high',
-          models: [],
-          efforts: ['low', 'medium', 'high', 'xhigh'],
-          effortNotes: {},
-          effortFallbackMap: { none: 'low', minimal: 'low', max: 'xhigh', ultracode: 'xhigh' },
-          modelTierMap: {},
-          modelAliasMap: {},
-          install: { strategy: 'bot-adapter', summary: '.agenticWorkflows/<id>.yaml + .grokbot/workflows/<id>.adapter.yaml', workflowPath: '.agenticWorkflows/{workflowId}.yaml', adapterPath: '.grokbot/workflows/{workflowId}.adapter.yaml' },
-        },
-      },
-    };
+    const FALLBACK_RUNTIME_REGISTRY = AWF_SPEC_META.RUNTIME_REGISTRY;
 
     let runtimeRegistry = FALLBACK_RUNTIME_REGISTRY;
 
@@ -7094,425 +9070,21 @@ steps:
     }
 
     function validateWorkflow(doc) {
-      const diagnostics = [];
-
-      if (!doc || typeof doc !== 'object') {
-        diagnostics.push({ severity: 'error', path: 'root', message: 'Workflow document must be a valid YAML mapping object.' });
-        return diagnostics;
-      }
-
-      if (!SPEC_VERSION_PATTERN.test(String(doc.specVersion ?? ''))) {
-        diagnostics.push({ severity: 'error', path: 'specVersion', message: `Expected semantic specVersion (e.g. "${SPEC_VERSION}"), got "${doc.specVersion ?? 'missing'}".` });
-      }
-      if (doc.kind !== 'AgenticWorkflow') {
-        diagnostics.push({ severity: 'error', path: 'kind', message: `Expected kind "AgenticWorkflow", got "${doc.kind ?? 'missing'}".` });
-      }
-      if (!doc.metadata || !doc.metadata.id) {
-        diagnostics.push({ severity: 'error', path: 'metadata.id', message: 'Missing required metadata.id field.' });
-      }
-      if (!Array.isArray(doc.steps) || doc.steps.length === 0) {
-        diagnostics.push({ severity: 'error', path: 'steps', message: 'Workflow must define at least one step.' });
-        return diagnostics;
-      }
-
-      const isDashboardMode = doc.orchestration === 'dashboard';
-      const stepMap = new Map();
-      const stepIndexMap = new Map();
-      const allowedEfforts = getAllKnownEfforts();
-      const activeProfile = getActiveRuntimeProfile();
-
-      doc.steps.forEach((step, idx) => {
-        const prefix = `steps[${idx}]`;
-        if (!step || typeof step !== 'object') {
-          diagnostics.push({ severity: 'error', path: prefix, message: 'Step must be an object.' });
-          return;
-        }
-        if (!step.id) {
-          diagnostics.push({ severity: 'error', path: `${prefix}.id`, message: 'Step is missing required "id".' });
-          return;
-        }
-        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(step.id)) {
-          diagnostics.push({ severity: 'error', path: `${step.id}.id`, message: `Step ID "${step.id}" must use letters, numbers, "_" or "-" only.` });
-        }
-        if (TERMINAL_STATES.has(step.id)) {
-          diagnostics.push({ severity: 'error', path: `${prefix}.id`, message: `Step ID "${step.id}" is a reserved terminal keyword.` });
-        }
-        if (stepMap.has(step.id)) {
-          diagnostics.push({ severity: 'error', path: `${prefix}.id`, message: `Duplicate step ID "${step.id}".` });
-        }
-        stepMap.set(step.id, step);
-        stepIndexMap.set(step.id, idx);
-        const isStepSubworkflow = Boolean(step.uses && String(step.uses).trim());
-
-        if (!isStepSubworkflow && (!step.executor || !step.executor.effort)) {
-          diagnostics.push({ severity: 'error', path: `${step.id}.executor.effort`, message: 'executor.effort is required.' });
-        } else if (!isStepSubworkflow && isDashboardMode && (step.executor.effort === 'orchestrator' || step.executor.effort === 'auto')) {
-          diagnostics.push({ severity: 'error', path: `${step.id}.executor.effort`, message: 'Dashboard mode requires an explicit effort (cannot use "orchestrator").' });
-        } else if (!isStepSubworkflow && !allowedEfforts.has(step.executor.effort)) {
-          diagnostics.push({
-            severity: 'error',
-            path: `${step.id}.executor.effort`,
-            message: `Invalid effort "${step.executor.effort}". Allowed: ${Array.from(allowedEfforts).join(', ')}.`,
-          });
-        } else if (!isStepSubworkflow && activeProfile && step.executor.effort !== 'orchestrator' && step.executor.effort !== 'auto' && !activeProfile.efforts.includes(step.executor.effort)) {
-          const fallback = resolveEffortForRuntime(step, activeProfile);
-          diagnostics.push({
-            severity: 'warning',
-            path: `${step.id}.executor.effort`,
-            message: `"${step.executor.effort}" is not native to ${activeProfile.name}; installs as "${fallback.value}".`,
-          });
-        }
-        if (isDashboardMode && step.executor && !isStepSubworkflow) {
-          if (!step.executor.agent || step.executor.agent === 'orchestrator' || step.executor.agent === 'auto') {
-            diagnostics.push({ severity: 'error', path: `${step.id}.executor.agent`, message: 'Dashboard mode requires an explicit agent name.' });
-          }
-          if (!step.executor.model || step.executor.model === 'orchestrator') {
-            diagnostics.push({ severity: 'error', path: `${step.id}.executor.model`, message: 'Dashboard mode requires an explicit model.' });
-          }
-        }
-
-        if (step.trigger?.type === 'webhook' && !step.trigger.event && !step.trigger.path) {
-          diagnostics.push({
-            severity: 'warning',
-            path: `${step.id}.trigger`,
-            message: 'Webhook trigger should specify "event" (e.g., github.pull_request.opened) or "path".',
-          });
-        }
-        if (step.trigger?.type === 'schedule') {
-          const cronExpr = String(step.trigger.cron || '').trim();
-          if (!cronExpr) {
-            diagnostics.push({
-              severity: 'error',
-              path: `${step.id}.trigger.cron`,
-              message: 'Schedule trigger requires a 5-field "cron" expression (e.g., "0 9 * * 1-5").',
-            });
-          } else if (cronExpr.split(/\s+/).length !== 5) {
-            diagnostics.push({
-              severity: 'warning',
-              path: `${step.id}.trigger.cron`,
-              message: `Cron expression "${cronExpr}" should have 5 whitespace-separated fields (min hour dom mon dow).`,
-            });
-          }
-        }
-
-        const seenIn = new Set();
-        (Array.isArray(step.inputs) ? step.inputs : []).forEach((inp) => {
-          if (!inp || !inp.name) return;
-          if (!/\.[a-zA-Z0-9]+$/.test(String(inp.name))) {
-            diagnostics.push({
-              severity: 'error',
-              path: `${step.id}.inputs.${inp.name}`,
-              message: `Input "${inp.name}" must include a file extension (e.g. .md, .json, .diff).`,
-            });
-          }
-          if (seenIn.has(inp.name)) {
-            diagnostics.push({ severity: 'error', path: `${step.id}.inputs.${inp.name}`, message: `Duplicate input name "${inp.name}".` });
-          }
-          seenIn.add(inp.name);
-        });
-
-        const isSubworkflow = Boolean(step.uses && String(step.uses).trim());
-
-        if (!isSubworkflow && (!step.instructions || !String(step.instructions).trim())) {
-          diagnostics.push({
-            severity: 'error',
-            path: `${step.id}.instructions`,
-            message: `Step "${step.id}" is missing step instructions (prompt). Click "Auto-generate" or write instructions.`,
-          });
-        }
-
-        if (step.execution?.mode === 'for_each') {
-          if (!step.execution.items || !String(step.execution.items).trim()) {
-            diagnostics.push({ severity: 'error', path: `${step.id}.execution.items`, message: 'Parallel per-item execution (for_each) must specify an "items" source.' });
-          }
-          if (step.execution.max_concurrency !== undefined && (typeof step.execution.max_concurrency !== 'number' || step.execution.max_concurrency < 1)) {
-            diagnostics.push({ severity: 'error', path: `${step.id}.execution.max_concurrency`, message: 'max_concurrency must be >= 1.' });
-          }
-        }
-
-        if (Array.isArray(step.verification)) {
-          const seenVer = new Set();
-          step.verification.forEach((v) => {
-            if (v?.type === 'judge' && isDashboardMode) {
-              diagnostics.push({ severity: 'error', path: `${step.id}.verification.${v.id || 'judge'}`, message: 'AI Review (judge) gate is not supported in Dashboard mode.' });
-            }
-            if (v?.id) {
-              if (seenVer.has(v.id)) {
-                diagnostics.push({ severity: 'error', path: `${step.id}.verification.${v.id}`, message: `Duplicate verification ID "${v.id}".` });
-              }
-              seenVer.add(v.id);
-            }
-          });
-        }
-
-        if (Array.isArray(step.outputs) && step.outputs.length > 0) {
-          const seenOut = new Set();
-          step.outputs.forEach((o) => {
-            if (o?.name) {
-              if (!/\.[a-zA-Z0-9]+$/.test(String(o.name))) {
-                diagnostics.push({
-                  severity: 'error',
-                  path: `${step.id}.outputs.${o.name}`,
-                  message: `Output "${o.name}" must include a file extension (e.g. .md, .json, .diff).`,
-                });
-              }
-              if (seenOut.has(o.name)) {
-                diagnostics.push({ severity: 'error', path: `${step.id}.outputs.${o.name}`, message: `Duplicate output name "${o.name}".` });
-              }
-              seenOut.add(o.name);
-            }
-          });
-        }
+      return AWF_YAML_CORE.validateWorkflowDoc(doc, {
+        registry: runtimeRegistry,
+        runtimeId: state.targetRuntime,
+        defaultSpecVersion: SPEC_VERSION,
+        specVersionPattern: SPEC_VERSION_PATTERN,
+        stepIdPattern: AWF_SPEC_META.STEP_ID_PATTERN,
+        terminalStates: AWF_SPEC_META.TERMINAL_STATES,
+        allowedTopKeys: AWF_SPEC_META.ALLOWED_TOP_KEYS,
+        allowedStepKeys: AWF_SPEC_META.ALLOWED_STEP_KEYS,
+        allowedTriggerTypes: AWF_SPEC_META.ALLOWED_TRIGGER_TYPES,
+        allowedVerTypes: AWF_SPEC_META.ALLOWED_VER_TYPES,
+        allowedModelPolicies: AWF_SPEC_META.ALLOWED_MODEL_POLICIES,
+        allowedEfforts: AWF_SPEC_META.ALLOWED_EFFORTS,
+        escalateEfforts: AWF_SPEC_META.ESCALATE_EFFORTS,
       });
-
-      const injectedSlotsByStep = new Map();
-      const graphAdj = new Map();
-
-      doc.steps.forEach((step, idx) => {
-        if (!step || !step.id) return;
-        graphAdj.set(step.id, new Set());
-
-        ['from', 'or_after_step'].forEach((trigField) => {
-          if (Array.isArray(step.trigger?.[trigField])) {
-            step.trigger[trigField].forEach((refId) => {
-              if (refId === step.id) {
-                diagnostics.push({ severity: 'error', path: `${step.id}.trigger.${trigField}`, message: `Step "${step.id}" cannot trigger after itself.` });
-              } else if (!stepMap.has(refId)) {
-                diagnostics.push({ severity: 'error', path: `${step.id}.trigger.${trigField}`, message: `Referenced trigger step "${refId}" does not exist.` });
-              }
-            });
-          }
-        });
-
-        if (Array.isArray(step.inputs)) {
-          step.inputs.forEach((inp) => {
-            if (inp && inp.from) {
-              const match = String(inp.from).match(/^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$/);
-              if (match) {
-                const [, prodStepId, prodOutName] = match;
-                if (prodStepId === step.id) {
-                  diagnostics.push({ severity: 'error', path: `${step.id}.inputs.${inp.name}.from`, message: `Step "${step.id}" cannot consume its own output "${prodOutName}".` });
-                  return;
-                }
-                const prodStep = stepMap.get(prodStepId);
-                if (!prodStep) {
-                  diagnostics.push({
-                    severity: 'error',
-                    path: `${step.id}.inputs.${inp.name}.from`,
-                    message: `Referenced producer step "${prodStepId}" does not exist.`,
-                  });
-                } else {
-                  const prodOut = (prodStep.outputs || []).find((o) => o && o.name === prodOutName);
-                  if (!prodOut) {
-                    diagnostics.push({
-                      severity: 'error',
-                      path: `${step.id}.inputs.${inp.name}.from`,
-                      message: `Step "${prodStepId}" does not declare output "${prodOutName}".`,
-                    });
-                  } else {
-                    if (inp.type && prodOut.type && inp.type !== prodOut.type) {
-                      diagnostics.push({
-                        severity: 'warning',
-                        path: `${step.id}.inputs.${inp.name}.type`,
-                        message: `Input type "${inp.type}" differs from producer "${prodStepId}.outputs.${prodOutName}" (${prodOut.type}).`,
-                      });
-                    }
-                    const prodIdx = stepIndexMap.get(prodStepId);
-                    if (typeof prodIdx === 'number' && prodIdx > idx && inp.required !== false) {
-                      diagnostics.push({
-                        severity: 'warning',
-                        path: `${step.id}.inputs.${inp.name}.from`,
-                        message: `Required input references downstream step "${prodStepId}" (#${prodIdx + 1} > #${idx + 1}).`,
-                      });
-                    }
-                  }
-                }
-              }
-            }
-          });
-        }
-
-        const checkEdge = (edge, edgePath, isFailEdge) => {
-          if (!edge || typeof edge !== 'object') return;
-          if (!isFailEdge && Array.isArray(edge.parallel)) {
-            if (edge.parallel.length < 2) {
-              diagnostics.push({ severity: 'error', path: `${edgePath}.parallel`, message: 'Parallel fork must select at least 2 target steps.' });
-            }
-            edge.parallel.forEach((pTarget, pIdx) => {
-              if (pTarget === step.id) {
-                diagnostics.push({ severity: 'error', path: `${edgePath}.parallel[${pIdx}]`, message: `Step "${step.id}" cannot fork to itself.` });
-              } else if (TERMINAL_STATES.has(pTarget)) {
-                diagnostics.push({ severity: 'error', path: `${edgePath}.parallel[${pIdx}]`, message: `Parallel target "${pTarget}" cannot be a terminal state.` });
-              } else if (!stepMap.has(pTarget)) {
-                diagnostics.push({ severity: 'error', path: `${edgePath}.parallel[${pIdx}]`, message: `Parallel target step "${pTarget}" does not exist.` });
-              } else {
-                graphAdj.get(step.id).add(pTarget);
-              }
-            });
-            return;
-          }
-          if (!edge.goto) {
-            diagnostics.push({ severity: 'error', path: `${edgePath}.goto`, message: 'Transition edge is missing "goto".' });
-            return;
-          }
-
-          const isTerminal = TERMINAL_STATES.has(edge.goto);
-          const targetStep = stepMap.get(edge.goto);
-
-          if (!isTerminal && targetStep) graphAdj.get(step.id).add(edge.goto);
-
-          if (!isTerminal && !targetStep) {
-            diagnostics.push({
-              severity: 'error',
-              path: `${edgePath}.goto`,
-              message: `Target step "${edge.goto}" does not exist.`,
-            });
-          }
-
-          if (!isFailEdge && edge.goto === step.id) {
-            diagnostics.push({
-              severity: 'error',
-              path: `${edgePath}.goto`,
-              message: `Step "${step.id}" cannot transition to itself on_pass (creates an unbounded loop).`,
-            });
-          }
-
-          if (isFailEdge && !isTerminal) {
-            if (!edge.bounds || typeof edge.bounds.max !== 'number' || edge.bounds.max < 1) {
-              diagnostics.push({
-                severity: 'error',
-                path: `${edgePath}.bounds.max`,
-                message: `Loop edge "${step.id} -> ${edge.goto}" must specify bounds.max >= 1 to prevent infinite loops.`,
-              });
-            }
-          }
-
-          if (edge.bounds && typeof edge.bounds.min === 'number' && typeof edge.bounds.max === 'number') {
-            if (edge.bounds.min > edge.bounds.max) {
-              diagnostics.push({
-                severity: 'error',
-                path: `${edgePath}.bounds`,
-                message: `bounds.min (${edge.bounds.min}) cannot exceed bounds.max (${edge.bounds.max}).`,
-              });
-            }
-          }
-
-          if (edge.escalate && typeof edge.escalate === 'object') {
-            if (isTerminal) {
-              diagnostics.push({
-                severity: 'warning',
-                path: `${edgePath}.escalate`,
-                message: `Escalation has no effect on terminal transition "${edge.goto}".`,
-              });
-            }
-            if (edge.escalate.effort && edge.escalate.effort !== '+1' && !allowedEfforts.has(edge.escalate.effort)) {
-              diagnostics.push({
-                severity: 'error',
-                path: `${edgePath}.escalate.effort`,
-                message: `Invalid escalation effort "${edge.escalate.effort}".`,
-              });
-            }
-          }
-
-          if (edge.inject && typeof edge.inject === 'object' && targetStep) {
-            if (!injectedSlotsByStep.has(targetStep.id)) injectedSlotsByStep.set(targetStep.id, new Set());
-            const targetInputs = Array.isArray(targetStep.inputs) ? targetStep.inputs : [];
-            Object.entries(edge.inject).forEach(([slotName, exprRaw]) => {
-              injectedSlotsByStep.get(targetStep.id).add(slotName);
-              const expr = String(exprRaw ?? '');
-              const targetInp = targetInputs.find((i) => i && i.name === slotName);
-              if (!targetInp) {
-                diagnostics.push({
-                  severity: 'error',
-                  path: `${edgePath}.inject.${slotName}`,
-                  message: `Target step "${edge.goto}" has no input slot named "${slotName}".`,
-                });
-              } else if (targetInp.required !== false && !targetInp.from && !targetInp.source) {
-                diagnostics.push({
-                  severity: 'warning',
-                  path: `${edgePath}.inject.${slotName}`,
-                  message: `Pure inject slot "${edge.goto}.inputs.${slotName}" should set "required: false".`,
-                });
-              }
-
-              const outMatch = expr.match(/^outputs\.([a-zA-Z0-9._\-{}*]+)$/);
-              const verMatch = expr.match(/^verification\.([a-zA-Z0-9_-]+)(?:\..+)?$/);
-              if (outMatch) {
-                const srcOut = (step.outputs || []).find((o) => o && o.name === outMatch[1]);
-                if (!srcOut) {
-                  diagnostics.push({
-                    severity: 'error',
-                    path: `${edgePath}.inject.${slotName}`,
-                    message: `Inject "${expr}" references non-existent output "${outMatch[1]}" on step "${step.id}".`,
-                  });
-                } else if (targetInp && targetInp.type && srcOut.type && expr === `outputs.${outMatch[1]}` && targetInp.type !== srcOut.type) {
-                  diagnostics.push({
-                    severity: 'warning',
-                    path: `${edgePath}.inject.${slotName}`,
-                    message: `Injected output type (${srcOut.type}) differs from target slot "${slotName}" (${targetInp.type}).`,
-                  });
-                }
-              } else if (verMatch) {
-                const srcVer = (step.verification || []).find((v) => v && v.id === verMatch[1]);
-                if (!srcVer) {
-                  diagnostics.push({
-                    severity: 'error',
-                    path: `${edgePath}.inject.${slotName}`,
-                    message: `Inject "${expr}" references non-existent verification "${verMatch[1]}" on step "${step.id}".`,
-                  });
-                }
-              }
-            });
-          }
-        };
-
-        if (step.transitions) {
-          if (Array.isArray(step.transitions.on_pass)) {
-            step.transitions.on_pass.forEach((e, i) => checkEdge(e, `${step.id}.transitions.on_pass[${i}]`, false));
-          } else if (step.transitions.on_pass) {
-            checkEdge(step.transitions.on_pass, `${step.id}.transitions.on_pass`, false);
-          }
-
-          if (Array.isArray(step.transitions.on_fail)) {
-            step.transitions.on_fail.forEach((e, i) => checkEdge(e, `${step.id}.transitions.on_fail[${i}]`, true));
-          } else if (step.transitions.on_fail) {
-            checkEdge(step.transitions.on_fail, `${step.id}.transitions.on_fail`, true);
-          }
-        }
-      });
-
-      // Reachability & orphan retry-only slots
-      const visited = new Set();
-      const queue = [];
-      doc.steps.forEach((s, i) => {
-        if (!s || !s.id) return;
-        if (i === 0 || (s.trigger && ['manual', 'webhook', 'schedule'].includes(s.trigger.type))) {
-          if (!visited.has(s.id)) {
-            visited.add(s.id);
-            queue.push(s.id);
-          }
-        }
-      });
-      while (queue.length > 0) {
-        const cur = queue.shift();
-        (graphAdj.get(cur) || new Set()).forEach((n) => {
-          if (!visited.has(n)) {
-            visited.add(n);
-            queue.push(n);
-          }
-        });
-      }
-      doc.steps.forEach((step) => {
-        if (!step || !step.id) return;
-        if (!visited.has(step.id)) {
-          diagnostics.push({ severity: 'warning', path: step.id, message: `Step "${step.id}" is unreachable from any entry step.` });
-        }
-        const activeInjects = injectedSlotsByStep.get(step.id) || new Set();
-        // Optional inputs (required: false) without a source are valid ("read if present, skip if missing") — do not falsely treat them as orphan retry slots.
-        void activeInjects;
-      });
-
-      return diagnostics;
     }
 
     function sanitizeMermaidLabel(str) {
@@ -10282,25 +11854,11 @@ steps:
     }
 
     function syncAutoStepInstructions(doc) {
-      if (!doc || !Array.isArray(doc.steps)) return;
-      const incomingMap = getIncomingTransitionDetails(doc);
-      doc.steps.forEach((step) => {
-        if (!step || typeof step !== 'object') return;
-        const isSub = Boolean(step.uses && String(step.uses).trim());
-        if (isSub) return;
-        const basePrompt = generateStructuredStepPrompt(step, doc);
-        const extra = String(step.custom_instructions || '').trim();
-        const hasVers = Array.isArray(step.verification) && step.verification.length > 0;
-        const nextNum = hasVers ? 5 : 4;
-        step.instructions = extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
-
-        const hasIncomingRetry = (incomingMap.get(step.id) || []).some((d) => d.kind === 'fail');
-        if (hasIncomingRetry) {
-          step.retry_instruction = getDefaultRetryAppendix(step, doc);
-        } else {
-          delete step.retry_instruction;
-        }
-      });
+      const synced = AWF_BUILDER_CORE.syncAutoStepInstructions(doc);
+      if (doc && synced && Array.isArray(synced.steps)) {
+        doc.steps = synced.steps;
+      }
+      return doc;
     }
 
     function updateFilePathBar() {
@@ -10329,7 +11887,7 @@ steps:
       if (!state.currentWorkflow) return;
       try {
         syncAutoStepInstructions(state.currentWorkflow);
-        const dumped = jsyaml.dump(state.currentWorkflow, { indent: 2, lineWidth: 110, noRefs: true });
+        const dumped = AWF_YAML_CORE.stringifyYaml(state.currentWorkflow);
         el.yamlInput.value = dumped;
         updateLineNumbers();
         if (markDirty) {
@@ -10366,116 +11924,21 @@ steps:
           steps: [],
         };
       }
-      if (!Array.isArray(state.currentWorkflow.steps)) {
-        state.currentWorkflow.steps = [];
-      }
-
-      const steps = state.currentWorkflow.steps;
-      const newId = generateUniqueStepId('step');
-      const prevStep = insertIndex > 0 ? steps[insertIndex - 1] : null;
-      const nextStep = insertIndex < steps.length ? steps[insertIndex] : null;
-
       const activeProfile = getActiveRuntimeProfile();
-      const prevPassEdges = prevStep ? getStepEdges(prevStep.transitions?.on_pass) : [];
-      const prevIsParallel = prevPassEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0);
-      const prevDirectToNext = Boolean(
-        prevStep && nextStep && !prevIsParallel && prevPassEdges.some((e) => e && e.goto === nextStep.id)
+      const { doc: nextDoc, newStep } = AWF_BUILDER_CORE.insertStepAndRewire(
+        state.currentWorkflow,
+        insertIndex - 1,
+        {
+          stepName: 'New Step',
+          defaultAgent: activeProfile.agents?.[0] || '',
+          defaultModel: activeProfile.defaultModel || '',
+          defaultEffort: activeProfile.defaultEffort || 'medium',
+        },
       );
-
-      // Find all direct (non-parallel) pass parents pointing to nextStep
-      const allDirectParentsOfNext = nextStep
-        ? steps.filter((s) => {
-            if (!s || !s.id || s.id === nextStep.id) return false;
-            const pEdges = getStepEdges(s.transitions?.on_pass);
-            return !pEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) && pEdges.some((e) => e && e.goto === nextStep.id);
-          })
-        : [];
-
-      const isJoinInsert = Boolean(nextStep && allDirectParentsOfNext.length >= 2);
-      const spliceParents = isJoinInsert
-        ? allDirectParentsOfNext
-        : prevDirectToNext
-        ? [prevStep]
-        : allDirectParentsOfNext.length === 1
-        ? [allDirectParentsOfNext[0]]
-        : [];
-
-      const isPrependAtStart = !prevStep && Boolean(nextStep);
-      const isAppendAtEnd = Boolean(prevStep) && !nextStep && !prevIsParallel;
-      const shouldSplice = spliceParents.length > 0 || isPrependAtStart || isAppendAtEnd;
-      const effectiveParents = spliceParents.length > 0 ? spliceParents : isAppendAtEnd ? [prevStep] : [];
-
-      const nextTarget =
-        spliceParents.length > 0 && nextStep
-          ? nextStep.id
-          : isPrependAtStart
-          ? nextStep.id
-          : 'END';
-
-      const newTrigger =
-        shouldSplice && effectiveParents.length > 0
-          ? {
-              type: 'after_step',
-              from: effectiveParents.map((p) => p.id),
-              ...(isJoinInsert && nextStep?.trigger?.join ? { join: nextStep.trigger.join } : {}),
-            }
-          : { type: 'manual' };
-
-      const isDashMode = state.currentWorkflow?.orchestration === 'dashboard';
-      const newStep = {
-        id: newId,
-        name: 'New Step',
-        trigger: newTrigger,
-        inputs: [],
-        executor: {
-          agent: isDashMode ? (activeProfile.agents?.[0] || '') : 'orchestrator',
-          model: isDashMode ? (activeProfile.defaultModel || '') : 'orchestrator',
-          effort: activeProfile.defaultEffort || 'medium',
-        },
-        verification: [],
-        outputs: [],
-        transitions: {
-          on_pass: {
-            goto: nextTarget,
-          },
-        },
-      };
-
-      if (shouldSplice && effectiveParents.length > 0) {
-        effectiveParents.forEach((parent) => {
-          if (!parent.transitions) parent.transitions = {};
-          if (!parent.transitions.on_pass) {
-            parent.transitions.on_pass = { goto: newId };
-          } else if (Array.isArray(parent.transitions.on_pass)) {
-            const matchingBranch =
-              nextStep
-                ? parent.transitions.on_pass.find((b) => b && b.goto === nextStep.id)
-                : parent.transitions.on_pass.find((b) => b && b.default) ||
-                  parent.transitions.on_pass[parent.transitions.on_pass.length - 1];
-            if (matchingBranch) matchingBranch.goto = newId;
-          } else {
-            parent.transitions.on_pass.goto = newId;
-          }
-        });
-      }
-
-      if (shouldSplice && nextStep && (spliceParents.length > 0 || isPrependAtStart)) {
-        if (isJoinInsert && nextStep.trigger) {
-          delete nextStep.trigger.join;
-        }
-        if (!nextStep.trigger || nextStep.trigger.type === 'manual') {
-          nextStep.trigger = { type: 'after_step', from: [newId] };
-        } else if (nextStep.trigger.type === 'after_step') {
-          const parentIdSet = new Set(effectiveParents.map((p) => p.id));
-          const remaining = (Array.isArray(nextStep.trigger.from) ? nextStep.trigger.from : []).filter((id) => !parentIdSet.has(id));
-          nextStep.trigger.from = [newId, ...remaining];
-        }
-      }
-
-      steps.splice(insertIndex, 0, newStep);
+      state.currentWorkflow = nextDoc;
       syncAfterStepTriggers(state.currentWorkflow);
-      state.expandedBuilderSteps.add(newId);
-      state.selectedStepId = newId;
+      state.expandedBuilderSteps.add(newStep.id);
+      state.selectedStepId = newStep.id;
       syncBuilderToYAML(true);
       showToast(`Inserted "${newStep.name}"`);
     }
@@ -10574,43 +12037,7 @@ steps:
     }
 
     function syncAfterStepTriggers(doc) {
-      const steps = Array.isArray(doc?.steps) ? doc.steps : [];
-      const incoming = new Map();
-      steps.forEach((s) => {
-        if (s && s.id) incoming.set(s.id, []);
-      });
-      steps.forEach((src) => {
-        if (!src || !src.id) return;
-        const allTargets = [
-          ...getStepEdges(src.transitions?.on_pass),
-          ...getStepEdges(src.transitions?.on_fail),
-        ];
-        allTargets.forEach((edge) => {
-          if (!edge) return;
-          const targets = Array.isArray(edge.parallel) ? edge.parallel : edge.goto ? [edge.goto] : [];
-          targets.forEach((tId) => {
-            if (!tId || TERMINAL_STATES.has(tId) || tId === src.id) return;
-            const list = incoming.get(tId);
-            if (list && !list.includes(src.id)) list.push(src.id);
-          });
-        });
-      });
-
-      steps.forEach((step) => {
-        if (!step || !step.id) return;
-        const sources = incoming.get(step.id) || [];
-        if (step.trigger?.type === 'after_step') {
-          step.trigger.from = sources;
-          delete step.trigger.or_after_step;
-        } else if (step.trigger && typeof step.trigger === 'object') {
-          if (sources.length > 0) {
-            step.trigger.or_after_step = sources;
-          } else {
-            delete step.trigger.or_after_step;
-          }
-        }
-      });
-      return incoming;
+      return AWF_BUILDER_CORE.syncAfterStepTriggers(doc);
     }
 
     function getIncomingTransitionDetails(doc) {
@@ -10815,14 +12242,6 @@ steps:
       return true;
     }
 
-    function inferArtifactTypeFromName(name) {
-      const lower = String(name || '').trim().toLowerCase();
-      if (/\.(md|markdown)$/.test(lower)) return 'file/markdown';
-      if (/\.(json|jsonl)$/.test(lower)) return 'file/json';
-      if (/\.(diff|patch)$/.test(lower)) return 'file/diff';
-      return null;
-    }
-
     function syncOutputChangeInWorkflow(doc, step, oIdx, field, rawVal) {
       const outObj = step?.outputs?.[oIdx];
       if (!outObj) return false;
@@ -11012,77 +12431,13 @@ steps:
       if (!window.confirm(`Delete "${label}" (${removed.id})?\nConnected transitions and retry loops will be updated.`)) {
         return;
       }
-      // Use the removed step's own outgoing pass target (never blindly jump to the next array element on another track)
-      const removedPassEdges = getStepEdges(removed.transitions?.on_pass);
-      const ownPassGoto =
-        removedPassEdges.find((e) => e && e.default && e.goto)?.goto ||
-        removedPassEdges.find((e) => e && e.goto && e.goto !== removed.id)?.goto ||
-        'END';
-      const fallbackTarget = ownPassGoto;
       const prunedHints = new Set();
-
-      // Collect any retry inject slots owned by the removed step's on_fail loops
       getStepEdges(removed.transitions?.on_fail).forEach((edge) => {
         if (edge && edge.goto && !TERMINAL_STATES.has(edge.goto) && edge.inject && typeof edge.inject === 'object') {
           Object.keys(edge.inject).forEach((slotKey) => prunedHints.add(`${edge.goto}::${slotKey}`));
         }
       });
-
-      steps.splice(index, 1);
-
-      // If the removed step was a Join node with an explicit join mode, preserve it on fallbackTarget
-      if (removed.trigger?.join && !TERMINAL_STATES.has(fallbackTarget)) {
-        const fbStep = steps.find((s) => s && s.id === fallbackTarget);
-        if (fbStep && fbStep.trigger && fbStep.trigger.type === 'after_step' && !fbStep.trigger.join) {
-          fbStep.trigger.join = removed.trigger.join;
-        }
-      }
-
-      // Clean all references across remaining steps
-      steps.forEach((s) => {
-        if (!s) return;
-        if (Array.isArray(s.trigger?.from)) {
-          s.trigger.from = s.trigger.from.filter((id) => id !== removed.id);
-        }
-        if (Array.isArray(s.trigger?.or_after_step)) {
-          s.trigger.or_after_step = s.trigger.or_after_step.filter((id) => id !== removed.id);
-          if (s.trigger.or_after_step.length === 0) delete s.trigger.or_after_step;
-        }
-        if (Array.isArray(s.inputs)) {
-          s.inputs.forEach((inp) => {
-            if (inp && typeof inp.from === 'string' && inp.from.startsWith(`steps.${removed.id}.outputs.`)) {
-              delete inp.from;
-            }
-          });
-        }
-        getStepEdges(s.transitions?.on_pass).forEach((edge) => {
-          if (!edge) return;
-          if (edge.goto === removed.id) {
-            edge.goto = fallbackTarget;
-          }
-          if (Array.isArray(edge.parallel)) {
-            edge.parallel = edge.parallel.filter((id) => id !== removed.id);
-            if (edge.parallel.length === 1) {
-              edge.goto = edge.parallel[0];
-              delete edge.parallel;
-            } else if (edge.parallel.length === 0) {
-              edge.goto = fallbackTarget;
-              delete edge.parallel;
-            }
-          }
-        });
-        if (s.transitions?.on_fail) {
-          const remainingFails = getStepEdges(s.transitions.on_fail).filter((edge) => edge && edge.goto !== removed.id);
-          if (remainingFails.length === 0) {
-            delete s.transitions.on_fail;
-          } else if (remainingFails.length === 1 && !Array.isArray(s.transitions.on_fail)) {
-            s.transitions.on_fail = remainingFails[0];
-          } else {
-            s.transitions.on_fail = remainingFails.length === 1 ? remainingFails[0] : remainingFails;
-          }
-        }
-      });
-
+      state.currentWorkflow = AWF_BUILDER_CORE.deleteStepAndRewire(state.currentWorkflow, index);
       syncRetryInjectSlots(state.currentWorkflow, prunedHints);
       state.expandedBuilderSteps.delete(removed.id);
       if (state.selectedStepId === removed.id) state.selectedStepId = null;
@@ -13990,7 +15345,7 @@ steps:
 
       let parsed;
       try {
-        parsed = jsyaml.load(rawYaml);
+        parsed = typeof jsyaml !== 'undefined' ? jsyaml.load(rawYaml) : AWF_YAML_CORE.parseYaml(rawYaml);
         el.yamlParseError.classList.add('hidden');
         el.yamlParseError.textContent = '';
       } catch (err) {
@@ -14724,7 +16079,7 @@ steps:
       reader.onload = () => {
         const rawText = String(reader.result || '');
         try {
-          const parsed = jsyaml.load(rawText);
+          const parsed = typeof jsyaml !== 'undefined' ? jsyaml.load(rawText) : AWF_YAML_CORE.parseYaml(rawText);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             showToast('Imported file is not a valid YAML workflow object', true);
             return;
@@ -14783,8 +16138,8 @@ steps:
 
     document.getElementById('btn-format-yaml').addEventListener('click', () => {
       try {
-        const obj = jsyaml.load(el.yamlInput.value);
-        el.yamlInput.value = jsyaml.dump(obj, { indent: 2, lineWidth: 110, noRefs: true });
+        const obj = typeof jsyaml !== 'undefined' ? jsyaml.load(el.yamlInput.value) : AWF_YAML_CORE.parseYaml(el.yamlInput.value);
+        el.yamlInput.value = AWF_YAML_CORE.stringifyYaml(obj);
         processYAML();
         showToast('YAML formatted');
       } catch (err) {
@@ -18492,25 +19847,6 @@ steps:
         });
       }
       updateDiagramDirectionVisibility();
-      if (IS_GITHUB_PAGES) {
-        [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
-          if (!sel) return;
-          const newOpt = sel.querySelector('option[value="__new__"]');
-          GITHUB_PAGES_PRESET_META.forEach(({ id, label }) => {
-            if (sel.querySelector(`option[value="${CSS.escape(id)}"]`)) return;
-            const opt = document.createElement('option');
-            opt.value = id;
-            opt.textContent = label;
-            if (newOpt) sel.insertBefore(opt, newOpt);
-            else sel.appendChild(opt);
-          });
-          sel.value = 'dev-review-test-loop';
-        });
-        loadPreset('dev-review-test-loop');
-      } else {
-        startBlankWorkflow({ focusName: false, toastMsg: '' });
-      }
-
       // 1. Load latest static base registry (spec/runtime-profiles.json) & spec version (spec/workflow.schema.json)
       if (window.location.protocol !== 'file:') {
         try {
@@ -18533,6 +19869,36 @@ steps:
             }
           }
         } catch (_) {}
+        if (IS_GITHUB_PAGES) {
+          try {
+            const exRes = await fetch('./examples/workflow.yaml');
+            if (exRes.ok) {
+              const exText = await exRes.text();
+              if (exText && exText.includes('kind: AgenticWorkflow')) {
+                PRESETS['dev-review-test-loop'] = exText;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      if (IS_GITHUB_PAGES) {
+        syncGithubPagesPresets();
+        [el.presetSelect, document.getElementById('mobile-preset-select')].forEach((sel) => {
+          if (!sel) return;
+          const newOpt = sel.querySelector('option[value="__new__"]');
+          GITHUB_PAGES_PRESET_META.forEach(({ id, label }) => {
+            if (sel.querySelector(`option[value="${CSS.escape(id)}"]`)) return;
+            const opt = document.createElement('option');
+            opt.value = id;
+            opt.textContent = label;
+            if (newOpt) sel.insertBefore(opt, newOpt);
+            else sel.appendChild(opt);
+          });
+          sel.value = 'dev-review-test-loop';
+        });
+        loadPreset('dev-review-test-loop');
+      } else {
+        startBlankWorkflow({ focusName: false, toastMsg: '' });
       }
 
       // 2. Hosting-agnostic host environment discovery:

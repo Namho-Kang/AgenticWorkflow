@@ -219,6 +219,7 @@ export type WorkflowDoc = z.infer<typeof WorkflowDocSchema>;
 
 export const WorkflowDiagnosticSchema = z.object({
   severity: z.string(),
+  code: z.string().optional(),
   path: z.string(),
   message: z.string(),
 });

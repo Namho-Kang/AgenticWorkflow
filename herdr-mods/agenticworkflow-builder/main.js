@@ -16,6 +16,21 @@ import {
 
 import { REPO_ROOT, NODE_BIN, SPEC_VERSION } from "./config.js";
 import {
+  ALLOWED_EFFORTS,
+  ALLOWED_MODEL_POLICIES,
+  ALLOWED_STEP_KEYS,
+  ALLOWED_TOP_KEYS,
+  ALLOWED_TRIGGER_TYPES,
+  ALLOWED_VER_TYPES,
+  ESCALATE_EFFORTS,
+  RUNTIME_REGISTRY,
+  SPEC_VERSION as META_SPEC_VERSION,
+  SPEC_VERSION_PATTERN,
+  STEP_ID_PATTERN,
+  TERMINAL_STATES as META_TERMINAL_STATES,
+} from "./spec-meta.js";
+import { stringifyYaml, validateWorkflowDoc } from "./yaml-core.js";
+import {
   BUILDER_TERMINAL_STATES as TERMINAL_STATES,
   DEFAULT_RETRY_INSTRUCTION as RETRY_LINE,
   slugifyId as slugify,
@@ -25,9 +40,12 @@ import {
   generateStructuredStepPrompt as buildAutoPrompt,
   buildFullStepInstructions,
   getDefaultRetryAppendix,
+  syncAfterStepTriggers,
   syncAutoStepInstructions,
   createBlankWorkflow,
-  validateBuilderDoc,
+  computeBuilderGraph,
+  deleteStepAndRewire,
+  insertStepAndRewire,
   buildBuilderRenderTree,
   BRANCH_TONES,
   compileWorkflowToA2UI,
@@ -49,206 +67,30 @@ const BASE_DASH_AGENTS = [];
 const FALLBACK_EFFORTS = ["low", "medium", "high"];
 
 function validateDoc(doc) {
-  return validateBuilderDoc(doc).map((d) => d.message);
+  return validateWorkflowDoc(doc, {
+    registry: RUNTIME_REGISTRY,
+    defaultSpecVersion: SPEC_VERSION || META_SPEC_VERSION,
+    specVersionPattern: SPEC_VERSION_PATTERN,
+    stepIdPattern: STEP_ID_PATTERN,
+    terminalStates: META_TERMINAL_STATES,
+    allowedTopKeys: ALLOWED_TOP_KEYS,
+    allowedStepKeys: ALLOWED_STEP_KEYS,
+    allowedTriggerTypes: ALLOWED_TRIGGER_TYPES,
+    allowedVerTypes: ALLOWED_VER_TYPES,
+    allowedModelPolicies: ALLOWED_MODEL_POLICIES,
+    allowedEfforts: ALLOWED_EFFORTS,
+    escalateEfforts: ESCALATE_EFFORTS,
+  }).map((d) => d.message);
 }
 
 function serializeYaml(doc) {
-  const esc = (s) => JSON.stringify(String(s ?? ""));
-  const out = [];
-  out.push(`specVersion: ${JSON.stringify(doc.specVersion || SPEC_VERSION)}`);
-  out.push(`kind: AgenticWorkflow`);
-  out.push(`metadata:`);
-  out.push(`  id: ${doc.metadata?.id || "workflow"}`);
-  out.push(`  name: ${esc(doc.metadata?.name || "Workflow")}`);
-  out.push(`  version: ${doc.metadata?.version || "0.1.0"}`);
-  if (doc.orchestration && doc.orchestration !== "orchestrator") out.push(`orchestration: ${doc.orchestration}`);
-  const normVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
-  const hasVarOpts = Object.keys(normVarOpts).length > 0;
-  if (
-    doc.workspace?.dir ||
-    (doc.workspace?.variables && doc.workspace.variables.length > 0) ||
-    hasVarOpts ||
-    (doc.workspace?.assignees && doc.workspace.assignees.length > 0)
-  ) {
-    out.push(`workspace:`);
-    if (doc.workspace.dir) out.push(`  dir: ${esc(doc.workspace.dir)}`);
-    if (doc.workspace.variables?.length) {
-      out.push(`  variables:`);
-      doc.workspace.variables.forEach((v) => out.push(`    - ${v}`));
-    }
-    if (hasVarOpts) {
-      out.push(`  variableOptions:`);
-      for (const [vk, vList] of Object.entries(normVarOpts)) {
-        out.push(`    ${vk}:`);
-        vList.forEach((opt) => out.push(`      - ${esc(opt)}`));
-      }
-    }
-    if (doc.workspace.assignees?.length) {
-      out.push(`  assignees:`);
-      doc.workspace.assignees.forEach((a) => out.push(`    - ${esc(a)}`));
-    }
-  }
-  out.push(`steps:`);
-  for (const s of doc.steps || []) {
-    out.push(`  - id: ${s.id}`);
-    out.push(`    name: ${esc(s.name || s.id)}`);
-    if (s.assignee && String(s.assignee).trim()) {
-      out.push(`    assignee: ${esc(String(s.assignee).trim())}`);
-    }
-    out.push(`    trigger:`);
-    out.push(`      type: ${s.trigger?.type || "after_step"}`);
-    if (Array.isArray(s.trigger?.from) && s.trigger.from.length > 0) {
-      out.push(`      from:`);
-      s.trigger.from.forEach((f) => out.push(`        - ${f}`));
-    }
-    if (s.trigger?.join) out.push(`      join: ${s.trigger.join}`);
-    if (s.trigger?.event) out.push(`      event: ${esc(s.trigger.event)}`);
-    if (s.trigger?.path) out.push(`      path: ${esc(s.trigger.path)}`);
-    if (s.trigger?.cron) out.push(`      cron: ${esc(s.trigger.cron)}`);
-    if (s.trigger?.timezone) out.push(`      timezone: ${esc(s.trigger.timezone)}`);
-    if (s.inputs?.length) {
-      out.push(`    inputs:`);
-      for (const inp of s.inputs) {
-        out.push(`      - name: ${inp.name}`);
-        out.push(`        required: ${inp.required !== false}`);
-        if (inp.from) out.push(`        from: ${inp.from}`);
-        if (inp.dir) out.push(`        dir: ${esc(inp.dir)}`);
-      }
-    } else out.push(`    inputs: []`);
-    if (s.uses) {
-      out.push(`    uses: ${s.uses}`);
-      if (s.with && typeof s.with === "object") {
-        const entries = Object.entries(s.with).filter(([k]) => String(k).trim());
-        if (entries.length > 0) {
-          out.push(`    with:`);
-          for (const [wk, wv] of entries) {
-            out.push(`      ${wk}: ${esc(wv ?? "")}`);
-          }
-        }
-      }
-    }
-    else if (s.executor) {
-      out.push(`    executor:`);
-      out.push(`      agent: ${s.executor.agent || "orchestrator"}`);
-      out.push(`      model: ${s.executor.model || "orchestrator"}`);
-      out.push(`      effort: ${s.executor.effort || "medium"}`);
-      const budget = s.executor.budget;
-      if (budget && typeof budget === "object") {
-        const timeoutSec = Math.floor(Number(budget.timeoutSec));
-        const maxTokens = Math.floor(Number(budget.maxTokens));
-        const hasTimeout = Number.isFinite(timeoutSec) && timeoutSec > 0;
-        const hasMaxTokens = Number.isFinite(maxTokens) && maxTokens > 0;
-        if (hasTimeout || hasMaxTokens) {
-          out.push(`      budget:`);
-          if (hasTimeout) out.push(`        timeoutSec: ${timeoutSec}`);
-          if (hasMaxTokens) out.push(`        maxTokens: ${maxTokens}`);
-        }
-      }
-    }
-    if (s.bounds?.max > 0) {
-      out.push(`    bounds:`);
-      out.push(`      max: ${Math.floor(Number(s.bounds.max))}`);
-    }
-    if (s.execution?.mode === "for_each") {
-      out.push(`    execution:`);
-      out.push(`      mode: for_each`);
-      out.push(`      items: ${s.execution.items || ""}`);
-      out.push(`      item_key: ${esc(s.execution.item_key || "commits")}`);
-      if (s.execution.dependency_field) out.push(`      dependency_field: ${esc(s.execution.dependency_field)}`);
-      out.push(`      max_concurrency: ${s.execution.max_concurrency || 3}`);
-    }
-    if (s.verification?.length) {
-      out.push(`    verification:`);
-      for (const v of s.verification) {
-        out.push(`      - id: ${v.id || "gate"}`);
-        out.push(`        type: ${v.type || "human"}`);
-        if (v.type === "deterministic") {
-          out.push(`        command: ${esc(v.command || "")}`);
-          out.push(`        expectExitCode: ${v.expectExitCode ?? 0}`);
-        } else if (v.type === "judge") {
-          out.push(`        rubric: ${esc(v.rubric || "")}`);
-        } else {
-          out.push(`        message: ${esc(v.message || "")}`);
-          out.push(`        decisions:`);
-          out.push(`          approve:`);
-          out.push(`            outcome: pass`);
-          out.push(`          reject:`);
-          out.push(`            outcome: fail`);
-        }
-      }
-    } else out.push(`    verification: []`);
-    if (s.outputs?.length) {
-      out.push(`    outputs:`);
-      for (const o of s.outputs) {
-        out.push(`      - name: ${o.name}`);
-        if (o.mode === "update") out.push(`        mode: update`);
-        if (o.dir) out.push(`        dir: ${esc(o.dir)}`);
-      }
-    } else out.push(`    outputs: []`);
-    if (s.transitions) {
-      out.push(`    transitions:`);
-      const passEdges = getEdges(s.transitions.on_pass);
-      if (passEdges.length > 1) {
-        out.push(`      on_pass:`);
-        for (const pe of passEdges) {
-          out.push(pe.when ? `        - when: ${esc(pe.when)}` : `        - default: true`);
-          if (Array.isArray(pe.parallel) && pe.parallel.length >= 2) {
-            out.push(`          parallel:`);
-            pe.parallel.forEach((p) => out.push(`            - ${p}`));
-          } else if (pe.goto) out.push(`          goto: ${pe.goto}`);
-        }
-      } else if (passEdges.length === 1) {
-        const pe = passEdges[0];
-        out.push(`      on_pass:`);
-        if (Array.isArray(pe.parallel) && pe.parallel.length >= 2) {
-          out.push(`        parallel:`);
-          pe.parallel.forEach((p) => out.push(`          - ${p}`));
-        } else if (pe.goto) out.push(`        goto: ${pe.goto}`);
-      }
-      const failEdges = getEdges(s.transitions.on_fail);
-      if (failEdges.length === 1) {
-        const fe = failEdges[0];
-        out.push(`      on_fail:`);
-        if (fe.id) out.push(`        id: ${fe.id}`);
-        if (fe.when) out.push(`        when: ${esc(fe.when)}`);
-        out.push(`        goto: ${fe.goto}`);
-        if (!TERMINAL_STATES.has(fe.goto)) {
-          out.push(`        bounds:`);
-          out.push(`          max: ${fe.bounds?.max ?? 2}`);
-          if (fe.inject && Object.keys(fe.inject).length > 0) {
-            out.push(`        inject:`);
-            for (const [k, val] of Object.entries(fe.inject)) out.push(`          ${k}: ${val}`);
-          }
-          if (fe.escalate && (fe.escalate.model || fe.escalate.effort)) {
-            out.push(`        escalate:`);
-            if (fe.escalate.model) out.push(`          model: ${fe.escalate.model}`);
-            if (fe.escalate.effort) out.push(`          effort: ${esc(fe.escalate.effort)}`);
-          }
-          out.push(`        onExhausted:`);
-          out.push(`          goto: ${fe.onExhausted?.goto || "HUMAN_ESCALATION"}`);
-        }
-      } else if (failEdges.length > 1) {
-        out.push(`      on_fail:`);
-        for (const fe of failEdges) {
-          out.push(`        - id: ${fe.id || `${s.id}_retry`}`);
-          if (fe.when) out.push(`          when: ${esc(fe.when)}`);
-          out.push(`          goto: ${fe.goto}`);
-          if (!TERMINAL_STATES.has(fe.goto)) {
-            out.push(`          bounds:`);
-            out.push(`            max: ${fe.bounds?.max ?? 2}`);
-            out.push(`          onExhausted:`);
-            out.push(`            goto: ${fe.onExhausted?.goto || "HUMAN_ESCALATION"}`);
-          }
-        }
-      }
-    }
-    if (s.retry_instruction) out.push(`    retry_instruction: ${esc(s.retry_instruction)}`);
-    if (!s.uses) {
-      out.push(`    instructions: |-`);
-      buildFullStepInstructions(s, doc).split(/\r?\n/).forEach((line) => out.push(`      ${line}`));
-    }
-  }
-  return out.join("\n") + "\n";
+  const base = doc && typeof doc === "object" ? doc : {};
+  const normalized = {
+    specVersion: base.specVersion || SPEC_VERSION || META_SPEC_VERSION,
+    kind: base.kind || "AgenticWorkflow",
+    ...base,
+  };
+  return stringifyYaml(syncAutoStepInstructions(normalized));
 }
 
 function getState() {
@@ -591,53 +433,13 @@ export default class AgenticWorkflowBuilder extends View {
     cx.notify();
   }
 
-  syncAfterStepTriggers(doc) {
-    const steps = Array.isArray(doc?.steps) ? doc.steps : [];
-    const incoming = new Map();
-    steps.forEach((s) => { if (s?.id) incoming.set(s.id, []); });
-    steps.forEach((src) => {
-      if (!src?.id) return;
-      [...getEdges(src.transitions?.on_pass), ...getEdges(src.transitions?.on_fail)].forEach((edge) => {
-        if (!edge) return;
-        const targets = Array.isArray(edge.parallel) ? edge.parallel : edge.goto ? [edge.goto] : [];
-        targets.forEach((tId) => {
-          if (!tId || TERMINAL_STATES.has(tId) || tId === src.id) return;
-          const list = incoming.get(tId);
-          if (list && !list.includes(src.id)) list.push(src.id);
-        });
-      });
-    });
-    steps.forEach((step, idx) => {
-      if (!step?.id) return;
-      const sources = incoming.get(step.id) || [];
-      if (step.trigger?.type === "after_step") {
-        if (sources.length === 0 && idx === 0) {
-          step.trigger = { type: "manual" };
-        } else {
-          step.trigger.from = sources;
-          delete step.trigger.or_after_step;
-        }
-      } else if (step.trigger && typeof step.trigger === "object") {
-        if (sources.length > 0) step.trigger.or_after_step = sources;
-        else delete step.trigger.or_after_step;
-      }
-    });
-  }
-
   mutateDoc(mutator, cx) {
     const st = getState();
     const doc = JSON.parse(JSON.stringify(st.doc || { metadata: { id: "workflow", name: "Workflow" }, workspace: { dir: "", variables: [] }, steps: [] }));
     mutator(doc);
-    this.syncAfterStepTriggers(doc);
-    (doc.steps || []).forEach((s) => {
-      if (!s.uses) s.instructions = buildFullStepInstructions(s, doc);
-      const hasRetryTarget = (doc.steps || []).some((src) =>
-        getEdges(src?.transitions?.on_fail).some((fe) => fe?.goto === s.id)
-      );
-      if (hasRetryTarget) s.retry_instruction = getDefaultRetryAppendix(s, doc);
-      else delete s.retry_instruction;
-    });
-    setState({ doc });
+    syncAfterStepTriggers(doc);
+    const synced = syncAutoStepInstructions(doc);
+    setState({ doc: synced });
     cx.notify();
   }
 
@@ -846,110 +648,25 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   insertStepAt(insertIdx, cx) {
-    this.mutateDoc((doc) => {
-      doc.steps = doc.steps || [];
-      const steps = doc.steps;
-      const existingIds = new Set(steps.map((s) => s?.id).filter(Boolean));
-      let n = steps.length + 1;
-      let newId = `step_${n}`;
-      while (existingIds.has(newId)) { n += 1; newId = `step_${n}`; }
-
-      const isDash = doc.orchestration === "dashboard";
-      const prevStep = insertIdx > 0 ? steps[insertIdx - 1] : null;
-      const nextStep = insertIdx < steps.length ? steps[insertIdx] : null;
-
-      const prevPassEdges = prevStep ? getEdges(prevStep.transitions?.on_pass) : [];
-      const prevIsParallel = prevPassEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0);
-      const prevDirectToNext = Boolean(prevStep && nextStep && !prevIsParallel && prevPassEdges.some((e) => e && e.goto === nextStep.id));
-
-      const allDirectParentsOfNext = nextStep
-        ? steps.filter((s) => {
-            if (!s?.id || s.id === nextStep.id) return false;
-            const pEdges = getEdges(s.transitions?.on_pass);
-            return !pEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) && pEdges.some((e) => e && e.goto === nextStep.id);
-          })
-        : [];
-
-      const isJoinInsert = Boolean(nextStep && allDirectParentsOfNext.length >= 2);
-      const spliceParents = isJoinInsert
-        ? allDirectParentsOfNext
-        : prevDirectToNext
-        ? [prevStep]
-        : allDirectParentsOfNext.length === 1
-        ? [allDirectParentsOfNext[0]]
-        : [];
-
-      const isPrependAtStart = !prevStep && Boolean(nextStep);
-      const isAppendAtEnd = Boolean(prevStep) && !nextStep && !prevIsParallel;
-      const shouldSplice = spliceParents.length > 0 || isPrependAtStart || isAppendAtEnd;
-      const effectiveParents = spliceParents.length > 0 ? spliceParents : isAppendAtEnd ? [prevStep] : [];
-
-      const nextTarget =
-        spliceParents.length > 0 && nextStep
-          ? nextStep.id
-          : isPrependAtStart
-          ? nextStep.id
-          : "END";
-
-      const newTrigger =
-        shouldSplice && effectiveParents.length > 0
-          ? {
-              type: "after_step",
-              from: effectiveParents.map((p) => p.id),
-              ...(isJoinInsert && nextStep?.trigger?.join ? { join: nextStep.trigger.join } : {}),
-            }
-          : { type: "manual" };
-
-      const newStep = {
-        id: newId,
-        name: "New Step",
-        trigger: newTrigger,
-        inputs: [],
-        executor: {
-          agent: isDash ? (this.installedAgents?.[0] || "") : "orchestrator",
-          model: isDash ? (this.defaultModel || this.detectedModels?.[0] || "") : "orchestrator",
-          effort: "medium",
-        },
-        verification: [],
-        outputs: [],
-        transitions: { on_pass: { goto: nextTarget } },
-        custom_instructions: "",
-        instructions: "",
-      };
-
-      if (shouldSplice && effectiveParents.length > 0) {
-        effectiveParents.forEach((parent) => {
-          if (!parent.transitions) parent.transitions = {};
-          if (!parent.transitions.on_pass) {
-            parent.transitions.on_pass = { goto: newId };
-          } else if (Array.isArray(parent.transitions.on_pass)) {
-            const matching = nextStep
-              ? parent.transitions.on_pass.find((b) => b && b.goto === nextStep.id)
-              : parent.transitions.on_pass.find((b) => b && b.default) || parent.transitions.on_pass[parent.transitions.on_pass.length - 1];
-            if (matching) matching.goto = newId;
-          } else {
-            parent.transitions.on_pass.goto = newId;
-          }
-        });
-      }
-
-      if (shouldSplice && nextStep && (spliceParents.length > 0 || isPrependAtStart)) {
-        if (isJoinInsert && nextStep.trigger) delete nextStep.trigger.join;
-        if (!nextStep.trigger || nextStep.trigger.type === "manual") {
-          nextStep.trigger = { type: "after_step", from: [newId] };
-        } else if (nextStep.trigger.type === "after_step") {
-          const parentIdSet = new Set(effectiveParents.map((p) => p.id));
-          const remaining = (Array.isArray(nextStep.trigger.from) ? nextStep.trigger.from : []).filter((id) => !parentIdSet.has(id));
-          nextStep.trigger.from = [newId, ...remaining];
-        }
-      }
-
-      steps.splice(insertIdx, 0, newStep);
-      this.expanded.add(newId);
-      this.stepNameInput.set_value("New Step");
-      this.stepCustomInput.set_value("");
-      setState({ selectedStepId: newId });
-    }, cx);
+    const st = getState();
+    const baseDoc = JSON.parse(
+      JSON.stringify(
+        st.doc || { metadata: { id: "workflow", name: "Workflow" }, workspace: { dir: "", variables: [] }, steps: [] },
+      ),
+    );
+    const { doc: nextDoc, newStep } = insertStepAndRewire(baseDoc, insertIdx - 1, {
+      stepName: "New Step",
+      defaultAgent: this.installedAgents?.[0] || "",
+      defaultModel: this.defaultModel || this.detectedModels?.[0] || "",
+      defaultEffort: "medium",
+    });
+    syncAfterStepTriggers(nextDoc);
+    const synced = syncAutoStepInstructions(nextDoc);
+    this.expanded.add(newStep.id);
+    this.stepNameInput.set_value(newStep.name || "New Step");
+    this.stepCustomInput.set_value("");
+    setState({ doc: synced, selectedStepId: newStep.id });
+    cx.notify();
   }
 
   moveStep(idx, delta, cx) {
@@ -962,52 +679,19 @@ export default class AgenticWorkflowBuilder extends View {
   }
 
   deleteStep(idx, cx) {
-    this.mutateDoc((doc) => {
-      const steps = doc.steps || [];
-      if (steps.length <= 1 || idx < 0 || idx >= steps.length) return;
-      const removed = steps[idx];
-      const removedPassEdges = getEdges(removed.transitions?.on_pass);
-      const fallbackTarget =
-        removedPassEdges.find((e) => e && e.default && e.goto)?.goto ||
-        removedPassEdges.find((e) => e && e.goto && e.goto !== removed.id)?.goto ||
-        "END";
-
-      steps.splice(idx, 1);
-      this.expanded.delete(removed.id);
-
-      // Preserve join mode onto fallbackTarget if removed step was a Join node
-      if (removed.trigger?.join && !TERMINAL_STATES.has(fallbackTarget)) {
-        const fb = steps.find((s) => s?.id === fallbackTarget);
-        if (fb && fb.trigger?.type === "after_step" && !fb.trigger.join) fb.trigger.join = removed.trigger.join;
-      }
-
-      // Clean & re-bridge all references across remaining steps
-      steps.forEach((s) => {
-        if (!s) return;
-        if (Array.isArray(s.trigger?.from)) s.trigger.from = s.trigger.from.filter((id) => id !== removed.id);
-        if (Array.isArray(s.trigger?.or_after_step)) s.trigger.or_after_step = s.trigger.or_after_step.filter((id) => id !== removed.id);
-        if (s.transitions?.on_pass) {
-          const fixPass = (e) => {
-            if (!e) return e;
-            if (Array.isArray(e.parallel)) {
-              e.parallel = e.parallel.map((id) => (id === removed.id ? (TERMINAL_STATES.has(fallbackTarget) ? null : fallbackTarget) : id)).filter(Boolean);
-              if (e.parallel.length === 1) { e.goto = e.parallel[0]; delete e.parallel; }
-              else if (e.parallel.length === 0) { e.goto = "END"; delete e.parallel; }
-            } else if (e.goto === removed.id) {
-              e.goto = fallbackTarget;
-            }
-            return e;
-          };
-          if (Array.isArray(s.transitions.on_pass)) s.transitions.on_pass = s.transitions.on_pass.map(fixPass);
-          else s.transitions.on_pass = fixPass(s.transitions.on_pass);
-        }
-        if (s.transitions?.on_fail) {
-          const kept = getEdges(s.transitions.on_fail).filter((e) => e && e.goto !== removed.id);
-          if (kept.length === 0) delete s.transitions.on_fail;
-          else s.transitions.on_fail = kept.length === 1 ? kept[0] : kept;
-        }
-      });
-    }, cx);
+    const st = getState();
+    const steps = st.doc?.steps || [];
+    if (steps.length <= 1 || idx < 0 || idx >= steps.length) return;
+    const removedId = steps[idx]?.id;
+    const nextDoc = deleteStepAndRewire(st.doc, idx);
+    syncAfterStepTriggers(nextDoc);
+    const synced = syncAutoStepInstructions(nextDoc);
+    if (removedId) this.expanded.delete(removedId);
+    setState({
+      doc: synced,
+      selectedStepId: st.selectedStepId === removedId ? synced.steps[0]?.id || null : st.selectedStepId,
+    });
+    cx.notify();
   }
 
   addInput(idx, cx) {
@@ -1703,84 +1387,10 @@ export default class AgenticWorkflowBuilder extends View {
             .children(
               (() => {
                 // Compute right-gutter retry loops & left-gutter true transitive-path skip/bypass arrows
-                // (exact 1:1 match to index.html drawVisualBuilderLoopArrows & computeWorkflowStepRanks)
-                const stepIdxMap = new Map(steps.map((s, i) => [s.id, i]));
-                const forwardAdj = new Map(steps.map((s) => [s.id, new Set()]));
-                steps.forEach((s, idx) => {
-                  getEdges(s.transitions?.on_pass).forEach((pe) => {
-                    if (!pe) return;
-                    if (Array.isArray(pe.parallel) && pe.parallel.length >= 2) {
-                      pe.parallel.forEach((tid) => {
-                        if (stepIdxMap.has(tid)) forwardAdj.get(s.id).add(tid);
-                      });
-                    } else if (pe.goto && stepIdxMap.has(pe.goto)) {
-                      const dIdx = stepIdxMap.get(pe.goto);
-                      if (dIdx > idx) forwardAdj.get(s.id).add(pe.goto);
-                    }
-                  });
-                });
-                const canReach = (start, target, blockedEdge = null) => {
-                  const visited = new Set([start]);
-                  const queue = [start];
-                  while (queue.length > 0) {
-                    const cur = queue.shift();
-                    for (const nxt of forwardAdj.get(cur) || []) {
-                      if (blockedEdge && cur === blockedEdge[0] && nxt === blockedEdge[1]) continue;
-                      if (nxt === target) return true;
-                      if (!visited.has(nxt)) {
-                        visited.add(nxt);
-                        queue.push(nxt);
-                      }
-                    }
-                  }
-                  return false;
-                };
-                const isTrueBypass = (srcId, dstId) => {
-                  if (!canReach(srcId, dstId, [srcId, dstId])) return false;
-                  return steps.some(
-                    (mid) =>
-                      mid.id !== srcId &&
-                      mid.id !== dstId &&
-                      canReach(srcId, mid.id, [srcId, dstId]) &&
-                      canReach(mid.id, dstId, [srcId, dstId])
-                  );
-                };
-
                 const renderTree = buildBuilderRenderTree(doc);
-                const forkStepIds = new Set();
-                const forkSourceIds = new Set();
-                renderTree.items.forEach((it) => {
-                  if (it.type === "fork") {
-                    forkSourceIds.add(it.sourceStepId);
-                    it.branches.forEach((b) => b.stepIds.forEach((sid) => forkStepIds.add(sid)));
-                  }
+                const { skipLanes: builderSkips, retryLanes: builderLoops } = computeBuilderGraph(steps, {
+                  excludeForkLanes: true,
                 });
-
-                const builderLoops = [];
-                const builderSkips = [];
-                steps.forEach((s, srcIdx) => {
-                  getEdges(s.transitions?.on_fail).forEach((fe) => {
-                    if (!fe?.goto || TERMINAL_STATES.has(fe.goto)) return;
-                    const dstIdx = stepIdxMap.get(fe.goto);
-                    if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
-                      if (forkStepIds.has(s.id) || forkStepIds.has(fe.goto)) return;
-                      builderLoops.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
-                    }
-                  });
-                  getEdges(s.transitions?.on_pass).forEach((pe) => {
-                    if (!pe?.goto || TERMINAL_STATES.has(pe.goto)) return;
-                    const dstIdx = stepIdxMap.get(pe.goto);
-                    if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
-                      if (forkStepIds.has(s.id) || forkStepIds.has(pe.goto)) return;
-                      builderLoops.push({ srcIdx, dstIdx, max: pe.bounds?.max ?? 1 });
-                    } else if (typeof dstIdx === "number" && isTrueBypass(s.id, pe.goto)) {
-                      if (forkSourceIds.has(s.id) || forkStepIds.has(s.id)) return;
-                      builderSkips.push({ srcIdx, dstIdx });
-                    }
-                  });
-                });
-                builderLoops.sort((a, b) => (a.srcIdx - a.dstIdx) - (b.srcIdx - b.dstIdx));
-                builderSkips.sort((a, b) => (a.dstIdx - a.srcIdx) - (b.dstIdx - b.srcIdx));
                 const laneCount = builderLoops.length;
                 const skipLaneCount = builderSkips.length;
                 const laneStep = 20;

@@ -10,6 +10,8 @@
  * Edit ONLY this file, then run `node scripts/sync-core.mjs`.
  */
 
+export const DEFAULT_SPEC_VERSION = "0.4";
+
 export const BUILDER_TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 
 export const DEFAULT_RETRY_INSTRUCTION =
@@ -451,6 +453,51 @@ export function buildFullStepInstructions(step, doc) {
   return extra ? `${basePrompt}\n\n${nextNum}. Additional Instructions\n${extra}` : basePrompt;
 }
 
+export function syncAfterStepTriggers(doc) {
+  if (!doc || !Array.isArray(doc.steps)) return new Map();
+  const incoming = new Map();
+  for (const s of doc.steps) {
+    if (s?.id) incoming.set(s.id, []);
+  }
+  for (const src of doc.steps) {
+    if (!src?.id) continue;
+    const allTargets = [
+      ...asArray(src.transitions?.on_pass),
+      ...asArray(src.transitions?.on_fail),
+    ];
+    for (const edge of allTargets) {
+      if (!edge) continue;
+      const targets = Array.isArray(edge.parallel)
+        ? edge.parallel
+        : edge.goto
+          ? [edge.goto]
+          : [];
+      for (const tId of targets) {
+        if (!tId || BUILDER_TERMINAL_STATES.has(tId) || tId === src.id) continue;
+        const list = incoming.get(tId);
+        if (list && !list.includes(src.id)) list.push(src.id);
+      }
+    }
+  }
+  doc.steps.forEach((step, idx) => {
+    if (!step?.id || !step.trigger || typeof step.trigger !== "object") return;
+    const sources = incoming.get(step.id) || [];
+    if (step.trigger.type === "after_step") {
+      if (sources.length === 0 && idx === 0) {
+        step.trigger = { type: "manual" };
+      } else {
+        step.trigger.from = sources;
+        delete step.trigger.or_after_step;
+      }
+    } else if (sources.length > 0) {
+      step.trigger.or_after_step = sources;
+    } else {
+      delete step.trigger.or_after_step;
+    }
+  });
+  return incoming;
+}
+
 export function syncAutoStepInstructions(doc) {
   if (!doc || !Array.isArray(doc.steps)) return doc;
   const retryTargets = new Set();
@@ -463,7 +510,7 @@ export function syncAutoStepInstructions(doc) {
   }
   const steps = doc.steps.map((step) => {
     if (!step || typeof step !== "object") return step;
-    if (step.uses !== undefined && step.uses !== null) return step;
+    if (step.uses && String(step.uses).trim()) return step;
     const next = {
       ...step,
       instructions: buildFullStepInstructions(step, doc),
@@ -506,7 +553,7 @@ export function createEmptyStep(index, prevStepId) {
   };
 }
 
-export function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) {
+export function createBlankWorkflow(specVersion = DEFAULT_SPEC_VERSION, workspaceLists = null) {
   const step1 = createEmptyStep(0);
   const seedVars = normalizeVariableNames(workspaceLists?.variables);
   const seedVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions);
@@ -522,7 +569,7 @@ export function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) 
     workspace.assignees = seedAssignees;
   }
   const doc = {
-    specVersion: String(specVersion || "0.4"),
+    specVersion: String(specVersion || DEFAULT_SPEC_VERSION),
     kind: "AgenticWorkflow",
     orchestration: "orchestrator",
     metadata: {
@@ -536,8 +583,27 @@ export function createBlankWorkflow(specVersion = "0.4", workspaceLists = null) 
   return syncAutoStepInstructions(doc);
 }
 
-export function computeBuilderGraph(steps = []) {
+export function computeBuilderGraph(steps = [], options = {}) {
   const list = Array.isArray(steps) ? steps : [];
+  const opts = options && typeof options === "object" ? options : {};
+  const excludeForkLanes = Boolean(opts.excludeForkLanes);
+
+  let forkStepIds = opts.forkStepIds instanceof Set ? opts.forkStepIds : null;
+  let forkSourceIds = opts.forkSourceIds instanceof Set ? opts.forkSourceIds : null;
+  if (!forkStepIds || !forkSourceIds) {
+    forkStepIds = new Set();
+    forkSourceIds = new Set();
+    const tree = buildBuilderRenderTree({ steps: list });
+    for (const it of tree.items) {
+      if (it.type === "fork") {
+        forkSourceIds.add(it.sourceStepId);
+        for (const br of it.branches || []) {
+          for (const sid of br.stepIds || []) forkStepIds.add(sid);
+        }
+      }
+    }
+  }
+
   const idxById = new Map();
   list.forEach((s, i) => {
     if (s?.id) idxById.set(s.id, i);
@@ -586,7 +652,7 @@ export function computeBuilderGraph(steps = []) {
     for (const fe of asArray(s.transitions?.on_fail)) {
       if (fe?.goto && !BUILDER_TERMINAL_STATES.has(fe.goto)) {
         retryTargetIds.add(fe.goto);
-        if (fe.goto !== s.id && incomingByStep.has(fe.goto)) {
+        if (incomingByStep.has(fe.goto)) {
           incomingByStep.get(fe.goto).push({ stepId: s.id, stepName: srcName, kind: "fail" });
         }
       }
@@ -631,11 +697,23 @@ export function computeBuilderGraph(steps = []) {
     if (!s?.id) return;
     const skips = [];
     for (const pe of asArray(s.transitions?.on_pass)) {
-      if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto) && isTrueBypass(s.id, pe.goto)) {
-        skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+      if (pe?.goto && !BUILDER_TERMINAL_STATES.has(pe.goto)) {
         const dstIdx = idxById.get(pe.goto);
-        if (typeof dstIdx === "number" && dstIdx > srcIdx) {
-          skipLanes.push({ srcIdx, dstIdx });
+        if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
+          if (!excludeForkLanes || (!forkStepIds.has(s.id) && !forkStepIds.has(pe.goto))) {
+            retryLanes.push({ srcIdx, dstIdx, max: pe.bounds?.max ?? 1 });
+          }
+        } else if (isTrueBypass(s.id, pe.goto)) {
+          if (!forkSourceIds.has(s.id)) {
+            skips.push(pe.when ? `↳ ${pe.goto} (${pe.when})` : `↳ skip → ${pe.goto}`);
+          }
+          if (
+            typeof dstIdx === "number" &&
+            dstIdx > srcIdx &&
+            (!excludeForkLanes || (!forkSourceIds.has(s.id) && !forkStepIds.has(s.id)))
+          ) {
+            skipLanes.push({ srcIdx, dstIdx });
+          }
         }
       }
     }
@@ -647,7 +725,9 @@ export function computeBuilderGraph(steps = []) {
         retries.push(`↺ ${fe.goto} (max ${fe.bounds?.max ?? 1})`);
         const dstIdx = idxById.get(fe.goto);
         if (typeof dstIdx === "number" && dstIdx <= srcIdx) {
-          retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+          if (!excludeForkLanes || (!forkStepIds.has(s.id) && !forkStepIds.has(fe.goto))) {
+            retryLanes.push({ srcIdx, dstIdx, max: fe.bounds?.max ?? 2 });
+          }
         }
       }
     }
@@ -666,104 +746,266 @@ export function computeBuilderGraph(steps = []) {
     skipLanes,
     retryLanes,
     isTrueBypass,
+    forkStepIds,
+    forkSourceIds,
   };
 }
 
 export function deleteStepAndRewire(doc, idx) {
   const steps = Array.isArray(doc?.steps) ? doc.steps : [];
-  if (idx < 0 || idx >= steps.length) return doc;
-  const deletedId = steps[idx]?.id;
-  const replacementTarget = steps[idx + 1]?.id || "END";
+  if (steps.length <= 1 || idx < 0 || idx >= steps.length) return doc;
+  const removed = steps[idx];
+  const deletedId = removed?.id;
+  if (!deletedId) return doc;
+
+  const removedPassEdges = asArray(removed.transitions?.on_pass);
+  const replacementTarget =
+    removedPassEdges.find((e) => e && e.default && e.goto)?.goto ||
+    removedPassEdges.find((e) => e && e.goto && e.goto !== deletedId)?.goto ||
+    "END";
+
   const remaining = steps
     .filter((_, i) => i !== idx)
-    .map((s, newIdx) => {
-      const nextStep = { ...s };
-      if (nextStep.transitions?.on_pass) {
-        const passArr = asArray(nextStep.transitions.on_pass).map((pe) => {
-          if (Array.isArray(pe.parallel)) {
-            const filtered = pe.parallel.filter((id) => id !== deletedId);
-            return filtered.length >= 2
-              ? { ...pe, parallel: filtered }
-              : { when: pe.when, goto: filtered[0] || replacementTarget };
+    .map((s) => JSON.parse(JSON.stringify(s)));
+
+  if (removed.trigger?.join && !BUILDER_TERMINAL_STATES.has(replacementTarget)) {
+    const fbStep = remaining.find((s) => s?.id === replacementTarget);
+    if (fbStep && fbStep.trigger?.type === "after_step" && !fbStep.trigger.join) {
+      fbStep.trigger.join = removed.trigger.join;
+    }
+  }
+
+  remaining.forEach((nextStep, newIdx) => {
+    if (!nextStep || typeof nextStep !== "object") return;
+    if (nextStep.transitions?.on_pass) {
+      const fixPassEdge = (pe) => {
+        if (!pe || typeof pe !== "object") return pe;
+        if (Array.isArray(pe.parallel)) {
+          const mapped = [];
+          for (const target of pe.parallel) {
+            const candidate =
+              target === deletedId
+                ? !BUILDER_TERMINAL_STATES.has(replacementTarget)
+                  ? replacementTarget
+                  : null
+                : target;
+            if (candidate && !mapped.includes(candidate)) mapped.push(candidate);
           }
-          if (pe.goto === deletedId) {
-            return { ...pe, goto: replacementTarget };
+          if (mapped.length >= 2) {
+            return { ...pe, parallel: mapped };
           }
-          return pe;
-        });
-        nextStep.transitions = {
-          ...nextStep.transitions,
-          on_pass: passArr.length === 1 ? passArr[0] : passArr,
-        };
-      }
-      if (nextStep.transitions?.on_fail) {
-        const failArr = asArray(nextStep.transitions.on_fail).filter(
-          (fe) => fe.goto !== deletedId,
-        );
-        nextStep.transitions = {
-          ...nextStep.transitions,
-          on_fail:
-            failArr.length === 0 ? undefined : failArr.length === 1 ? failArr[0] : failArr,
-        };
-      }
-      if (nextStep.inputs?.length) {
-        nextStep.inputs = nextStep.inputs.map((inp) =>
-          inp.from === deletedId ? { ...inp, from: undefined } : inp,
-        );
-      }
-      if (nextStep.trigger) {
-        const trig = { ...nextStep.trigger };
-        if (Array.isArray(trig.from)) {
-          trig.from = trig.from.filter((id) => id !== deletedId);
+          const single = mapped[0] || replacementTarget;
+          const next = { ...pe, goto: single };
+          delete next.parallel;
+          return next;
         }
-        if (Array.isArray(trig.or_after_step)) {
-          const filtered = trig.or_after_step.filter((id) => id !== deletedId);
-          trig.or_after_step = filtered.length > 0 ? filtered : undefined;
+        if (pe.goto === deletedId) {
+          return { ...pe, goto: replacementTarget };
         }
-        if (newIdx === 0 && trig.type === "after_step") {
-          trig.type = "manual";
-        }
-        nextStep.trigger = trig;
+        return pe;
+      };
+      if (Array.isArray(nextStep.transitions.on_pass)) {
+        nextStep.transitions.on_pass = nextStep.transitions.on_pass.map(fixPassEdge);
+      } else {
+        nextStep.transitions.on_pass = fixPassEdge(nextStep.transitions.on_pass);
       }
-      return nextStep;
-    });
+    }
+    if (nextStep.transitions?.on_fail) {
+      const failArr = asArray(nextStep.transitions.on_fail).filter(
+        (fe) => fe && fe.goto !== deletedId,
+      );
+      if (failArr.length === 0) {
+        delete nextStep.transitions.on_fail;
+      } else {
+        nextStep.transitions.on_fail = failArr.length === 1 ? failArr[0] : failArr;
+      }
+    }
+    if (Array.isArray(nextStep.inputs)) {
+      nextStep.inputs = nextStep.inputs.map((inp) => {
+        if (
+          inp &&
+          (inp.from === deletedId ||
+            (typeof inp.from === "string" && inp.from.startsWith(`steps.${deletedId}.outputs.`)))
+        ) {
+          const rest = { ...inp };
+          delete rest.from;
+          return rest;
+        }
+        return inp;
+      });
+    }
+    if (
+      nextStep.execution &&
+      typeof nextStep.execution.items === "string" &&
+      nextStep.execution.items.startsWith(`steps.${deletedId}.`)
+    ) {
+      nextStep.execution = { ...nextStep.execution, items: "" };
+    }
+    if (nextStep.trigger && typeof nextStep.trigger === "object") {
+      if (Array.isArray(nextStep.trigger.from)) {
+        nextStep.trigger.from = nextStep.trigger.from.filter((id) => id !== deletedId);
+      }
+      if (Array.isArray(nextStep.trigger.or_after_step)) {
+        const filtered = nextStep.trigger.or_after_step.filter((id) => id !== deletedId);
+        if (filtered.length > 0) nextStep.trigger.or_after_step = filtered;
+        else delete nextStep.trigger.or_after_step;
+      }
+      if (
+        newIdx === 0 &&
+        nextStep.trigger.type === "after_step" &&
+        (!Array.isArray(nextStep.trigger.from) || nextStep.trigger.from.length === 0)
+      ) {
+        nextStep.trigger.type = "manual";
+      }
+    }
+  });
+
   return syncAutoStepInstructions({ ...doc, steps: remaining });
 }
 
-export function insertStepAndRewire(doc, afterIdx) {
-  const steps = Array.isArray(doc?.steps) ? doc.steps.map((s) => ({ ...s })) : [];
-  const prevStep = steps[afterIdx];
-  const afterStep = steps[afterIdx + 1];
-  const existingIds = new Set(steps.map((s) => s.id));
+export function insertStepAndRewire(doc, afterIdx, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const steps = Array.isArray(doc?.steps)
+    ? doc.steps.map((s) => JSON.parse(JSON.stringify(s)))
+    : [];
+  const insertIdx = Math.max(0, Math.min(steps.length, (afterIdx ?? steps.length - 1) + 1));
+
+  const existingIds = new Set(steps.map((s) => s?.id).filter(Boolean));
   let n = steps.length + 1;
   while (existingIds.has(`step_${n}`)) n += 1;
-  const newStep = createEmptyStep(n - 1, prevStep?.id);
-  newStep.id = `step_${n}`;
-  newStep.name = `Step ${n}`;
-  if (afterStep) {
-    newStep.transitions = { on_pass: { goto: afterStep.id } };
-    if (
-      prevStep?.transitions?.on_pass &&
-      !Array.isArray(prevStep.transitions.on_pass) &&
-      prevStep.transitions.on_pass.goto === afterStep.id
-    ) {
-      prevStep.transitions = {
-        ...prevStep.transitions,
-        on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
-      };
-    }
-  } else if (
-    prevStep?.transitions?.on_pass &&
-    !Array.isArray(prevStep.transitions.on_pass) &&
-    (!prevStep.transitions.on_pass.goto || prevStep.transitions.on_pass.goto === "END") &&
-    !Array.isArray(prevStep.transitions.on_pass.parallel)
-  ) {
-    prevStep.transitions = {
-      ...prevStep.transitions,
-      on_pass: { ...prevStep.transitions.on_pass, goto: newStep.id },
-    };
+  const newId = `step_${n}`;
+
+  const isDash = doc?.orchestration === "dashboard";
+  const prevStep = insertIdx > 0 ? steps[insertIdx - 1] : null;
+  const nextStep = insertIdx < steps.length ? steps[insertIdx] : null;
+
+  const prevPassEdges = prevStep ? asArray(prevStep.transitions?.on_pass) : [];
+  const prevIsParallel = prevPassEdges.some(
+    (e) => e && Array.isArray(e.parallel) && e.parallel.length > 0,
+  );
+  const prevDirectToNext = Boolean(
+    prevStep &&
+      nextStep &&
+      !prevIsParallel &&
+      prevPassEdges.some((e) => e && e.goto === nextStep.id),
+  );
+
+  // When inserting inside a branch (e.g. Paseo branch add-step), splice prevStep -> newStep -> prevStep's own pass target
+  const prevOwnGoto =
+    opts.inBranch && prevStep && !prevIsParallel
+      ? prevPassEdges.find((e) => e && e.default && e.goto)?.goto ||
+        prevPassEdges.find((e) => e && e.goto && e.goto !== prevStep.id)?.goto ||
+        ""
+      : "";
+
+  let spliceParents = [];
+  let isJoinInsert = false;
+  let isPrependAtStart = false;
+  let isAppendAtEnd = false;
+  let branchTargetStep = null;
+
+  if (opts.inBranch && prevStep && !prevDirectToNext && prevOwnGoto) {
+    spliceParents = [prevStep];
+    branchTargetStep = !BUILDER_TERMINAL_STATES.has(prevOwnGoto)
+      ? steps.find((s) => s?.id === prevOwnGoto) || null
+      : null;
+  } else {
+    const allDirectParentsOfNext = nextStep
+      ? steps.filter((s) => {
+          if (!s?.id || s.id === nextStep.id) return false;
+          const pEdges = asArray(s.transitions?.on_pass);
+          return (
+            !pEdges.some((e) => e && Array.isArray(e.parallel) && e.parallel.length > 0) &&
+            pEdges.some((e) => e && e.goto === nextStep.id)
+          );
+        })
+      : [];
+
+    isJoinInsert = Boolean(nextStep && allDirectParentsOfNext.length >= 2);
+    spliceParents = isJoinInsert
+      ? allDirectParentsOfNext
+      : prevDirectToNext
+        ? [prevStep]
+        : allDirectParentsOfNext.length === 1
+          ? [allDirectParentsOfNext[0]]
+          : [];
+
+    isPrependAtStart = !prevStep && Boolean(nextStep);
+    isAppendAtEnd = Boolean(prevStep) && !nextStep && !prevIsParallel;
   }
-  steps.splice(afterIdx + 1, 0, newStep);
+
+  const effectiveNextStep = branchTargetStep || nextStep;
+  const shouldSplice =
+    spliceParents.length > 0 || isPrependAtStart || isAppendAtEnd;
+  const effectiveParents =
+    spliceParents.length > 0 ? spliceParents : isAppendAtEnd && prevStep ? [prevStep] : [];
+
+  const nextTarget = branchTargetStep
+    ? branchTargetStep.id
+    : prevOwnGoto && BUILDER_TERMINAL_STATES.has(prevOwnGoto)
+      ? prevOwnGoto
+      : spliceParents.length > 0 && nextStep
+        ? nextStep.id
+        : isPrependAtStart && nextStep
+          ? nextStep.id
+          : "END";
+
+  const newStep = createEmptyStep(n - 1, effectiveParents[0]?.id);
+  newStep.id = newId;
+  newStep.name = opts.stepName || `Step ${n}`;
+  newStep.trigger =
+    shouldSplice && effectiveParents.length > 0
+      ? {
+          type: "after_step",
+          from: effectiveParents.map((p) => p.id),
+          ...(isJoinInsert && nextStep?.trigger?.join ? { join: nextStep.trigger.join } : {}),
+        }
+      : { type: "manual" };
+  newStep.executor = {
+    agent: isDash ? opts.defaultAgent || "" : "orchestrator",
+    model: isDash ? opts.defaultModel || "" : "orchestrator",
+    effort: opts.defaultEffort || "medium",
+  };
+  newStep.transitions = { on_pass: { goto: nextTarget } };
+
+  if (shouldSplice && effectiveParents.length > 0) {
+    effectiveParents.forEach((parent) => {
+      if (!parent.transitions) parent.transitions = {};
+      if (!parent.transitions.on_pass) {
+        parent.transitions.on_pass = { goto: newId };
+      } else if (Array.isArray(parent.transitions.on_pass)) {
+        const targetIdForMatch = effectiveNextStep?.id;
+        const matching = targetIdForMatch
+          ? parent.transitions.on_pass.find((b) => b && b.goto === targetIdForMatch)
+          : parent.transitions.on_pass.find((b) => b && b.default) ||
+            parent.transitions.on_pass[parent.transitions.on_pass.length - 1];
+        if (matching) matching.goto = newId;
+      } else {
+        parent.transitions.on_pass.goto = newId;
+      }
+    });
+  }
+
+  if (shouldSplice && effectiveNextStep && (spliceParents.length > 0 || isPrependAtStart)) {
+    if (isJoinInsert && effectiveNextStep.trigger) {
+      delete effectiveNextStep.trigger.join;
+    }
+    if (!effectiveNextStep.trigger || effectiveNextStep.trigger.type === "manual") {
+      effectiveNextStep.trigger = { type: "after_step", from: [newId] };
+    } else if (effectiveNextStep.trigger.type === "after_step") {
+      const parentIdSet = new Set(effectiveParents.map((p) => p.id));
+      const remainingFrom = (
+        Array.isArray(effectiveNextStep.trigger.from) ? effectiveNextStep.trigger.from : []
+      ).filter((id) => !parentIdSet.has(id));
+      if (branchTargetStep && remainingFrom.length > 0) {
+        effectiveNextStep.trigger.from = [...remainingFrom, newId];
+      } else {
+        effectiveNextStep.trigger.from = [newId, ...remainingFrom];
+      }
+    }
+  }
+
+  steps.splice(insertIdx, 0, newStep);
   return { doc: syncAutoStepInstructions({ ...doc, steps }), newStep };
 }
 
@@ -1270,7 +1512,7 @@ export function compileWorkflowToA2UI(doc) {
       dataModel: {
         workflowId: wfId,
         workflowName: wfName,
-        specVersion: doc?.specVersion || "0.4",
+        specVersion: doc?.specVersion || DEFAULT_SPEC_VERSION,
         variables: Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [],
       },
       components,

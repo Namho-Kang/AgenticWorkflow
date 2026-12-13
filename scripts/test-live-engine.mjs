@@ -2220,6 +2220,262 @@ test("scanWorkspaceLists & variableOptions/assignee catalog helpers work consist
   }
 });
 
+test("Stage 2 SSOT: core/spec-meta.js, core/yaml-core.js, and unified builder rewiring", async () => {
+  const specMeta = await import("../core/spec-meta.js");
+  const { parseYaml: coreParseYaml, stringifyYaml: coreStringifyYaml, validateWorkflowDoc: coreValidate } =
+    await import("../core/yaml-core.js");
+  const { deleteStepAndRewire, insertStepAndRewire, computeBuilderGraph } =
+    await import("../core/builder-core.js");
+
+  const wfSchema = JSON.parse(fs.readFileSync(path.resolve("spec/workflow.schema.json"), "utf8"));
+  const rtProfiles = JSON.parse(fs.readFileSync(path.resolve("spec/runtime-profiles.json"), "utf8"));
+  const evSchema = JSON.parse(fs.readFileSync(path.resolve("spec/events.schema.json"), "utf8"));
+
+  assert.equal(specMeta.SPEC_VERSION, wfSchema.properties.specVersion.default);
+  assert.deepEqual(specMeta.VALID_EVENT_TYPES, evSchema.properties.type.enum);
+  assert.deepEqual(specMeta.STANDARD_EFFORTS, rtProfiles.standardEfforts);
+  assert.ok(specMeta.RUNTIME_PROFILES["claude-code"].efforts.includes("ultracode"));
+
+  // Block scalar blank lines + sequence chomp indicators + lossless round-trip
+  const advancedYaml = `
+specVersion: "${specMeta.SPEC_VERSION}"
+kind: AgenticWorkflow
+metadata:
+  id: roundtrip-test
+  name: "Roundtrip Test"
+  version: "1.0.0"
+workspace:
+  dir: "."
+  variables: [ticket_id]
+  variableOptions:
+    ticket_id: ["T-1", "T-2"]
+  assignees: [Alice]
+  artifactRoot: ".wf/artifacts/\${{ run.id }}"
+steps:
+  - id: start
+    name: Start
+    assignee: Alice
+    trigger:
+      type: manual
+      or_after_step: [review]
+      inputsSchema:
+        note: { type: string }
+    executor:
+      agent: claude
+      model: opus
+      effort: ultracode
+      budget:
+        timeoutSec: 120
+        maxTokens: 16000
+    instructions: |-
+      Line one
+
+      Line two after blank
+    outputs:
+      - name: items_{ticket_id}.json
+    transitions:
+      on_pass:
+        goto: fanout
+  - id: fanout
+    name: Fanout
+    trigger:
+      type: after_step
+      from: [start]
+    execution:
+      mode: for_each
+      items: steps.start.outputs.items_{ticket_id}.json
+      item_key: tasks
+      max_concurrency: 2
+    uses: ./sub/worker.yaml
+    with:
+      src: steps.start.outputs.items_{ticket_id}.json
+    bounds:
+      max: 3
+    transitions:
+      on_pass:
+        goto: review
+  - id: review
+    name: Review
+    trigger:
+      type: after_step
+      from: [fanout]
+    inputs:
+      - name: items_{ticket_id}.json
+        from: steps.start.outputs.items_{ticket_id}.json
+    executor:
+      agent: claude
+      model: sonnet
+      effort: high
+    instructions: >-
+      Folded block
+
+      line
+    transitions:
+      on_pass:
+        goto: END
+      on_fail:
+        id: retry_start
+        goto: start
+        bounds:
+          min: 1
+          max: 2
+        escalate:
+          model: opus
+          effort: ultracode
+        invalidate_ephemeral_inputs: true
+        onExhausted:
+          goto: HUMAN_ESCALATION
+`;
+  const parsedAdv = coreParseYaml(advancedYaml);
+  assert.equal(parsedAdv.steps[0].instructions, "Line one\n\nLine two after blank");
+  assert.ok(parsedAdv.steps[2].instructions.includes("Folded block"));
+  const serializedAdv = coreStringifyYaml(parsedAdv);
+  const reparsedAdv = coreParseYaml(serializedAdv);
+  assert.equal(reparsedAdv.steps[0].instructions, "Line one\n\nLine two after blank");
+  assert.deepEqual(reparsedAdv.steps[1].with, { src: "steps.start.outputs.items_{ticket_id}.json" });
+  assert.equal(reparsedAdv.steps[1].uses, "./sub/worker.yaml");
+  assert.equal(reparsedAdv.steps[1].bounds.max, 3);
+  assert.equal(reparsedAdv.steps[2].transitions.on_fail.escalate.effort, "ultracode");
+  assert.equal(reparsedAdv.steps[2].transitions.on_fail.invalidate_ephemeral_inputs, true);
+
+  // Strict validation with claude-code + ultracode must pass cleanly (0 errors/warnings)
+  const ultracodeDiags = coreValidate(reparsedAdv, {
+    registry: specMeta.RUNTIME_REGISTRY,
+    runtimeId: "claude-code",
+    defaultSpecVersion: specMeta.SPEC_VERSION,
+  });
+  assert.deepEqual(ultracodeDiags, []);
+
+  // Error codes & semantic validation consistency
+  const invalidDoc = {
+    specVersion: "bad",
+    kind: "Wrong",
+    metadata: {},
+    steps: [
+      {
+        id: "s1",
+        executor: { agent: "a", model: "m", effort: "turbo" },
+        instructions: "hi",
+        inputs: [{ name: "file_{undecl}.md" }],
+        uses: undefined,
+        transitions: {
+          on_pass: [{ goto: "s2" }, { goto: "END" }],
+          on_fail: {
+            goto: "s1",
+            bounds: { min: 5, max: 2 },
+            escalate: { effort: "bogus" },
+          },
+        },
+      },
+      {
+        id: "s2",
+        uses: "./sub.yaml",
+        with: { x: "steps.missing_step.outputs.a.md" },
+        execution: { mode: "for_each", items: "steps.s1.outputs.missing.json" },
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+  const invCodes = new Set(coreValidate(invalidDoc, { registry: specMeta.RUNTIME_REGISTRY }).map((d) => d.code));
+  for (const expected of [
+    "E_SPEC_VERSION",
+    "E_KIND",
+    "E_METADATA_ID",
+    "E_EFFORT_INVALID",
+    "E_WITH_STEP_REF",
+    "E_FOREACH_OUT_REF",
+    "E_EDGE_BOUNDS_RANGE",
+    "E_ESCALATE_EFFORT",
+    "W_PASS_BRANCH_UNGUARDED",
+    "W_UNDECLARED_VAR",
+  ]) {
+    assert.ok(invCodes.has(expected), `Expected diagnostic code ${expected}, got ${[...invCodes].join(", ")}`);
+  }
+
+  // Unified deleteStepAndRewire & insertStepAndRewire
+  const branchDoc = {
+    specVersion: specMeta.SPEC_VERSION,
+    kind: "AgenticWorkflow",
+    metadata: { id: "rewire-test", name: "Rewire Test" },
+    steps: [
+      {
+        id: "fork",
+        name: "Fork",
+        trigger: { type: "manual" },
+        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+        instructions: "",
+        transitions: { on_pass: { parallel: ["branch_a", "branch_b"] } },
+      },
+      {
+        id: "branch_a",
+        name: "Branch A",
+        trigger: { type: "after_step", from: ["fork"] },
+        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+        instructions: "",
+        outputs: [{ name: "a_out.json" }],
+        transitions: { on_pass: { goto: "join_step" } },
+      },
+      {
+        id: "branch_b",
+        name: "Branch B",
+        trigger: { type: "after_step", from: ["fork"] },
+        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+        instructions: "",
+        transitions: { on_pass: { goto: "join_step" } },
+      },
+      {
+        id: "join_step",
+        name: "Join Step",
+        trigger: { type: "after_step", from: ["branch_a", "branch_b"], join: "any" },
+        inputs: [{ name: "a_out.json", from: "steps.branch_a.outputs.a_out.json" }],
+        execution: { mode: "for_each", items: "steps.branch_a.outputs.a_out.json" },
+        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+        instructions: "",
+        transitions: { on_pass: { goto: "after_join" } },
+      },
+      {
+        id: "after_join",
+        name: "After Join",
+        trigger: { type: "after_step", from: ["join_step"] },
+        executor: { agent: "orchestrator", model: "orchestrator", effort: "medium" },
+        instructions: "",
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+
+  // Delete branch_a -> must fallback to branch_a's own on_pass ("join_step"), NOT next array step ("branch_b"), and clean inputs[].from & execution.items!
+  const afterDelA = deleteStepAndRewire(branchDoc, 1);
+  const forkAfterDelA = afterDelA.steps.find((s) => s.id === "fork");
+  // Fork previously had parallel: [branch_a, branch_b]; replacing branch_a with join_step would merge track with join_step, wait: deduplicated parallel targets stay distinct ([join_step, branch_b]) or check join_step inputs cleaned:
+  const joinAfterDelA = afterDelA.steps.find((s) => s.id === "join_step");
+  assert.equal(joinAfterDelA.inputs[0].from, undefined);
+  assert.equal(joinAfterDelA.execution.items, "");
+  assert.ok(forkAfterDelA.transitions.on_pass);
+
+  // Delete join_step -> must preserve join: "any" onto after_join
+  const afterDelJoin = deleteStepAndRewire(branchDoc, 3);
+  const afterJoinStep = afterDelJoin.steps.find((s) => s.id === "after_join");
+  assert.equal(afterJoinStep.trigger.join, "any");
+
+  // Insert inBranch on branch_a -> splices branch_a -> newStep -> join_step and preserves branch_b in join_step.trigger.from
+  const { doc: inBrDoc, newStep: inBrStep } = insertStepAndRewire(branchDoc, 1, { inBranch: true });
+  assert.equal(inBrDoc.steps.find((s) => s.id === "branch_a").transitions.on_pass.goto, inBrStep.id);
+  assert.equal(inBrStep.transitions.on_pass.goto, "join_step");
+  const joinFromInBr = inBrDoc.steps.find((s) => s.id === "join_step").trigger.from;
+  assert.ok(joinFromInBr.includes(inBrStep.id) && joinFromInBr.includes("branch_b"));
+
+  // Prepend at index -1
+  const { doc: prepDoc, newStep: prepStep } = insertStepAndRewire(branchDoc, -1);
+  assert.equal(prepDoc.steps[0].id, prepStep.id);
+  assert.equal(prepStep.trigger.type, "manual");
+  assert.equal(prepStep.transitions.on_pass.goto, "fork");
+
+  const graph = computeBuilderGraph(branchDoc.steps, { excludeForkLanes: true });
+  assert.ok(graph.forkSourceIds.has("fork"));
+  assert.ok(graph.forkStepIds.has("branch_a") && graph.forkStepIds.has("branch_b"));
+});
+
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {
   const res = syncCore({ checkOnly: true, quiet: true });
   assert.equal(res.ok, true, `Out-of-sync targets: ${res.drifted.join(", ")}. Run node scripts/sync-core.mjs`);

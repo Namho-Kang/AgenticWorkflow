@@ -110,8 +110,8 @@
     },
     "artifactType": {
       "type": "string",
+      "description": "Optional legacy artifact type metadata; prefer explicit filename extensions in name.",
       "examples": [
-        "file/markdown",
         "file/json",
         "file/diff"
       ]

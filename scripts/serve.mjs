@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { getHerdrStatus, runStepInHerdr } from './herdr-bridge.mjs';
 import { scanAllRuntimeAgents } from './detect-env.mjs';
 import { installWorkflowToTarget } from './install-workflow.mjs';
-import { SPEC_VERSION } from './spec-version.mjs';
+import { SPEC_VERSION, VALID_EVENT_TYPES as SPEC_VALID_EVENT_TYPES } from '../core/spec-meta.js';
 import {
   discoverTriggerableWorkflows,
   executeWorkflowHeadless,
@@ -573,13 +573,7 @@ async function handleRunStepApi(req, res) {
   }
 }
 
-const VALID_EVENT_TYPES = new Set([
-  'run.started', 'run.completed', 'run.failed', 'run.aborted',
-  'step.started', 'step.log', 'step.passed', 'step.failed',
-  'branch.forked', 'branch.joined',
-  'gate.checked', 'gate.waiting_human', 'gate.human_resolved',
-  'loop.retrying', 'loop.exhausted',
-]);
+const VALID_EVENT_TYPES = new Set(SPEC_VALID_EVENT_TYPES);
 
 const sseClients = new Set(); // { res, runId }
 const runSeqCounters = new Map(); // runId -> integer

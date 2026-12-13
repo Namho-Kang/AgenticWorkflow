@@ -1,5 +1,6 @@
 import type { WorkflowDiagnostic, WorkflowDoc, WorkflowStep } from "../paseo-plugin/shared/contracts";
 
+export declare const DEFAULT_SPEC_VERSION: string;
 export declare const BUILDER_TERMINAL_STATES: Set<string>;
 export declare const DEFAULT_RETRY_INSTRUCTION: string;
 
@@ -82,6 +83,7 @@ export declare function generateStructuredStepPrompt(
   doc: WorkflowDoc | WorkflowStep[] | null | undefined,
 ): string;
 export declare function buildFullStepInstructions(step: WorkflowStep, doc: WorkflowDoc): string;
+export declare function syncAfterStepTriggers(doc: WorkflowDoc): Map<string, string[]>;
 export declare function syncAutoStepInstructions(doc: WorkflowDoc): WorkflowDoc;
 export declare function createEmptyStep(index: number, prevStepId?: string): WorkflowStep;
 export declare function createBlankWorkflow(
@@ -92,7 +94,14 @@ export declare function createBlankWorkflow(
     variableOptions?: Record<string, string[]>;
   } | null,
 ): WorkflowDoc;
-export declare function computeBuilderGraph(steps?: WorkflowStep[]): {
+export declare function computeBuilderGraph(
+  steps?: WorkflowStep[],
+  options?: {
+    excludeForkLanes?: boolean;
+    forkStepIds?: Set<string>;
+    forkSourceIds?: Set<string>;
+  },
+): {
   incomingByStep: Map<string, Array<{ stepId: string; stepName: string; kind: "pass" | "fail" }>>;
   parallelPeersByStep: Map<string, Set<string>>;
   retryTargetIds: Set<string>;
@@ -101,11 +110,20 @@ export declare function computeBuilderGraph(steps?: WorkflowStep[]): {
   skipLanes: Array<{ srcIdx: number; dstIdx: number }>;
   retryLanes: Array<{ srcIdx: number; dstIdx: number; max: number }>;
   isTrueBypass: (srcId: string, dstId: string) => boolean;
+  forkStepIds: Set<string>;
+  forkSourceIds: Set<string>;
 };
 export declare function deleteStepAndRewire(doc: WorkflowDoc, idx: number): WorkflowDoc;
 export declare function insertStepAndRewire(
   doc: WorkflowDoc,
   afterIdx: number,
+  options?: {
+    stepName?: string;
+    defaultAgent?: string;
+    defaultModel?: string;
+    defaultEffort?: string;
+    inBranch?: boolean;
+  },
 ): { doc: WorkflowDoc; newStep: WorkflowStep };
 export interface BuilderJoinBanner {
   fromStepIds: string[];

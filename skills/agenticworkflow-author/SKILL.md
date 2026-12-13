@@ -66,7 +66,7 @@ steps:
 ## 2. Core authoring rules
 
 1. **Step IDs, Names & Assignees**:
-   - `id`: lowercase snake_case (`^[a-z0-9][a-z0-9_-]*$`), derived from `name` (e.g. `Design Proposal` -> `design_proposal`). Must be unique.
+   - `id`: unique identifier matching `^[a-zA-Z0-9][a-zA-Z0-9_-]*$` (lowercase snake_case recommended, e.g. `Design Proposal` -> `design_proposal`). Cannot be `END`, `ABORT`, or `HUMAN_ESCALATION`.
    - Do not include step numbers in `name` (use `Implement`, not `1. Implement`).
    - To assign human/team owners per step, define the team roster in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
    - To provide selectable candidate lists for variables in Run UIs, add `workspace.variableOptions: { env: [dev, staging, prod] }`. Shared project lists can also be auto-loaded from `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/assignees.txt|json`, or `.agenticWorkflows/variables.txt|json`.

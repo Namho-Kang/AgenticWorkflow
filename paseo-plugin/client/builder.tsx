@@ -49,7 +49,6 @@ import {
   computeBuilderGraph,
   deleteStepAndRewire,
   insertStepAndRewire,
-  validateBuilderDoc,
   buildBuilderRenderTree,
   compileWorkflowToA2UI,
   compileWorkflowToOpenUI,
@@ -62,6 +61,21 @@ import {
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
 } from "../shared/builder-core";
+import {
+  ALLOWED_EFFORTS,
+  ALLOWED_MODEL_POLICIES,
+  ALLOWED_STEP_KEYS,
+  ALLOWED_TOP_KEYS,
+  ALLOWED_TRIGGER_TYPES,
+  ALLOWED_VER_TYPES,
+  ESCALATE_EFFORTS,
+  RUNTIME_REGISTRY,
+  SPEC_VERSION,
+  SPEC_VERSION_PATTERN,
+  STEP_ID_PATTERN,
+  TERMINAL_STATES,
+} from "../shared/spec-meta";
+import { validateWorkflowDoc } from "../shared/yaml-core";
 import type { WorkflowPanelParams } from "./canvas";
 import {
   getWorkspaceSync,
@@ -103,7 +117,21 @@ function appendVarToFilenameBase(base: string, varName: string): string {
 }
 
 function computeLocalDiagnostics(doc: WorkflowDoc | null): WorkflowDiagnostic[] {
-  return validateBuilderDoc(doc);
+  if (!doc) return [];
+  return validateWorkflowDoc(doc, {
+    registry: RUNTIME_REGISTRY,
+    defaultSpecVersion: SPEC_VERSION,
+    specVersionPattern: SPEC_VERSION_PATTERN,
+    stepIdPattern: STEP_ID_PATTERN,
+    terminalStates: TERMINAL_STATES,
+    allowedTopKeys: ALLOWED_TOP_KEYS,
+    allowedStepKeys: ALLOWED_STEP_KEYS,
+    allowedTriggerTypes: ALLOWED_TRIGGER_TYPES,
+    allowedVerTypes: ALLOWED_VER_TYPES,
+    allowedModelPolicies: ALLOWED_MODEL_POLICIES,
+    allowedEfforts: ALLOWED_EFFORTS,
+    escalateEfforts: ESCALATE_EFFORTS,
+  });
 }
 
 export interface WorkflowBuilderCoreProps {
@@ -621,7 +649,7 @@ export function WorkflowBuilderCore({
     const seen = new Set<string>();
     const merged: WorkflowDiagnostic[] = [];
     for (const d of [...serverDiagnostics, ...localDiagnostics]) {
-      const k = `${d.severity}:${d.path}:${d.message}`;
+      const k = `${d.severity}:${d.code || ""}:${d.path}`;
       if (!seen.has(k)) {
         seen.add(k);
         merged.push(d);
@@ -4920,7 +4948,7 @@ export function WorkflowBuilderCore({
                                           accessibilityRole="button"
                                           accessibilityLabel="Insert step in branch"
                                           onPress={() => {
-                                            const inserted = insertStepAndRewire(doc, sIdx);
+                                            const inserted = insertStepAndRewire(doc, sIdx, { inBranch: true });
                                             updateDoc(() => inserted.doc);
                                             setExpandedSteps((prev) => ({
                                               ...prev,
@@ -4971,7 +4999,7 @@ export function WorkflowBuilderCore({
                                         <Pressable
                                           accessibilityRole="button"
                                           onPress={() => {
-                                            const inserted = insertStepAndRewire(doc, sIdx);
+                                            const inserted = insertStepAndRewire(doc, sIdx, { inBranch: true });
                                             updateDoc(() => inserted.doc);
                                             setExpandedSteps((prev) => ({
                                               ...prev,
