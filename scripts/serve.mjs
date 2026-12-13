@@ -23,6 +23,13 @@ import { scanAllRuntimeAgents } from './detect-env.mjs';
 import { installWorkflowToTarget } from './install-workflow.mjs';
 import { SPEC_VERSION, VALID_EVENT_TYPES as SPEC_VALID_EVENT_TYPES } from '../core/spec-meta.js';
 import {
+  substituteVars,
+  checkStepArtifacts,
+  globToRegExp,
+  normalizeCheckpoint,
+  createCheckpointPayload,
+} from '../core/live-engine.js';
+import {
   discoverTriggerableWorkflows,
   executeWorkflowHeadless,
   normalizeWebhookPath,
@@ -392,8 +399,20 @@ function readRequestBody(req) {
   });
 }
 
-function substituteVars(str, vars = {}) {
-  return String(str ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== '' ? String(vars[k]) : m));
+function listLocalMatches(dir, pattern) {
+  try {
+    const resolvedDir = String(dir || '').startsWith('~/')
+      ? path.join(os.homedir(), String(dir).slice(2))
+      : path.resolve(dir || '.');
+    if (!fs.existsSync(resolvedDir)) return [];
+    const rx = globToRegExp(pattern);
+    return fs.readdirSync(resolvedDir)
+      .filter((name) => rx.test(name))
+      .sort()
+      .map((name) => path.join(resolvedDir, name));
+  } catch (_) {
+    return [];
+  }
 }
 
 async function handleRunStepApi(req, res) {
@@ -427,11 +446,15 @@ async function handleRunStepApi(req, res) {
       payload: { mode, agent: step.executor?.agent || 'orchestrator', model: step.executor?.model || 'orchestrator' },
     });
 
-    const baseInstructions = substituteVars(step.instructions || '', vars);
-    const customInstructions = step.custom_instructions ? substituteVars(step.custom_instructions, vars) : '';
+    const extraCtx = {
+      doc: payload.workflowDoc || null,
+      workspace: payload.workflowDoc?.workspace || {},
+      run: { id: runId },
+      listMatches: listLocalMatches,
+    };
+    const baseInstructions = substituteVars(step.instructions || '', vars, extraCtx);
+    const customInstructions = step.custom_instructions ? substituteVars(step.custom_instructions, vars, extraCtx) : '';
     const resolvedPrompt = [baseInstructions, customInstructions].filter((s) => s && s.trim()).join('\n\n');
-    const inputs = Array.isArray(step.inputs) ? step.inputs : [];
-    const outputs = Array.isArray(step.outputs) ? step.outputs : [];
     const gates = Array.isArray(step.verification) ? step.verification : [];
 
     logs.push(`[${mode.toUpperCase()}] Step "${step.name || step.id}" (${step.id}) · cwd=${cwd}`);
@@ -439,17 +462,20 @@ async function handleRunStepApi(req, res) {
       logs.push(`Executor: agent=${step.executor.agent || 'orchestrator'} · model=${step.executor.model || 'orchestrator'} · effort=${step.executor.effort || 'orchestrator'}`);
     }
 
-    // Check input files on disk
-    const inputChecks = inputs
-      .filter((i) => i && i.name && i.required !== false)
-      .map((inp) => {
-        const fname = substituteVars(inp.name, vars);
-        const inpDir = inp.dir ? path.resolve(cwd, substituteVars(inp.dir, vars)) : cwd;
-        const target = inp.path ? path.resolve(cwd, substituteVars(inp.path, vars)) : path.join(inpDir, fname);
-        const exists = fs.existsSync(target);
-        logs.push(`  Input ${fname}: ${exists ? 'FOUND' : 'not on disk yet'} (${target})`);
-        return { name: fname, path: target, exists };
-      });
+    const existsReader = async (p) => {
+      const target = String(p || '').startsWith('~/') ? path.join(os.homedir(), String(p).slice(2)) : p;
+      return fs.existsSync(target) ? '' : null;
+    };
+    const artifactSummary = await checkStepArtifacts(step, cwd, vars, existsReader, extraCtx);
+
+    // Check input files on disk (required !== false)
+    const inputChecks = [
+      ...artifactSummary.presentInputs.filter((i) => i.required !== false).map((i) => ({ name: i.name, path: i.path, exists: true })),
+      ...artifactSummary.missingInputs.map((i) => ({ name: i.name, path: i.path, exists: false })),
+    ];
+    for (const c of inputChecks) {
+      logs.push(`  Input ${c.name}: ${c.exists ? 'FOUND' : 'not on disk yet'} (${c.path})`);
+    }
 
     let gateFailed = false;
     let waitingHuman = null;
@@ -487,7 +513,7 @@ async function handleRunStepApi(req, res) {
     for (const v of gates) {
       if (!v) continue;
       if (v.type === 'deterministic' && v.command) {
-        const cmd = substituteVars(v.command, vars);
+        const cmd = substituteVars(v.command, vars, extraCtx);
         const expected = v.expectExitCode !== undefined && v.expectExitCode !== null ? Number(v.expectExitCode) : 0;
         if (mode === 'live') {
           logs.push(`  Running shell gate: $ ${cmd}`);
@@ -511,16 +537,13 @@ async function handleRunStepApi(req, res) {
       }
     }
 
-    const outputChecks = outputs
-      .filter((o) => o && o.name)
-      .map((out) => {
-        const fname = substituteVars(out.name, vars);
-        const outDir = out.dir ? path.resolve(cwd, substituteVars(out.dir, vars)) : cwd;
-        const target = out.path ? path.resolve(cwd, substituteVars(out.path, vars)) : path.join(outDir, fname);
-        const exists = fs.existsSync(target);
-        logs.push(`  Output ${fname}: ${exists ? 'EXISTS' : 'expected'} (${target})`);
-        return { name: fname, path: target, exists };
-      });
+    const outputChecks = [
+      ...artifactSummary.presentOutputs.map((o) => ({ name: o.name, path: o.path, exists: true })),
+      ...artifactSummary.missingOutputs.map((o) => ({ name: o.name, path: o.path, exists: false })),
+    ];
+    for (const c of outputChecks) {
+      logs.push(`  Output ${c.name}: ${c.exists ? 'EXISTS' : 'expected'} (${c.path})`);
+    }
 
     const status = gateFailed ? 'failed' : waitingHuman ? 'waiting_human' : 'passed';
     const durationMs = Date.now() - startedAt;
@@ -815,7 +838,7 @@ function readCheckpoint(dir, workflowId = '') {
     if (targetId && normalizeWorkflowIdForMatch(parsed.workflowId) !== targetId) {
       return null;
     }
-    return parsed;
+    return normalizeCheckpoint(parsed);
   } catch (_) {
     return null;
   }
@@ -824,19 +847,7 @@ function readCheckpoint(dir, workflowId = '') {
 function writeCheckpointAtomic(dir, payload) {
   const target = getCheckpointFilePath(dir);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const checkpoint = {
-    workflowId: String(payload?.workflowId || ''),
-    filePath: payload?.filePath ?? null,
-    runId: String(payload?.runId || ''),
-    mode: payload?.mode === 'live' ? 'live' : 'dry-run',
-    status: String(payload?.status || 'running'),
-    completedSteps: Array.isArray(payload?.completedSteps) ? payload.completedSteps.map(String) : [],
-    stepStatus: payload?.stepStatus && typeof payload.stepStatus === 'object' ? payload.stepStatus : {},
-    retryCounts: payload?.retryCounts && typeof payload.retryCounts === 'object' ? payload.retryCounts : {},
-    stepRunCounts: payload?.stepRunCounts && typeof payload.stepRunCounts === 'object' ? payload.stepRunCounts : {},
-    varValues: payload?.varValues && typeof payload.varValues === 'object' ? payload.varValues : {},
-    updatedAt: payload?.updatedAt || new Date().toISOString(),
-  };
+  const checkpoint = createCheckpointPayload(payload || {});
   const tmpPath = `${target}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(checkpoint, null, 2)}\n`, 'utf8');
   fs.renameSync(tmpPath, target);

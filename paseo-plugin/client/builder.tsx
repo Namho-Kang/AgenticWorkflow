@@ -60,6 +60,8 @@ import {
   getWorkflowAssignees,
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
+  splitBaseAndExt as splitFilenameParts,
+  joinBaseAndExt as joinFilenameParts,
 } from "../shared/builder-core";
 import {
   ALLOWED_EFFORTS,
@@ -88,24 +90,6 @@ const TRIGGER_TYPES = ["manual", "after_step", "webhook", "schedule"] as const;
 const GATE_TYPES = ["deterministic", "judge", "human"] as const;
 const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const FILENAME_EXT_PRESETS = [".md", ".json", ".yaml", ".txt", ".diff", ".pptx"] as const;
-
-function splitFilenameParts(rawName: string): { base: string; ext: string } {
-  const s = String(rawName || "");
-  const dotIdx = s.lastIndexOf(".");
-  if (dotIdx > 0 && dotIdx < s.length - 1 && !s.slice(dotIdx).includes("}")) {
-    return { base: s.slice(0, dotIdx), ext: s.slice(dotIdx) };
-  }
-  return { base: s, ext: "" };
-}
-
-function joinFilenameParts(base: string, ext: string): string {
-  const cleanBase = String(base || "");
-  let cleanExt = String(ext || "").trim();
-  if (cleanExt && !cleanExt.startsWith(".")) {
-    cleanExt = `.${cleanExt}`;
-  }
-  return `${cleanBase}${cleanExt}`;
-}
 
 function appendVarToFilenameBase(base: string, varName: string): string {
   const token = `{${varName}}`;

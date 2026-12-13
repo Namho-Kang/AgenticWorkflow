@@ -1,120 +1,46 @@
-import type { FailEdge, PassEdge, WorkflowDoc, WorkflowStep } from "./contracts";
-
-export type FlowDirection = "TD" | "LR";
-export type FlowTone = "neutral" | "pass" | "fail" | "skip" | "warn";
-export type FlowSide = "left" | "right" | "top" | "bottom";
-export type FlowArrowDir = "up" | "down" | "left" | "right";
-export type FlowPillKind = "start" | "end" | "abort" | "escalation";
-
-export interface FlowStepNode {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export interface FlowHLine {
-  x: number;
-  y: number;
-  w: number;
-  tone: FlowTone;
-  dashed: boolean;
-}
-
-export interface FlowVLine {
-  x: number;
-  y: number;
-  h: number;
-  tone: FlowTone;
-  dashed: boolean;
-}
-
-export interface FlowULoop {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  side: FlowSide;
-  tone: FlowTone;
-}
-
-export interface FlowArrow {
-  x: number;
-  y: number;
-  dir: FlowArrowDir;
-  tone: FlowTone;
-}
-
-export interface FlowBadge {
-  cx: number;
-  cy: number;
-  w: number;
-  text: string;
-  tone: FlowTone;
-}
-
-export interface FlowPort {
-  cx: number;
-  cy: number;
-  glyph: string;
-}
-
-export interface FlowPill {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  text: string;
-  kind: FlowPillKind;
-  tone: FlowTone;
-}
-
-export interface FlowPrimitives {
-  hLines: FlowHLine[];
-  vLines: FlowVLine[];
-  uLoops: FlowULoop[];
-  arrows: FlowArrow[];
-  badges: FlowBadge[];
-  ports: FlowPort[];
-  pills: FlowPill[];
-}
-
-export interface FlowLayout {
-  totalWidth: number;
-  totalHeight: number;
-  nodes: FlowStepNode[];
-  primitives: FlowPrimitives;
-}
+// AUTO-GENERATED FROM core/ — DO NOT EDIT DIRECTLY. Run `node scripts/sync-core.mjs`.
+/**
+ * Pure Theme-Agnostic Flow Layout & Geometry Engine (Single Source of Truth)
+ *
+ * Outputs positioned step cards and semantic drawing primitives (0 hex colors):
+ *   - Start / Complete Workflow / Side Terminal pills (`kind` + `tone`)
+ *   - Dashed/solid forward pass connectors + circular T port badges
+ *   - Parallel fork brackets + conditional "or: ..." badges + symmetric Join buses
+ *   - Nearest-outer-side Retry Loops (`tone: "fail"`) & Bypass arrows (`tone: "skip"`)
+ *   - Collision-free badges avoiding both other badges and step cards
+ */
 
 const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
 
-function getStepEdges<T>(val: T | T[] | undefined | null): T[] {
+export const CARD_W = 264;
+export const CARD_H = 152;
+
+function getStepEdges(val) {
   if (!val) return [];
-  return Array.isArray(val) ? val.filter((e): e is T => Boolean(e)) : [val];
+  return Array.isArray(val) ? val.filter(Boolean) : [val];
 }
 
-function humanizeIdentifier(id: string | undefined): string {
+function humanizeIdentifier(id) {
   return String(id || "")
     .replace(/[_-]+/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase())
     .trim();
 }
 
-function buildForwardAdjacency(validSteps: WorkflowStep[]) {
-  const stepMap = new Map<string, WorkflowStep>();
-  const stepIdxMap = new Map<string, number>();
+function buildForwardAdjacency(validSteps) {
+  const stepMap = new Map();
+  const stepIdxMap = new Map();
   validSteps.forEach((s, i) => {
     stepMap.set(s.id, s);
     stepIdxMap.set(s.id, i);
   });
 
-  const forwardAdj = new Map<string, Set<string>>();
-  const trackByStep = new Map<string, number>();
+  const forwardAdj = new Map();
+  const trackByStep = new Map();
   validSteps.forEach((s) => forwardAdj.set(s.id, new Set()));
 
   validSteps.forEach((step, idx) => {
-    getStepEdges<PassEdge>(step.transitions?.on_pass).forEach((edge) => {
+    getStepEdges(step.transitions?.on_pass).forEach((edge) => {
       if (!edge) return;
       if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
         const group = edge.parallel.filter((id) => stepMap.has(id));
@@ -131,15 +57,11 @@ function buildForwardAdjacency(validSteps: WorkflowStep[]) {
     });
   });
 
-  const canReach = (
-    start: string,
-    target: string,
-    blockedEdge: readonly [string, string] | null = null,
-  ): boolean => {
-    const visited = new Set<string>([start]);
-    const queue: string[] = [start];
+  const canReach = (start, target, blockedEdge = null) => {
+    const visited = new Set([start]);
+    const queue = [start];
     while (queue.length > 0) {
-      const cur = queue.shift()!;
+      const cur = queue.shift();
       for (const nxt of forwardAdj.get(cur) || []) {
         if (blockedEdge && cur === blockedEdge[0] && nxt === blockedEdge[1]) continue;
         if (nxt === target) return true;
@@ -155,36 +77,13 @@ function buildForwardAdjacency(validSteps: WorkflowStep[]) {
   return { stepMap, stepIdxMap, forwardAdj, trackByStep, canReach };
 }
 
-/**
- * True transitive-path bypass detection (eliminates false skip arrows across parallel tracks).
- * Returns true when `dstId` is reachable from `srcId` via at least one intermediate step
- * without taking the direct `(srcId -> dstId)` edge.
- */
-export function isTrueBypass(
-  steps: WorkflowStep[] | undefined | null,
-  srcId: string,
-  dstId: string,
-): boolean {
-  const validSteps = Array.isArray(steps) ? steps.filter((s): s is WorkflowStep => Boolean(s && s.id)) : [];
-  if (validSteps.length === 0 || !srcId || !dstId || srcId === dstId) return false;
+export function computeWorkflowStepRanks(validStepsRaw) {
+  const validSteps = Array.isArray(validStepsRaw)
+    ? validStepsRaw.filter((s) => s && s.id)
+    : [];
+  const { stepIdxMap, forwardAdj, trackByStep, canReach } = buildForwardAdjacency(validSteps);
 
-  const { canReach } = buildForwardAdjacency(validSteps);
-  if (!canReach(srcId, dstId, [srcId, dstId])) return false;
-
-  return validSteps.some(
-    (mid) =>
-      mid.id !== srcId &&
-      mid.id !== dstId &&
-      canReach(srcId, mid.id, [srcId, dstId]) &&
-      canReach(mid.id, dstId, [srcId, dstId]),
-  );
-}
-
-function computeWorkflowStepRanks(validSteps: WorkflowStep[]) {
-  const { forwardAdj, trackByStep, canReach } = buildForwardAdjacency(validSteps);
-
-  // Propagate parallel track index downstream until a multi-track Join step
-  const incomingCount = new Map<string, number>();
+  const incomingCount = new Map();
   validSteps.forEach((s) => incomingCount.set(s.id, 0));
   forwardAdj.forEach((targets) => {
     targets.forEach((t) => incomingCount.set(t, (incomingCount.get(t) || 0) + 1));
@@ -197,7 +96,7 @@ function computeWorkflowStepRanks(validSteps: WorkflowStep[]) {
     iter += 1;
     validSteps.forEach((s) => {
       if (!trackByStep.has(s.id)) return;
-      const t = trackByStep.get(s.id)!;
+      const t = trackByStep.get(s.id);
       forwardAdj.get(s.id)?.forEach((dst) => {
         if ((incomingCount.get(dst) || 0) <= 1 && !trackByStep.has(dst)) {
           trackByStep.set(dst, t);
@@ -207,8 +106,7 @@ function computeWorkflowStepRanks(validSteps: WorkflowStep[]) {
     });
   }
 
-  // Longest-path DAG ranking
-  const rankByStep = new Map<string, number>();
+  const rankByStep = new Map();
   validSteps.forEach((s) => rankByStep.set(s.id, 0));
   for (let pass = 0; pass < validSteps.length + 2; pass += 1) {
     let updated = false;
@@ -224,9 +122,31 @@ function computeWorkflowStepRanks(validSteps: WorkflowStep[]) {
     if (!updated) break;
   }
 
-  const getBypassSkippedIds = (srcId: string, dstId: string): string[] => {
+  const labelByStep = new Map();
+  const maxRank = validSteps.length > 0 ? Math.max(0, ...Array.from(rankByStep.values())) : 0;
+  for (let r = 0; r <= maxRank; r += 1) {
+    const atRank = validSteps
+      .filter((s) => (rankByStep.get(s.id) ?? 0) === r)
+      .sort((a, b) => {
+        const ta = trackByStep.has(a.id) ? trackByStep.get(a.id) : 999;
+        const tb = trackByStep.has(b.id) ? trackByStep.get(b.id) : 999;
+        if (ta !== tb) return ta - tb;
+        return (stepIdxMap.get(a.id) ?? 0) - (stepIdxMap.get(b.id) ?? 0);
+      });
+    if (atRank.length === 1 && !trackByStep.has(atRank[0].id)) {
+      labelByStep.set(atRank[0].id, `${r + 1}`);
+    } else {
+      atRank.forEach((s, i) => {
+        const tIdx = trackByStep.has(s.id) ? trackByStep.get(s.id) : i;
+        const letter = String.fromCharCode(65 + (tIdx % 26));
+        labelByStep.set(s.id, `${r + 1}${letter}`);
+      });
+    }
+  }
+
+  const getBypassSkippedIds = (srcId, dstId) => {
     if (!canReach(srcId, dstId, [srcId, dstId])) return [];
-    const skipped: string[] = [];
+    const skipped = [];
     validSteps.forEach((s) => {
       if (s.id === srcId || s.id === dstId) return;
       if (canReach(srcId, s.id, [srcId, dstId]) && canReach(s.id, dstId, [srcId, dstId])) {
@@ -236,75 +156,39 @@ function computeWorkflowStepRanks(validSteps: WorkflowStep[]) {
     return skipped;
   };
 
-  return { rankByStep, trackByStep, getBypassSkippedIds };
+  return { rankByStep, trackByStep, labelByStep, getBypassSkippedIds };
 }
 
-interface InternalNode {
-  id: string;
-  kind: "start" | "steps" | "end" | "side_term";
-  termId?: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  cx: number;
-  cy: number;
+export function computeDagLayers(steps) {
+  const validSteps = getStepEdges(steps).filter((s) => s && s.id);
+  if (validSteps.length === 0) return [];
+  const stepIdxMap = new Map();
+  validSteps.forEach((s, i) => stepIdxMap.set(s.id, i));
+  const { rankByStep, trackByStep } = computeWorkflowStepRanks(validSteps);
+  const maxRank = Math.max(0, ...Array.from(rankByStep.values()));
+  const layers = [];
+  for (let r = 0; r <= maxRank; r += 1) {
+    const atRank = validSteps
+      .filter((s) => (rankByStep.get(s.id) ?? 0) === r)
+      .sort((a, b) => {
+        const ta = trackByStep.has(a.id) ? trackByStep.get(a.id) : 999;
+        const tb = trackByStep.has(b.id) ? trackByStep.get(b.id) : 999;
+        if (ta !== tb) return ta - tb;
+        return (stepIdxMap.get(a.id) ?? 0) - (stepIdxMap.get(b.id) ?? 0);
+      });
+    if (atRank.length > 0) layers.push(atRank);
+  }
+  return layers;
 }
 
-interface InternalLayer {
-  kind: "start" | "steps" | "end";
-  ids: string[];
-}
-
-interface ForwardDirectEdge {
-  srcId: string;
-  dstId: string;
-  edge: PassEdge;
-}
-
-interface BypassEdge {
-  srcId: string;
-  dstId: string;
-  label: string;
-  side?: FlowSide;
-}
-
-interface RetryLoopEdge {
-  srcId: string;
-  dstId: string;
-  span: number;
-  label: string;
-  side?: FlowSide;
-}
-
-interface SideTerminalEdge {
-  srcId: string;
-  termId: "HUMAN_ESCALATION" | "ABORT";
-  kind: "pass" | "fail";
-  label: string;
-  side?: FlowSide;
-}
-
-interface ParallelForkInfo {
-  srcId: string;
-  targets: string[];
-  edge: PassEdge;
-}
-
-/**
- * Exact 1:1 Flow Layout Geometry Generator (mirrors Web Studio & Herdr Canvas).
- * Returns positioned step cards and native drawing primitives for React Native rendering.
- */
-export function buildFlowLayout(
-  doc: Pick<WorkflowDoc, "steps"> | null | undefined,
-  direction: FlowDirection = "TD",
-): FlowLayout {
+export function buildFlowLayout(doc, direction = "TD", options = {}) {
   const isLR = direction === "LR";
+  const isYamlMode = options?.viewMode === "yaml";
   const validSteps = Array.isArray(doc?.steps)
-    ? doc.steps.filter((s): s is WorkflowStep => Boolean(s && s.id))
+    ? doc.steps.filter((s) => Boolean(s && s.id))
     : [];
 
-  const emptyPrimitives: FlowPrimitives = {
+  const emptyPrimitives = {
     hLines: [],
     vLines: [],
     uLoops: [],
@@ -323,19 +207,19 @@ export function buildFlowLayout(
     };
   }
 
-  const stepMap = new Map<string, WorkflowStep>();
-  const stepIdxMap = new Map<string, number>();
-  const stepNameMap = new Map<string, string>();
+  const stepMap = new Map();
+  const stepIdxMap = new Map();
+  const stepNameMap = new Map();
   validSteps.forEach((s, i) => {
     stepMap.set(s.id, s);
     stepIdxMap.set(s.id, i);
     stepNameMap.set(s.id, s.name || humanizeIdentifier(s.id));
   });
 
-  const usedTerminals = new Set<string>();
-  const parallelForks: ParallelForkInfo[] = [];
+  const usedTerminals = new Set();
+  const parallelForks = [];
   validSteps.forEach((step) => {
-    getStepEdges<PassEdge>(step.transitions?.on_pass).forEach((edge) => {
+    getStepEdges(step.transitions?.on_pass).forEach((edge) => {
       if (!edge) return;
       if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
         const group = edge.parallel.filter((id) => stepMap.has(id));
@@ -343,7 +227,7 @@ export function buildFlowLayout(
       }
       if (edge.goto && TERMINAL_STATES.has(edge.goto)) usedTerminals.add(edge.goto);
     });
-    getStepEdges<FailEdge>(step.transitions?.on_fail).forEach((edge) => {
+    getStepEdges(step.transitions?.on_fail).forEach((edge) => {
       if (!edge) return;
       if (edge.goto && TERMINAL_STATES.has(edge.goto)) usedTerminals.add(edge.goto);
       if (edge.onExhausted?.goto && TERMINAL_STATES.has(edge.onExhausted.goto)) {
@@ -354,39 +238,44 @@ export function buildFlowLayout(
 
   const { rankByStep, trackByStep, getBypassSkippedIds } = computeWorkflowStepRanks(validSteps);
   const maxRank = Math.max(0, ...Array.from(rankByStep.values()));
-  const stepLayers: string[][] = [];
+  const stepLayers = [];
   for (let r = 0; r <= maxRank; r += 1) {
     const ids = validSteps
       .filter((s) => (rankByStep.get(s.id) ?? 0) === r)
       .map((s) => s.id)
       .sort((a, b) => {
-        const ta = trackByStep.has(a) ? trackByStep.get(a)! : 999;
-        const tb = trackByStep.has(b) ? trackByStep.get(b)! : 999;
+        const ta = trackByStep.has(a) ? trackByStep.get(a) : 999;
+        const tb = trackByStep.has(b) ? trackByStep.get(b) : 999;
         if (ta !== tb) return ta - tb;
         return (stepIdxMap.get(a) ?? 0) - (stepIdxMap.get(b) ?? 0);
       });
     if (ids.length > 0) stepLayers.push(ids);
   }
 
-  const layers: InternalLayer[] = [{ kind: "start", ids: ["__START__"] }];
+  const layers = [{ kind: "start", ids: ["__START__"] }];
   stepLayers.forEach((ids) => layers.push({ kind: "steps", ids }));
   if (usedTerminals.has("END")) layers.push({ kind: "end", ids: ["__END__"] });
 
-  const layerIndexByNode = new Map<string, number>();
+  const layerIndexByNode = new Map();
   layers.forEach((layer, lIdx) => layer.ids.forEach((id) => layerIndexByNode.set(id, lIdx)));
 
-  const forwardDirect: ForwardDirectEdge[] = [];
-  const bypassEdges: BypassEdge[] = [];
-  const retryLoops: RetryLoopEdge[] = [];
-  const sideTerminalEdges: SideTerminalEdge[] = [];
+  const forwardDirect = [];
+  const bypassEdges = [];
+  const retryLoops = [];
+  const sideTerminalEdges = [];
 
   validSteps.forEach((step) => {
     const srcLayer = layerIndexByNode.get(step.id) ?? 0;
-    getStepEdges<PassEdge>(step.transitions?.on_pass).forEach((edge) => {
+    getStepEdges(step.transitions?.on_pass).forEach((edge) => {
       if (!edge || (Array.isArray(edge.parallel) && edge.parallel.length >= 2) || !edge.goto) return;
       const targetId = edge.goto === "END" ? "__END__" : edge.goto;
       if (edge.goto === "HUMAN_ESCALATION" || edge.goto === "ABORT") {
-        sideTerminalEdges.push({ srcId: step.id, termId: edge.goto, kind: "pass", label: "Pass" });
+        sideTerminalEdges.push({
+          srcId: step.id,
+          termId: edge.goto,
+          kind: "pass",
+          label: isYamlMode ? "on_pass" : "Pass",
+        });
         return;
       }
       const dstLayer = layerIndexByNode.get(targetId);
@@ -394,11 +283,13 @@ export function buildFlowLayout(
       if (dstLayer > srcLayer) {
         const skippedIds = targetId !== "__END__" ? getBypassSkippedIds(step.id, targetId) : [];
         if (skippedIds.length > 0) {
-          const skipNames = skippedIds.map((sid) => stepNameMap.get(sid) || sid).join(" & ");
+          const skipNames = skippedIds.map((sid) => (isYamlMode ? sid : stepNameMap.get(sid) || sid)).join(" & ");
           bypassEdges.push({
             srcId: step.id,
             dstId: targetId,
-            label: edge.when ? `Pass · ${edge.when}` : `Pass (skip ${skipNames})`,
+            label: edge.when
+              ? `${isYamlMode ? "on_pass" : "Pass"} · ${edge.when}`
+              : `${isYamlMode ? "on_pass" : "Pass"} (skip ${skipNames})`,
           });
         } else {
           forwardDirect.push({ srcId: step.id, dstId: targetId, edge });
@@ -408,15 +299,20 @@ export function buildFlowLayout(
           srcId: step.id,
           dstId: targetId,
           span: Math.abs(srcLayer - dstLayer),
-          label: edge.when ? `Pass · ${edge.when}` : "Pass",
+          label: edge.when ? `${isYamlMode ? "on_pass" : "Pass"} · ${edge.when}` : isYamlMode ? "on_pass" : "Pass",
         });
       }
     });
 
-    getStepEdges<FailEdge>(step.transitions?.on_fail).forEach((edge) => {
+    getStepEdges(step.transitions?.on_fail).forEach((edge) => {
       if (!edge || !edge.goto) return;
       if (edge.goto === "HUMAN_ESCALATION" || edge.goto === "ABORT") {
-        sideTerminalEdges.push({ srcId: step.id, termId: edge.goto, kind: "fail", label: "Fail" });
+        sideTerminalEdges.push({
+          srcId: step.id,
+          termId: edge.goto,
+          kind: "fail",
+          label: isYamlMode ? "on_fail" : "Fail",
+        });
       } else if (stepMap.has(edge.goto)) {
         const dstLayer = layerIndexByNode.get(edge.goto) ?? 0;
         retryLoops.push({
@@ -434,9 +330,9 @@ export function buildFlowLayout(
   );
 
   const maxTrackCount = trackByStep.size > 0 ? Math.max(...Array.from(trackByStep.values())) + 1 : 1;
-  const getNodeSide = (nodeId: string): "near" | "far" | "center" => {
+  const getNodeSide = (nodeId) => {
     if (maxTrackCount >= 2 && trackByStep.has(nodeId)) {
-      const t = trackByStep.get(nodeId)!;
+      const t = trackByStep.get(nodeId);
       const mid = (maxTrackCount - 1) / 2;
       return t < mid ? "near" : t > mid ? "far" : "center";
     }
@@ -448,8 +344,8 @@ export function buildFlowLayout(
     return j < mid ? "near" : j > mid ? "far" : "center";
   };
 
-  const nearSideKey: FlowSide = isLR ? "top" : "left";
-  const farSideKey: FlowSide = isLR ? "bottom" : "right";
+  const nearSideKey = isLR ? "top" : "left";
+  const farSideKey = isLR ? "bottom" : "right";
 
   bypassEdges.forEach((b) => {
     const s = getNodeSide(b.srcId);
@@ -466,9 +362,6 @@ export function buildFlowLayout(
     se.side = !isLR ? (s === "near" ? "left" : "right") : s === "near" ? "top" : "bottom";
   });
 
-  // Geometric metrics matching Web Studio and Herdr Canvas
-  const CARD_W = 264;
-  const CARD_H = 152;
   const PILL_W = 168;
   const PILL_H = 38;
   const SIBLING_GAP = 44;
@@ -485,7 +378,7 @@ export function buildFlowLayout(
   const nearBypasses = bypassEdges.filter((b) => b.side === nearSideKey);
   const farBypasses = bypassEdges.filter((b) => b.side === farSideKey);
 
-  const termKinds: Array<"HUMAN_ESCALATION" | "ABORT"> = ["HUMAN_ESCALATION", "ABORT"];
+  const termKinds = ["HUMAN_ESCALATION", "ABORT"];
   const nearSideTerminals = termKinds.filter((t) =>
     sideTerminalEdges.some((e) => e.termId === t && e.side === nearSideKey),
   );
@@ -503,10 +396,9 @@ export function buildFlowLayout(
 
   const CENTER = nearTermSpace + nearLaneSpace + mainBreadth / 2 + 24;
 
-  // Absorb conditional branches targeting a parallel fork's siblings onto the fork drops
-  const forkCondByPair = new Map<string, PassEdge>();
-  const forkPairSet = new Set<string>();
-  const layersWithCondFork = new Set<number>();
+  const forkCondByPair = new Map();
+  const forkPairSet = new Set();
+  const layersWithCondFork = new Set();
   parallelForks.forEach(({ srcId, targets }) => targets.forEach((tId) => forkPairSet.add(`${srcId}->${tId}`)));
   for (let i = forwardDirect.length - 1; i >= 0; i -= 1) {
     const it = forwardDirect[i];
@@ -519,7 +411,7 @@ export function buildFlowLayout(
     }
   }
 
-  const nodes = new Map<string, InternalNode>();
+  const nodes = new Map();
   let cursor = 36;
   layers.forEach((layer, lIdx) => {
     const isPill = layer.kind === "start" || layer.kind === "end";
@@ -534,7 +426,7 @@ export function buildFlowLayout(
     const startPerp = CENTER - totalSpan / 2;
 
     layer.ids.forEach((id, j) => {
-      const slotIdx = useTracks ? trackByStep.get(id)! : j;
+      const slotIdx = useTracks ? trackByStep.get(id) : j;
       if (!isLR) {
         const cx = startPerp + slotIdx * (w + SIBLING_GAP) + w / 2;
         const cy = cursor + h / 2;
@@ -551,8 +443,7 @@ export function buildFlowLayout(
 
   const mainAxisEnd = cursor - LAYER_GAP + 44;
 
-  // Side terminal pill positions
-  const placeSideTerms = (termList: Array<"HUMAN_ESCALATION" | "ABORT">, sideKey: FlowSide) => {
+  const placeSideTerms = (termList, sideKey) => {
     termList.forEach((tid, tIdx) => {
       const srcYs = sideTerminalEdges
         .filter((e) => e.termId === tid && e.side === sideKey)
@@ -603,7 +494,7 @@ export function buildFlowLayout(
     ? Math.ceil(CENTER + mainBreadth / 2 + farLaneSpace + farTermSpace + 44)
     : Math.ceil(mainAxisEnd);
 
-  const primitives: FlowPrimitives = {
+  const primitives = {
     hLines: [],
     vLines: [],
     uLoops: [],
@@ -613,19 +504,19 @@ export function buildFlowLayout(
     pills: [],
   };
 
-  const addH = (x1: number, x2: number, y: number, tone: FlowTone, dashed = true) => {
+  const addH = (x1, x2, y, tone, dashed = true) => {
     const x = Math.round(Math.min(x1, x2));
     const w = Math.max(2, Math.round(Math.abs(x2 - x1)));
     primitives.hLines.push({ x, y: Math.round(y), w, tone, dashed });
   };
 
-  const addV = (x: number, y1: number, y2: number, tone: FlowTone, dashed = true) => {
+  const addV = (x, y1, y2, tone, dashed = true) => {
     const y = Math.round(Math.min(y1, y2));
     const h = Math.max(2, Math.round(Math.abs(y2 - y1)));
     primitives.vLines.push({ x: Math.round(x), y, h, tone, dashed });
   };
 
-  const addULoop = (x: number, y: number, w: number, h: number, side: FlowSide, tone: FlowTone) => {
+  const addULoop = (x, y, w, h, side, tone) => {
     primitives.uLoops.push({
       x: Math.round(x),
       y: Math.round(y),
@@ -636,7 +527,7 @@ export function buildFlowLayout(
     });
   };
 
-  const placedBadges: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  const placedBadges = [];
   const nodeRects = Array.from(nodes.values()).map((n) => ({
     x1: n.x - 2,
     y1: n.y - 2,
@@ -644,13 +535,7 @@ export function buildFlowLayout(
     y2: n.y + n.h + 2,
   }));
 
-  const addBadge = (
-    cx: number,
-    cy: number,
-    text: string,
-    tone: FlowTone,
-    nudgeAxis: "x" | "y" = "y",
-  ) => {
+  const addBadge = (cx, cy, text, tone, nudgeAxis = "y") => {
     const clean = String(text || "").trim();
     if (!clean) return;
     const display = clean.length > 34 ? `${clean.slice(0, 32)}…` : clean;
@@ -658,7 +543,7 @@ export function buildFlowLayout(
     const bh = 21;
     let bx = cx;
     let by = cy;
-    const overlaps = (x: number, y: number) =>
+    const overlaps = (x, y) =>
       placedBadges.some(
         (b) =>
           x - approxW / 2 - 4 < b.x2 &&
@@ -713,11 +598,11 @@ export function buildFlowLayout(
     });
   };
 
-  const addPortBadge = (cx: number, cy: number, glyph = "T") => {
+  const addPortBadge = (cx, cy, glyph = "T") => {
     primitives.ports.push({ cx: Math.round(cx), cy: Math.round(cy), glyph });
   };
 
-  const addArrowHead = (x: number, y: number, dir: FlowArrowDir, tone: FlowTone) => {
+  const addArrowHead = (x, y, dir, tone) => {
     primitives.arrows.push({ x: Math.round(x), y: Math.round(y), dir, tone });
   };
 
@@ -742,9 +627,7 @@ export function buildFlowLayout(
   // 2. Parallel Fork edges
   parallelForks.forEach(({ srcId, targets }) => {
     const src = nodes.get(srcId);
-    const dstNodes = targets
-      .map((id) => nodes.get(id))
-      .filter((n): n is InternalNode => Boolean(n));
+    const dstNodes = targets.map((id) => nodes.get(id)).filter(Boolean);
     if (!src || dstNodes.length === 0) return;
     const hasCond = targets.some((tId) => forkCondByPair.has(`${srcId}->${tId}`));
     if (!isLR) {
@@ -788,20 +671,14 @@ export function buildFlowLayout(
         addArrowHead(dn.x - 1, dn.cy, "right", "pass");
         const condEdge = forkCondByPair.get(`${srcId}->${dn.id}`);
         if (condEdge?.when) {
-          addBadge(
-            midX + (dn.x - midX) * 0.5,
-            dn.cy - 14,
-            `or: ${condEdge.when}`,
-            "skip",
-            "x",
-          );
+          addBadge(midX + (dn.x - midX) * 0.5, dn.cy - 14, `or: ${condEdge.when}`, "skip", "x");
         }
       });
     }
   });
 
   // 3. Direct forward pass edges (1-to-1 OR Join bus)
-  const incomingDirectByDst = new Map<string, ForwardDirectEdge[]>();
+  const incomingDirectByDst = new Map();
   forwardDirect.forEach((item) => {
     const existing = incomingDirectByDst.get(item.dstId);
     if (existing) existing.push(item);
@@ -851,9 +728,7 @@ export function buildFlowLayout(
         }
       }
     } else {
-      const srcNodes = items
-        .map((it) => nodes.get(it.srcId))
-        .filter((n): n is InternalNode => Boolean(n));
+      const srcNodes = items.map((it) => nodes.get(it.srcId)).filter(Boolean);
       if (srcNodes.length === 0) return;
       const dstStep = stepMap.get(dstId);
       const joinTxt = dstStep?.trigger?.join === "any" ? "Join (any)" : "Join (all)";
@@ -863,9 +738,7 @@ export function buildFlowLayout(
         const midY = y1 + (y2 - y1) * 0.42;
         const minX = Math.min(...srcNodes.map((n) => n.cx));
         const maxX = Math.max(...srcNodes.map((n) => n.cx));
-        srcNodes.forEach((sn) => {
-          addV(sn.cx, sn.y + sn.h, midY, "pass", true);
-        });
+        srcNodes.forEach((sn) => addV(sn.cx, sn.y + sn.h, midY, "pass", true));
         addH(minX, maxX, midY, "pass", true);
         addV(dst.cx, midY, y2, "pass", true);
         addArrowHead(dst.cx, dst.y - 1, "down", "pass");
@@ -876,9 +749,7 @@ export function buildFlowLayout(
         const midX = x1 + (x2 - x1) * 0.42;
         const minY = Math.min(...srcNodes.map((n) => n.cy));
         const maxY = Math.max(...srcNodes.map((n) => n.cy));
-        srcNodes.forEach((sn) => {
-          addH(sn.x + sn.w, midX, sn.cy, "pass", true);
-        });
+        srcNodes.forEach((sn) => addH(sn.x + sn.w, midX, sn.cy, "pass", true));
         addV(midX, minY, maxY, "pass", true);
         addH(midX, x2, dst.cy, "pass", true);
         addArrowHead(dst.x - 1, dst.cy, "right", "pass");
@@ -887,16 +758,7 @@ export function buildFlowLayout(
     }
   });
 
-  // Helper to emit clean U-loop + optional arm extension for outer-lane Retry/Bypass arrows
-  const emitSideLoop = (
-    side: FlowSide,
-    laneCoord: number,
-    p1Edge: number,
-    p1Main: number,
-    p2Edge: number,
-    p2Main: number,
-    tone: FlowTone,
-  ) => {
+  const emitSideLoop = (side, laneCoord, p1Edge, p1Main, p2Edge, p2Main, tone) => {
     if (side === "left") {
       const innerX = Math.min(p1Edge, p2Edge);
       addULoop(laneCoord, Math.min(p1Main, p2Main), innerX - laneCoord, Math.abs(p2Main - p1Main), "left", tone);
@@ -920,7 +782,7 @@ export function buildFlowLayout(
     }
   };
 
-  // 4. Bypass / Skip edges (sky-blue dashed outer lanes — zero card crossing)
+  // 4. Bypass / Skip edges
   let nearLaneIdx = 0;
   let farLaneIdx = 0;
   bypassEdges.forEach((b) => {
@@ -956,7 +818,7 @@ export function buildFlowLayout(
     }
   });
 
-  // 5. Retry Loop edges (crimson dashed outer lanes — zero card crossing)
+  // 5. Retry Loop edges
   retryLoops.forEach((loop) => {
     const src = nodes.get(loop.srcId);
     const dst = nodes.get(loop.dstId);
@@ -1005,7 +867,7 @@ export function buildFlowLayout(
     const dst = nodes.get(`__TERM_${se.side}_${se.termId}__`);
     if (!src || !dst) return;
     const isAbort = se.termId === "ABORT";
-    const tone: FlowTone = isAbort ? "fail" : "warn";
+    const tone = isAbort ? "fail" : "warn";
     const isNear = se.side === nearSideKey;
     if (!isLR) {
       const sx = isNear ? src.x : src.x + src.w;
@@ -1030,8 +892,9 @@ export function buildFlowLayout(
   nodes.forEach((n) => {
     if (n.kind === "start") {
       const trig = validSteps[0]?.trigger?.type || "manual";
-      const txt =
-        trig === "webhook"
+      const txt = isYamlMode
+        ? `trigger: ${trig}`
+        : trig === "webhook"
           ? "Webhook trigger"
           : trig === "schedule"
             ? "Scheduled trigger"
@@ -1051,13 +914,17 @@ export function buildFlowLayout(
         y: Math.round(n.y),
         w: Math.round(n.w),
         h: Math.round(n.h),
-        text: "Complete Workflow",
+        text: isYamlMode ? "END" : "Complete Workflow",
         kind: "end",
         tone: "pass",
       });
     } else if (n.kind === "side_term") {
       const isAbort = n.termId === "ABORT";
-      const label = isAbort ? "Abort Workflow" : "Escalate to Human";
+      const label = isYamlMode
+        ? n.termId
+        : isAbort
+          ? "Abort Workflow"
+          : "Escalate to Human";
       primitives.pills.push({
         x: Math.round(n.x),
         y: Math.round(n.y),
@@ -1070,7 +937,7 @@ export function buildFlowLayout(
     }
   });
 
-  const stepNodes: FlowStepNode[] = [];
+  const stepNodes = [];
   nodes.forEach((n) => {
     if (n.kind === "steps") {
       stepNodes.push({

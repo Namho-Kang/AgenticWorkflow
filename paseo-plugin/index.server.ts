@@ -31,10 +31,12 @@ import {
   scanWorkspaceLists,
 } from "./server/runner";
 import {
-  getStepChatCommand,
-  getWorkflowVariables,
-  normalizeVariableOptions,
+  generateInstallPlan,
+  mergeMarkedSection,
+  normalizeRuntimeId,
+  type InstallRuntimeProfile,
 } from "./shared/builder-core";
+import { RUNTIME_PROFILES } from "./shared/spec-meta";
 import {
   discoverTriggers,
   discoverWorkflows,
@@ -320,94 +322,28 @@ export default function contribute(server: PluginServerContext) {
       if (base === ".agenticWorkflows" || base === "local-workflows") {
         targetDir = path.dirname(targetDir);
       }
-      const rawRt = String(input.runtimeId || "claude-code").toLowerCase();
-      const runtimeId = rawRt.includes("kiro")
-        ? "kiro"
-        : rawRt.includes("codex")
-          ? "codex"
-          : rawRt.includes("opencode")
-            ? "opencode"
-            : rawRt.includes("gemini") || rawRt.includes("antigravity") || rawRt === "agy"
-              ? "antigravity"
-              : rawRt.includes("hermes")
-                ? "hermes"
-                : "claude-code";
+      const runtimeId = normalizeRuntimeId(input.runtimeId);
+      const profiles = RUNTIME_PROFILES as unknown as Record<string, InstallRuntimeProfile>;
+      const profile = profiles[runtimeId] || profiles["claude-code"];
 
       const doc = input.doc;
       const yamlText = (input.yaml && input.yaml.trim() ? input.yaml : stringifyYaml(doc)).trimEnd() + "\n";
-      const wfId = String(doc.metadata?.id || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
-      const wfName = doc.metadata?.name || wfId;
-      const workflowRel = `.agenticWorkflows/${wfId}.yaml`;
-      const wfVars = getWorkflowVariables(doc);
-      const wfVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
-      const varSummary = wfVars
-        .map((v) => `\`{${v}}\`${wfVarOpts[v]?.length ? ` (options: ${wfVarOpts[v].join(", ")})` : ""}`)
-        .join(", ");
+      const plan = generateInstallPlan(doc, yamlText, profile, { runtimes: profiles });
 
       const filesWritten: string[] = [];
-      const writeTargetFile = (relPath: string, content: string) => {
-        const dest = path.join(targetDir, relPath);
+      for (const file of plan.files) {
+        const dest = path.join(targetDir, file.path);
+        const content =
+          file.mode === "merge-section" && file.markerId
+            ? mergeMarkedSection(
+                fs.existsSync(dest) ? fs.readFileSync(dest, "utf8") : "",
+                file.markerId,
+                file.content,
+              )
+            : file.content;
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, content, "utf8");
-        filesWritten.push(relPath);
-      };
-
-      // 1. Source-of-truth workflow YAML
-      writeTargetFile(workflowRel, yamlText);
-
-      // 2. Full workflow command (except hermes which uses SKILL.md)
-      const fullCmd = getStepChatCommand(wfId, "", runtimeId);
-      if (runtimeId !== "hermes") {
-        const fullMd = [
-          "---",
-          `description: ${JSON.stringify(`Run the full "${wfName}" AgenticWorkflow (${workflowRel}).`)}`,
-          "---",
-          "",
-          `# Run Workflow: ${wfName} (\`${wfId}\`)`,
-          "",
-          `Read \`${workflowRel}\` in full and execute it strictly using the \`agenticworkflow-runner\` rules.`,
-          "",
-          "- If `$ARGUMENTS` contains `step=<id>` (or a single step ID), run ONLY that step and stop.",
-          "- If `$ARGUMENTS` contains `from=<id>`, start from step `<id>` and continue to `END`.",
-          "- Parse any `key=value` variable pairs from `$ARGUMENTS`.",
-          ...(wfVars.length > 0 ? [`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`] : []),
-          "",
-          "## Steps",
-          ...doc.steps.map((s) => {
-            const c = getStepChatCommand(wfId, s.id, runtimeId);
-            return `- \`${s.id}\` (${s.name || s.id}) — single-step command: \`${c.command}\``;
-          }),
-          "",
-        ].join("\n");
-        writeTargetFile(fullCmd.filePath, fullMd);
-      }
-
-      // 3. Per-step single-step chat command files
-      for (const s of doc.steps) {
-        const c = getStepChatCommand(wfId, s.id, runtimeId);
-        const stepMd = [
-          "---",
-          `description: ${JSON.stringify(`Run ONLY step "${s.name || s.id}" (${s.id}) from ${wfName} (${wfId}).`)}`,
-          "---",
-          "",
-          `# Run Single Step: ${s.name || s.id} (\`${s.id}\`)`,
-          "",
-          `Execute **ONLY** step \`${s.id}\` from \`${workflowRel}\` (workflow: **${wfName}**).`,
-          "",
-          "## Single-Step Rules",
-          `1. Load \`${workflowRel}\` and locate step \`${s.id}\`.`,
-          "2. If the user passed arguments (`$ARGUMENTS`), parse any `key=value` variable overrides from them.",
-          wfVars.length > 0
-            ? `3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`
-            : "3. No dynamic workspace variables are required for this workflow.",
-          ...(s.assignee ? [`4. Step assignee: \`${s.assignee}\`.`] : []),
-          "5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.",
-          "6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
-          "7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.",
-          "",
-          ...(s.instructions ? ["## Instructions", "", s.instructions, ""] : []),
-        ].join("\n");
-        writeTargetFile(c.filePath, stepMd);
+        filesWritten.push(file.path);
       }
 
       return { ok: true, runtimeId, targetDir, filesWritten };

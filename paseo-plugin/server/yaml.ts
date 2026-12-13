@@ -36,6 +36,7 @@ import {
   stringifyYaml as coreStringifyYaml,
   validateWorkflowDoc as coreValidateWorkflowDoc,
 } from "../shared/yaml-core.js";
+import { createCheckpointPayload, normalizeCheckpoint } from "../shared/live-engine.js";
 
 let cachedDefaultSpecVersion: string | null = null;
 
@@ -346,6 +347,7 @@ export function saveWorkflowAtomic(params: {
 // ---------------------------------------------------------------------------
 
 export interface RunCheckpoint {
+  version?: number;
   runId: string;
   workflowId: string;
   filePath: string | null;
@@ -358,7 +360,7 @@ export interface RunCheckpoint {
   stepEscalation: Record<string, StepEscalationInfo>;
   completedSteps: string[];
   stepRunCounts: Record<string, number>;
-  edgeRetryCounts: Record<string, number>;
+  retryCounts: Record<string, number>;
   currentStepId: string | null;
   updatedAt: string;
 }
@@ -371,27 +373,26 @@ export function loadCheckpoint(cwd: string): RunCheckpoint | null {
   try {
     const file = getCheckpointPath(cwd);
     if (!fs.existsSync(file)) return null;
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<RunCheckpoint>;
-    if (!raw || typeof raw !== "object" || !raw.runId || !raw.workflowId) return null;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    const norm = normalizeCheckpoint(raw);
+    if (!norm || !norm.runId || !norm.workflowId) return null;
     return {
-      runId: String(raw.runId),
-      workflowId: String(raw.workflowId),
-      filePath: typeof raw.filePath === "string" ? raw.filePath : null,
-      mode: raw.mode === "live" ? "live" : "dry-run",
-      status: raw.status || "failed",
-      selectedProvider: typeof raw.selectedProvider === "string" ? raw.selectedProvider : null,
-      varValues: raw.varValues && typeof raw.varValues === "object" ? raw.varValues : {},
-      stepStatus: raw.stepStatus && typeof raw.stepStatus === "object" ? raw.stepStatus : {},
-      stepAgents: raw.stepAgents && typeof raw.stepAgents === "object" ? raw.stepAgents : {},
-      stepEscalation:
-        raw.stepEscalation && typeof raw.stepEscalation === "object" ? raw.stepEscalation : {},
-      completedSteps: Array.isArray(raw.completedSteps) ? raw.completedSteps : [],
-      stepRunCounts:
-        raw.stepRunCounts && typeof raw.stepRunCounts === "object" ? raw.stepRunCounts : {},
-      edgeRetryCounts:
-        raw.edgeRetryCounts && typeof raw.edgeRetryCounts === "object" ? raw.edgeRetryCounts : {},
-      currentStepId: typeof raw.currentStepId === "string" ? raw.currentStepId : null,
-      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+      version: norm.version,
+      runId: norm.runId,
+      workflowId: norm.workflowId,
+      filePath: norm.filePath,
+      mode: norm.mode,
+      status: norm.status as RunLifecycleStatus,
+      selectedProvider: norm.selectedProvider,
+      varValues: norm.varValues,
+      stepStatus: norm.stepStatus as Record<string, StepStatus>,
+      stepAgents: norm.stepAgents as Record<string, StepTerminalRef>,
+      stepEscalation: norm.stepEscalation as Record<string, StepEscalationInfo>,
+      completedSteps: norm.completedSteps,
+      stepRunCounts: norm.stepRunCounts,
+      retryCounts: norm.retryCounts,
+      currentStepId: norm.currentStepId,
+      updatedAt: norm.updatedAt,
     };
   } catch {
     return null;
@@ -413,7 +414,8 @@ export function loadResumableRun(cwd: string): ResumableRun | null {
 export function saveCheckpoint(cwd: string, checkpoint: RunCheckpoint): void {
   try {
     const file = getCheckpointPath(cwd);
-    writeFileAtomic(file, `${JSON.stringify(checkpoint, null, 2)}\n`);
+    const canonical = createCheckpointPayload(checkpoint as unknown as Record<string, unknown>);
+    writeFileAtomic(file, `${JSON.stringify(canonical, null, 2)}\n`);
   } catch {
     // non-fatal checkpoint write failure
   }

@@ -14,12 +14,13 @@
 const DEFAULT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_SNIPPET_CHARS = 2000;
 const TERMINAL_STATES = new Set(["END", "ABORT", "HUMAN_ESCALATION"]);
+export const LIVE_TERMINAL_STATES = TERMINAL_STATES;
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-function stripExtension(name) {
+export function stripExtension(name) {
   if (!name || typeof name !== "string") return "";
   const base = getBaseName(name);
   const dot = base.lastIndexOf(".");
@@ -49,7 +50,7 @@ function truncateSnippet(text, maxChars = MAX_SNIPPET_CHARS) {
   return `${trimmed.slice(0, maxChars)}\n... (truncated)`;
 }
 
-function stripAnsi(text) {
+export function stripAnsi(text) {
   if (typeof text !== "string") return "";
   // Strip CSI and OSC escape sequences from terminal buffers
   return text
@@ -126,7 +127,7 @@ function lookupStemInContainer(container, stem) {
   return { found: false, value: undefined };
 }
 
-function resolveDottedSegments(root, segments) {
+export function resolveDottedSegments(root, segments) {
   let cur = root;
   let i = 0;
   while (i < segments.length) {
@@ -530,6 +531,23 @@ export function buildStepPrompt(
 
     const mergedInjected = [];
     const seenSlots = new Set();
+    const renderInjectedContext = (list) => {
+      lines.push("Injected Context:");
+      for (const f of list) {
+        if (!f) continue;
+        const header = f.path ? `- ${f.slot} (${f.path})` : `- ${f.slot}`;
+        lines.push(header);
+        if (f.snippet) {
+          lines.push(
+            String(f.snippet)
+              .split(/\r?\n/)
+              .map((l) => `  ${l}`)
+              .join("\n")
+          );
+        }
+      }
+      lines.push("");
+    };
     const allInjected = [
       ...(Array.isArray(retryContext.injectedFiles) ? retryContext.injectedFiles : []),
       ...(Array.isArray(injectedFiles) ? injectedFiles : []),
@@ -543,20 +561,8 @@ export function buildStepPrompt(
     }
 
     if (mergedInjected.length > 0) {
-      lines.push("Injected Context:");
-      for (const f of mergedInjected) {
-        const header = f.path ? `- ${f.slot} (${f.path})` : `- ${f.slot}`;
-        lines.push(header);
-        if (f.snippet) {
-          const indented = String(f.snippet)
-            .split(/\r?\n/)
-            .map((l) => `  ${l}`)
-            .join("\n");
-          lines.push(indented);
-        }
-      }
+      renderInjectedContext(mergedInjected);
     }
-    lines.push("");
   } else if (Array.isArray(injectedFiles) && injectedFiles.length > 0) {
     lines.push("Injected Context:");
     for (const f of injectedFiles) {
@@ -2057,91 +2063,219 @@ export async function checkStepArtifacts(step, cwd = ".", varValues = {}, readFi
 // ---------------------------------------------------------------------------
 // Bonus pure-JS helper: 5-field cron matcher (usable by Canvas & daemon)
 // ---------------------------------------------------------------------------
+// 5-field Vixie cron matcher (with shorthands, names, wrap, OR semantics & TZ)
+// ---------------------------------------------------------------------------
 
-function matchCronField(field, value, min, max, isDow = false) {
-  const parts = String(field).trim().split(",");
-  for (const rawPart of parts) {
-    const part = rawPart.trim();
-    if (!part) continue;
-    const [rangePart, stepPart] = part.split("/");
-    const step = stepPart !== undefined ? Number(stepPart) : 1;
-    if (!Number.isInteger(step) || step <= 0) return false;
+const CRON_SHORTHANDS = {
+  "@yearly": "0 0 1 1 *",
+  "@annually": "0 0 1 1 *",
+  "@monthly": "0 0 1 * *",
+  "@weekly": "0 0 * * 0",
+  "@daily": "0 0 * * *",
+  "@midnight": "0 0 * * *",
+  "@hourly": "0 * * * *",
+};
 
-    let start = min;
-    let end = max;
-    if (rangePart !== "*") {
-      if (rangePart.includes("-")) {
-        const [a, b] = rangePart.split("-").map(Number);
-        if (!Number.isInteger(a) || !Number.isInteger(b)) return false;
-        start = a;
-        end = b;
-      } else {
-        const n = Number(rangePart);
-        if (!Number.isInteger(n)) return false;
-        start = n;
-        end = stepPart !== undefined ? max : n;
+const CRON_MONTH_NAMES = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+const CRON_DOW_NAMES = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+const CRON_WEEKDAY_SHORT = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function parseCronTokenValue(raw, { min, max, aliases = null, isDow = false }) {
+  const cleaned = String(raw || "").trim().toLowerCase();
+  if (!cleaned) return null;
+  if (aliases && Object.prototype.hasOwnProperty.call(aliases, cleaned)) {
+    return aliases[cleaned];
+  }
+  if (!/^\d+$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  if (!Number.isInteger(num)) return null;
+  const upper = isDow ? 7 : max;
+  if (num < min || num > upper) return null;
+  return num;
+}
+
+function parseCronField(fieldExpr, opts) {
+  const { min, max, isDow = false } = opts;
+  const trimmed = String(fieldExpr || "").trim();
+  if (!trimmed) return null;
+
+  const isWildcard = trimmed === "*";
+  const values = new Set();
+
+  const segments = trimmed.split(",");
+  for (const segRaw of segments) {
+    const seg = segRaw.trim();
+    if (!seg) return null;
+
+    const slashParts = seg.split("/");
+    if (slashParts.length > 2) return null;
+
+    const rangePart = slashParts[0];
+    let step = 1;
+    if (slashParts.length === 2) {
+      if (!/^\d+$/.test(slashParts[1])) return null;
+      step = Number(slashParts[1]);
+      if (!Number.isInteger(step) || step <= 0) return null;
+    }
+
+    let start;
+    let end;
+    if (rangePart === "*") {
+      start = min;
+      end = isDow ? 6 : max;
+    } else if (rangePart.includes("-")) {
+      const dashParts = rangePart.split("-");
+      if (dashParts.length !== 2) return null;
+      start = parseCronTokenValue(dashParts[0], opts);
+      end = parseCronTokenValue(dashParts[1], opts);
+      if (start === null || end === null) return null;
+      if (start > end) {
+        if (isDow && end === 0) {
+          end = 7;
+        } else {
+          return null;
+        }
       }
+    } else {
+      const single = parseCronTokenValue(rangePart, opts);
+      if (single === null) return null;
+      start = single;
+      end = slashParts.length === 2 ? (isDow ? 7 : max) : single;
     }
 
     for (let v = start; v <= end; v += step) {
       const normalized = isDow && v === 7 ? 0 : v;
-      if (normalized === value) return true;
+      if (normalized >= min && normalized <= max) {
+        values.add(normalized);
+      }
     }
   }
-  return false;
+
+  return values.size > 0 ? { values, isWildcard } : null;
+}
+
+function extractDatePartsInTimezone(date, timezone = null) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return null;
+
+  const options = {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    weekday: "short",
+    hourCycle: "h23",
+  };
+  if (timezone) {
+    options.timeZone = timezone;
+  }
+
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-US", options).formatToParts(d);
+  } catch {
+    return null;
+  }
+
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+
+  const year = Number(map.year);
+  const month = Number(map.month);
+  const day = Number(map.day);
+  const hour = Number(map.hour) % 24;
+  const minute = Number(map.minute);
+  const dow = CRON_WEEKDAY_SHORT[map.weekday];
+
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    !Number.isInteger(hour) ||
+    !Number.isInteger(minute) ||
+    dow === undefined
+  ) {
+    return null;
+  }
+
+  return { year, month, day, hour, minute, dow };
+}
+
+export function formatMinuteBucket(date = new Date(), timezone = null) {
+  const p = extractDatePartsInTimezone(date, timezone || null);
+  if (!p) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}`;
 }
 
 /**
- * Pure-JS 5-field cron matcher (`min hour dom mon dow`) with optional IANA timezone.
+ * Pure-JS Vixie 5-field cron matcher (`min hour dom mon dow`) + shorthands with optional IANA timezone.
  */
 export function matchesCron(cronExpr, date = new Date(), timezone = null) {
   if (typeof cronExpr !== "string") return false;
-  const fields = cronExpr.trim().split(/\s+/);
+  const raw = cronExpr.trim();
+  if (!raw) return false;
+
+  const expanded = CRON_SHORTHANDS[raw.toLowerCase()] || raw;
+  const fields = expanded.split(/\s+/);
   if (fields.length !== 5) return false;
 
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return false;
+  const minSpec = parseCronField(fields[0], { min: 0, max: 59 });
+  const hourSpec = parseCronField(fields[1], { min: 0, max: 23 });
+  const domSpec = parseCronField(fields[2], { min: 1, max: 31 });
+  const monSpec = parseCronField(fields[3], { min: 1, max: 12, aliases: CRON_MONTH_NAMES });
+  const dowSpec = parseCronField(fields[4], { min: 0, max: 6, aliases: CRON_DOW_NAMES, isDow: true });
 
-  let minute = d.getMinutes();
-  let hour = d.getHours();
-  let dom = d.getDate();
-  let month = d.getMonth() + 1;
-  let dow = d.getDay();
+  if (!minSpec || !hourSpec || !domSpec || !monSpec || !dowSpec) return false;
 
-  if (timezone) {
-    try {
-      const fmt = new Intl.DateTimeFormat("en-US", {
-        timeZone: timezone,
-        hour12: false,
-        year: "numeric",
-        month: "numeric",
-        day: "numeric",
-        hour: "numeric",
-        minute: "numeric",
-        weekday: "short",
-      });
-      const map = {};
-      for (const p of fmt.formatToParts(d)) {
-        map[p.type] = p.value;
-      }
-      minute = Number(map.minute);
-      hour = Number(map.hour) % 24;
-      dom = Number(map.day);
-      month = Number(map.month);
-      const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-      dow = dowMap[map.weekday] ?? dow;
-    } catch (_) {
-      return false;
-    }
+  const parts = extractDatePartsInTimezone(date, timezone || null);
+  if (!parts) return false;
+
+  if (!minSpec.values.has(parts.minute)) return false;
+  if (!hourSpec.values.has(parts.hour)) return false;
+  if (!monSpec.values.has(parts.month)) return false;
+
+  const domMatches = domSpec.values.has(parts.day);
+  const dowMatches = dowSpec.values.has(parts.dow);
+
+  if (!domSpec.isWildcard && !dowSpec.isWildcard) {
+    return domMatches || dowMatches;
   }
-
-  return (
-    matchCronField(fields[0], minute, 0, 59, false) &&
-    matchCronField(fields[1], hour, 0, 23, false) &&
-    matchCronField(fields[2], dom, 1, 31, false) &&
-    matchCronField(fields[3], month, 1, 12, false) &&
-    matchCronField(fields[4], dow, 0, 7, true)
-  );
+  return domMatches && dowMatches;
 }
 
 // ---------------------------------------------------------------------------
@@ -2584,6 +2718,28 @@ export async function executeWorkflowGraph(doc, hooks = {}) {
     }
   };
 
+  const scheduleTokenRun = (item) => {
+    const p = runTokenLoop(item.token, item.retryContext).then(
+      () => {
+        inFlight.delete(p);
+        const wasActive = activeTokens.delete(item.token);
+        if (wasActive && !fatalOutcome && !isAborted() && item.token.epoch === currentEpoch) {
+          recheckWaitingJoins();
+        }
+        maybeFinish();
+      },
+      (err) => {
+        inFlight.delete(p);
+        activeTokens.delete(item.token);
+        if (!settled) {
+          settled = true;
+          rejectGraph(err);
+        }
+      },
+    );
+    inFlight.add(p);
+  };
+
   const launchTokens = (specs, retiringToken = null) => {
     const created = [];
     for (const spec of specs) {
@@ -2599,25 +2755,7 @@ export async function executeWorkflowGraph(doc, hooks = {}) {
       activeTokens.delete(retiringToken);
     }
     for (const item of created) {
-      const p = runTokenLoop(item.token, item.retryContext).then(
-        () => {
-          inFlight.delete(p);
-          const wasActive = activeTokens.delete(item.token);
-          if (wasActive && !fatalOutcome && !isAborted() && item.token.epoch === currentEpoch) {
-            recheckWaitingJoins();
-          }
-          maybeFinish();
-        },
-        (err) => {
-          inFlight.delete(p);
-          activeTokens.delete(item.token);
-          if (!settled) {
-            settled = true;
-            rejectGraph(err);
-          }
-        }
-      );
-      inFlight.add(p);
+      scheduleTokenRun(item);
     }
   };
 
@@ -2729,25 +2867,7 @@ export async function executeWorkflowGraph(doc, hooks = {}) {
       // Retire parent token synchronously, launch all child tokens, and recheck waiting joins
       activeTokens.delete(token);
       for (const item of pendingTokens) {
-        const p = runTokenLoop(item.token, item.retryContext).then(
-          () => {
-            inFlight.delete(p);
-            const wasActive = activeTokens.delete(item.token);
-            if (wasActive && !fatalOutcome && !isAborted() && item.token.epoch === currentEpoch) {
-              recheckWaitingJoins();
-            }
-            maybeFinish();
-          },
-          (err) => {
-            inFlight.delete(p);
-            activeTokens.delete(item.token);
-            if (!settled) {
-              settled = true;
-              rejectGraph(err);
-            }
-          }
-        );
-        inFlight.add(p);
+        scheduleTokenRun(item);
       }
       recheckWaitingJoins();
       return { done: true };
@@ -3320,4 +3440,274 @@ export function buildRerunSeedState(doc, startStepId = null, prevState = {}) {
     stepRunCounts,
     retryCounts,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 19. Pure Runtime Helpers: Glob, Git Commits, Sub-workflows, CLI Invocation & Checkpoints
+// ---------------------------------------------------------------------------
+
+export function globToRegExp(pattern) {
+  const escaped = String(pattern || "")
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`);
+}
+
+export function parseGitLogCommits(stdout) {
+  if (!stdout || typeof stdout !== "string") return [];
+  const commits = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      const sha = line.slice(0, tabIdx).trim();
+      const subject = line.slice(tabIdx + 1).trim();
+      if (sha) commits.push({ sha, subject });
+    } else {
+      const spaceIdx = line.indexOf(" ");
+      const sha = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : line;
+      const subject = spaceIdx > 0 ? line.slice(spaceIdx + 1).trim() : "";
+      if (sha) commits.push({ sha, subject });
+    }
+  }
+  return commits;
+}
+
+export function resolveSubworkflowCandidates(
+  usesValue,
+  { baseDir = "", cwd = "", repoRoot = "" } = {},
+) {
+  const raw = String(usesValue || "").trim();
+  if (!raw) return [];
+
+  const candidates = [];
+  const seen = new Set();
+  const pushWithExts = (p) => {
+    if (!p) return;
+    const forms = /\.(ya?ml)$/i.test(p) ? [p] : [p, `${p}.yaml`, `${p}.yml`];
+    for (const item of forms) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        candidates.push(item);
+      }
+    }
+  };
+
+  if (raw.startsWith("/") || /^[A-Za-z]:[\\/]/.test(raw)) {
+    pushWithExts(raw);
+    return candidates;
+  }
+
+  for (const rootDir of [baseDir, cwd, repoRoot].filter(Boolean)) {
+    pushWithExts(joinPath(rootDir, raw));
+  }
+  for (const rootDir of [baseDir, cwd, repoRoot].filter(Boolean)) {
+    for (const sub of [".agenticWorkflows", "local-workflows", "examples"]) {
+      pushWithExts(joinPath(rootDir, joinPath(sub, raw)));
+    }
+  }
+  return candidates;
+}
+
+export function buildProviderInvocation(
+  runtimeId,
+  binary,
+  step,
+  prompt,
+  profile = {},
+  { headlessDirect = false } = {},
+) {
+  const warnings = [];
+  const rtName = profile?.shortName || runtimeId || "provider";
+  const binLower = String(binary || "").toLowerCase();
+  const kind =
+    runtimeId === "claude-code" || binLower.endsWith("/claude") || binLower === "claude"
+      ? "claude"
+      : runtimeId === "antigravity" || binLower.endsWith("/agy") || binLower === "agy"
+        ? "agy"
+        : runtimeId === "codex" || binLower.endsWith("/codex") || binLower === "codex"
+          ? "codex"
+          : runtimeId === "opencode" || binLower.endsWith("/opencode") || binLower === "opencode"
+            ? "opencode"
+            : runtimeId === "kiro" ||
+                binLower.endsWith("/kiro-cli") ||
+                binLower.endsWith("/kiro") ||
+                binLower === "kiro-cli" ||
+                binLower === "kiro"
+              ? "kiro"
+              : runtimeId === "hermes" || binLower.endsWith("/hermes") || binLower === "hermes"
+                ? "hermes"
+                : runtimeId === "openbot" || binLower.endsWith("/openbot") || binLower === "openbot"
+                  ? "openbot"
+                  : runtimeId === "grokbot" ||
+                      binLower.endsWith("/grokbot") ||
+                      binLower.endsWith("/grok") ||
+                      binLower === "grokbot" ||
+                      binLower === "grok"
+                    ? "grokbot"
+                    : runtimeId === "gemini" || binLower.endsWith("/gemini") || binLower === "gemini"
+                      ? "gemini"
+                      : runtimeId === "pi" || binLower.endsWith("/pi") || binLower === "pi"
+                        ? "pi"
+                        : "generic";
+
+  const rawModel = String(step?.executor?.model || "").trim();
+  const isGenericModel = !rawModel || /^(orchestrator|auto|default)$/i.test(rawModel);
+  let model = isGenericModel ? "" : rawModel;
+  if (model && profile?.modelAliasMap?.[model]) {
+    model = profile.modelAliasMap[model];
+  }
+  if (model && Array.isArray(profile?.models) && profile.models.length > 0 && !profile.models.includes(model)) {
+    const evergreen = Array.isArray(profile?.evergreenAliases) ? profile.evergreenAliases : [];
+    if (!evergreen.includes(model)) {
+      warnings.push(`Model "${model}" is not in ${rtName}'s detected catalog; using ${rtName} default.`);
+      model = "";
+    }
+  }
+
+  const rawEffort = String(step?.executor?.effort || "").trim().toLowerCase();
+  const validEfforts =
+    Array.isArray(profile?.efforts) && profile.efforts.length > 0
+      ? profile.efforts
+      : ["low", "medium", "high", "xhigh", "max"];
+  const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : "";
+
+  const rawAgent = String(step?.executor?.agent || "").trim();
+  const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : "";
+
+  const argv = [binary];
+  let postLaunchPrompt = null;
+
+  if (kind === "claude") {
+    if (headlessDirect) argv.push("-p");
+    if (model) argv.push("--model", model);
+    if (effort) argv.push("--effort", effort);
+    if (agent) argv.push("--agent", agent);
+    argv.push(prompt);
+  } else if (kind === "agy") {
+    if (model) argv.push("--model", model);
+    if (effort) argv.push("--effort", effort);
+    if (agent) argv.push("--agent", agent);
+    argv.push(headlessDirect ? "-p" : "-i", prompt);
+  } else if (kind === "codex") {
+    if (headlessDirect) argv.push("exec");
+    if (model) argv.push("-m", model);
+    if (effort) argv.push("-c", `model_reasoning_effort=${effort}`);
+    argv.push(prompt);
+  } else if (kind === "opencode") {
+    if (headlessDirect) argv.push("run");
+    if (model) argv.push("-m", model);
+    if (agent) argv.push("--agent", agent);
+    if (headlessDirect) argv.push(prompt);
+    else argv.push("--prompt", prompt);
+  } else if (kind === "kiro") {
+    argv.push("chat");
+    if (headlessDirect) argv.push("--no-interactive", "--trust-all-tools");
+    if (model) argv.push("--model", model);
+    if (effort) argv.push("--effort", effort);
+    if (agent) argv.push("--agent", agent);
+    argv.push(prompt);
+  } else if (kind === "hermes") {
+    argv.push("chat");
+    if (model) argv.push("--model", model);
+    if (headlessDirect) {
+      argv.push("-q", prompt);
+    } else {
+      postLaunchPrompt = prompt;
+    }
+  } else if (kind === "openbot" || kind === "grokbot") {
+    if (model) argv.push("--model", model);
+    argv.push(prompt);
+  } else if (kind === "gemini") {
+    if (model) argv.push("-m", model);
+    argv.push(headlessDirect ? "-p" : "-i", prompt);
+  } else if (kind === "pi") {
+    if (headlessDirect) argv.push("-p");
+    if (model) argv.push("--model", model);
+    if (effort) argv.push("--thinking", effort);
+    argv.push(prompt);
+  } else {
+    argv.push(prompt);
+  }
+
+  return { argv, postLaunchPrompt, warnings, kind, model, effort, agent };
+}
+
+function normalizeNumericCountRecord(rawObj) {
+  const out = {};
+  if (!rawObj || typeof rawObj !== "object") return out;
+  for (const [k, v] of Object.entries(rawObj)) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= 0) out[String(k)] = n;
+  }
+  return out;
+}
+
+export function normalizeCheckpoint(raw, defaults = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawStatus = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : defaults.status || "failed";
+  const status = rawStatus === "done" ? "completed" : rawStatus;
+
+  const mergedRetries = {
+    ...normalizeNumericCountRecord(raw.edgeRetryCounts),
+    ...normalizeNumericCountRecord(raw.retryCounts),
+  };
+
+  return {
+    version: 1,
+    runId: String(raw.runId || defaults.runId || ""),
+    workflowId: String(raw.workflowId || defaults.workflowId || ""),
+    filePath: typeof raw.filePath === "string" ? raw.filePath : defaults.filePath ?? null,
+    mode: raw.mode === "live" ? "live" : "dry-run",
+    status,
+    selectedProvider: typeof raw.selectedProvider === "string" ? raw.selectedProvider : null,
+    varValues: raw.varValues && typeof raw.varValues === "object" ? { ...raw.varValues } : {},
+    stepStatus: raw.stepStatus && typeof raw.stepStatus === "object" ? { ...raw.stepStatus } : {},
+    stepAgents:
+      raw.stepAgents && typeof raw.stepAgents === "object"
+        ? { ...raw.stepAgents }
+        : raw.stepTerminals && typeof raw.stepTerminals === "object"
+          ? { ...raw.stepTerminals }
+          : {},
+    stepEscalation:
+      raw.stepEscalation && typeof raw.stepEscalation === "object" ? { ...raw.stepEscalation } : {},
+    completedSteps: Array.isArray(raw.completedSteps) ? raw.completedSteps.map(String) : [],
+    stepRunCounts: normalizeNumericCountRecord(raw.stepRunCounts),
+    retryCounts: mergedRetries,
+    currentStepId: typeof raw.currentStepId === "string" ? raw.currentStepId : null,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+export function createCheckpointPayload(fields = {}) {
+  const retrySource =
+    fields.retryCounts instanceof Map
+      ? Object.fromEntries(fields.retryCounts.entries())
+      : fields.retryCounts && typeof fields.retryCounts === "object"
+        ? fields.retryCounts
+        : fields.edgeRetryCounts && typeof fields.edgeRetryCounts === "object"
+          ? fields.edgeRetryCounts
+          : {};
+  const runCountsSource =
+    fields.stepRunCounts instanceof Map
+      ? Object.fromEntries(fields.stepRunCounts.entries())
+      : fields.stepRunCounts && typeof fields.stepRunCounts === "object"
+        ? fields.stepRunCounts
+        : {};
+  const completedSource = Array.isArray(fields.completedSteps)
+    ? fields.completedSteps
+    : fields.completedSteps && typeof fields.completedSteps[Symbol.iterator] === "function"
+      ? Array.from(fields.completedSteps)
+      : [];
+
+  return normalizeCheckpoint({
+    ...fields,
+    completedSteps: completedSource,
+    stepRunCounts: runCountsSource,
+    retryCounts: retrySource,
+    status: fields.status === "done" ? "completed" : fields.status || "running",
+    updatedAt: fields.updatedAt || new Date().toISOString(),
+  });
 }

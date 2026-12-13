@@ -240,6 +240,11 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
   const yamlCoreSrc = fs.existsSync(yamlCorePath) ? fs.readFileSync(yamlCorePath, "utf8") : null;
   const yamlCoreDts = fs.existsSync(yamlCoreDtsPath) ? fs.readFileSync(yamlCoreDtsPath, "utf8") : null;
 
+  const coreFlowPath = path.join(ROOT, "core/flow-layout.js");
+  const coreFlowDtsPath = path.join(ROOT, "core/flow-layout.d.ts");
+  const flowLayoutSrc = fs.existsSync(coreFlowPath) ? fs.readFileSync(coreFlowPath, "utf8") : null;
+  const flowLayoutDts = fs.existsSync(coreFlowDtsPath) ? fs.readFileSync(coreFlowDtsPath, "utf8") : null;
+
   const builderCoreSrc = fs.readFileSync(coreBuilderPath, "utf8");
   const builderCoreDts = fs.readFileSync(path.join(ROOT, "core/builder-core.d.ts"), "utf8");
   const liveEngineSrc = fs.readFileSync(path.join(ROOT, "core/live-engine.js"), "utf8");
@@ -323,6 +328,27 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
       rel: "paseo-plugin/shared/live-engine.d.ts",
       content: GENERATED_BANNER + liveEngineDts,
     },
+    ...(flowLayoutSrc && flowLayoutDts
+      ? [
+          {
+            platformDir: "herdr-mods",
+            rel: "herdr-mods/agenticworkflow-canvas/flow-layout.js",
+            content: GENERATED_BANNER + flowLayoutSrc,
+          },
+          {
+            platformDir: "paseo-plugin",
+            rel: "paseo-plugin/shared/flow-layout.js",
+            content: GENERATED_BANNER + flowLayoutSrc,
+          },
+          {
+            platformDir: "paseo-plugin",
+            rel: "paseo-plugin/shared/flow-layout.d.ts",
+            content:
+              GENERATED_BANNER +
+              flowLayoutDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
+          },
+        ]
+      : []),
   ];
 
   for (const t of fileTargets) {
@@ -353,6 +379,9 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
         : []),
       ...(yamlCoreSrc
         ? [{ fileName: "yaml-core.js", globalName: "AWF_YAML_CORE", src: yamlCoreSrc }]
+        : []),
+      ...(flowLayoutSrc
+        ? [{ fileName: "flow-layout.js", globalName: "AWF_FLOW_LAYOUT", src: flowLayoutSrc }]
         : []),
       { fileName: "builder-core.js", globalName: "AWF_BUILDER_CORE", src: builderCoreSrc },
       { fileName: "live-engine.js", globalName: "AWF_LIVE_ENGINE", src: liveEngineSrc },

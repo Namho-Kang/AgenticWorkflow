@@ -154,6 +154,51 @@ export function joinFilenameParts(stem, varName, ext) {
   return `${cleanStem}${cleanVar}${cleanExt}`;
 }
 
+export function splitBaseAndExt(rawName) {
+  const s = String(rawName || "");
+  const dotIdx = s.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < s.length - 1 && !s.slice(dotIdx).includes("}")) {
+    return { base: s.slice(0, dotIdx), ext: s.slice(dotIdx) };
+  }
+  return { base: s, ext: "" };
+}
+
+export function joinBaseAndExt(base, ext) {
+  const cleanBase = String(base || "");
+  let cleanExt = String(ext || "").trim();
+  if (cleanExt && !cleanExt.startsWith(".")) cleanExt = `.${cleanExt}`;
+  return `${cleanBase}${cleanExt}`;
+}
+
+export function splitArtifactFilename(fullName) {
+  const raw = String(fullName || "").trim();
+  if (!raw) return { stem: "", varName: "", ext: "" };
+  let base = raw;
+  let ext = "";
+  const extMatch = base.match(/(\.[a-zA-Z0-9]+)$/);
+  if (extMatch) {
+    ext = extMatch[1];
+    base = base.slice(0, -ext.length);
+  }
+  let varName = "";
+  const varMatch = base.match(/\{([a-zA-Z0-9_]+)\}$/);
+  if (varMatch) {
+    varName = varMatch[1];
+    base = base.slice(0, -varMatch[0].length);
+  }
+  return { stem: base, varName, ext };
+}
+
+export function composeArtifactFilename(stem, varName, ext) {
+  const cleanStem = String(stem || "").trim();
+  const cleanVar = String(varName || "")
+    .trim()
+    .replace(/^\{+|\}+$/g, "");
+  let cleanExt = String(ext || "").trim();
+  if (cleanExt && !cleanExt.startsWith(".")) cleanExt = `.${cleanExt}`;
+  return `${cleanStem}${cleanVar ? `{${cleanVar}}` : ""}${cleanExt}`;
+}
+
 export function toTitleCase(str) {
   return String(str ?? "")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -1610,3 +1655,888 @@ export function buildRuntimeInstallSummary(doc, runtimeId = "claude-code") {
     ...stepCmdLines,
   ].join("\n");
 }
+
+function computeExportDagLayers(steps) {
+  const validSteps = asArray(steps).filter((s) => s && s.id);
+  const idxMap = new Map();
+  const stepMap = new Map();
+  validSteps.forEach((s, i) => {
+    idxMap.set(s.id, i);
+    stepMap.set(s.id, s);
+  });
+
+  const fwdEdges = [];
+  const inDegree = new Map();
+  const trackByStep = new Map();
+  validSteps.forEach((s) => inDegree.set(s.id, 0));
+
+  validSteps.forEach((step) => {
+    const srcIdx = idxMap.get(step.id);
+    asArray(step.transitions?.on_pass).forEach((edge) => {
+      if (!edge) return;
+      if (Array.isArray(edge.parallel) && edge.parallel.length >= 2) {
+        edge.parallel.forEach((tId, pIdx) => {
+          if (!stepMap.has(tId) || idxMap.get(tId) <= srcIdx) return;
+          fwdEdges.push({ from: step.id, to: tId, isParallel: true });
+          inDegree.set(tId, (inDegree.get(tId) || 0) + 1);
+          if (!trackByStep.has(tId)) trackByStep.set(tId, pIdx);
+        });
+      } else if (edge.goto && stepMap.has(edge.goto) && idxMap.get(edge.goto) > srcIdx) {
+        fwdEdges.push({ from: step.id, to: edge.goto, isParallel: false });
+        inDegree.set(edge.goto, (inDegree.get(edge.goto) || 0) + 1);
+      }
+    });
+  });
+
+  const rankByStep = new Map();
+  validSteps.forEach((s) => rankByStep.set(s.id, 0));
+  for (let i = 0; i < validSteps.length; i += 1) {
+    let changed = false;
+    fwdEdges.forEach(({ from, to }) => {
+      const nextRank = (rankByStep.get(from) ?? 0) + 1;
+      if (nextRank > (rankByStep.get(to) ?? 0)) {
+        rankByStep.set(to, nextRank);
+        changed = true;
+      }
+    });
+    if (!changed) break;
+  }
+
+  for (let i = 0; i < validSteps.length; i += 1) {
+    let changed = false;
+    fwdEdges.forEach(({ from, to, isParallel }) => {
+      if (isParallel) return;
+      if (!trackByStep.has(to) && trackByStep.has(from) && (inDegree.get(to) || 0) === 1) {
+        trackByStep.set(to, trackByStep.get(from));
+        changed = true;
+      }
+    });
+    if (!changed) break;
+  }
+
+  const maxRank = validSteps.length > 0 ? Math.max(0, ...Array.from(rankByStep.values())) : 0;
+  const layers = [];
+  for (let r = 0; r <= maxRank; r += 1) {
+    const atRank = validSteps
+      .filter((s) => (rankByStep.get(s.id) ?? 0) === r)
+      .sort((a, b) => {
+        const ta = trackByStep.has(a.id) ? trackByStep.get(a.id) : 999;
+        const tb = trackByStep.has(b.id) ? trackByStep.get(b.id) : 999;
+        if (ta !== tb) return ta - tb;
+        return (idxMap.get(a.id) ?? 0) - (idxMap.get(b.id) ?? 0);
+      });
+    if (atRank.length > 0) layers.push(atRank);
+  }
+  return layers;
+}
+
+export function compileWorkflowToA2UIEnvelopes(doc) {
+  const wfId = String(doc?.metadata?.id || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+  const wfName = doc?.metadata?.name || wfId;
+  const wfDir = doc?.workspace?.dir || "";
+  const variables = asArray(doc?.workspace?.variables).filter(Boolean);
+  const layers = computeExportDagLayers(doc?.steps || []);
+  const allSteps = asArray(doc?.steps).filter((s) => s && s.id);
+
+  const components = [];
+  const rootChildren = ["wf_header"];
+
+  components.push({
+    id: "wf_header",
+    component: "Column",
+    children: ["wf_title", ...(wfDir ? ["wf_dir_label"] : [])],
+  });
+  components.push({
+    id: "wf_title",
+    component: "Text",
+    text: "@path:/workflow/name",
+    usageHint: "h1",
+  });
+  if (wfDir) {
+    components.push({
+      id: "wf_dir_label",
+      component: "Text",
+      text: "@path:/workflow/workingDir",
+      usageHint: "caption",
+    });
+  }
+
+  if (variables.length > 0) {
+    const varIds = variables.map((v) => `var_input_${v}`);
+    rootChildren.push("wf_variables_row");
+    components.push({
+      id: "wf_variables_row",
+      component: "Row",
+      children: varIds,
+    });
+    variables.forEach((v) => {
+      components.push({
+        id: `var_input_${v}`,
+        component: "TextField",
+        label: v,
+        value: `@path:/variables/${v}`,
+      });
+    });
+  }
+
+  layers.forEach((rankSteps, rIdx) => {
+    const stageId = `stage_${rIdx + 1}`;
+    const cardIds = rankSteps.map((s) => `step_card_${s.id}`);
+    rootChildren.push(stageId);
+    components.push({
+      id: stageId,
+      component: rankSteps.length > 1 ? "Row" : "Column",
+      children: cardIds,
+    });
+
+    rankSteps.forEach((step) => {
+      const cardId = `step_card_${step.id}`;
+      const bodyId = `step_body_${step.id}`;
+      const titleId = `step_title_${step.id}`;
+      const metaId = `step_meta_${step.id}`;
+      const statusId = `step_status_${step.id}`;
+      const actionsId = `step_actions_${step.id}`;
+
+      const bodyChildren = [titleId, metaId, statusId];
+      const hasHumanGate = asArray(step.verification).some((v) => v && v.type === "human");
+      const isManual = (step.trigger?.type || "manual") === "manual";
+
+      const actionButtons = [];
+      if (isManual) {
+        const runBtnId = `btn_run_${step.id}`;
+        actionButtons.push(runBtnId);
+        components.push({
+          id: runBtnId,
+          component: "Button",
+          label: `Run ${step.name || step.id}`,
+          "@call": "runWorkflowStep",
+          params: { stepId: step.id },
+        });
+      }
+      if (hasHumanGate) {
+        const approveBtnId = `btn_approve_${step.id}`;
+        const rejectBtnId = `btn_reject_${step.id}`;
+        actionButtons.push(approveBtnId, rejectBtnId);
+        components.push({
+          id: approveBtnId,
+          component: "Button",
+          label: "Approve",
+          "@call": "submitHumanApproval",
+          params: { stepId: step.id, decision: "approve" },
+        });
+        components.push({
+          id: rejectBtnId,
+          component: "Button",
+          label: "Reject",
+          "@call": "submitHumanApproval",
+          params: { stepId: step.id, decision: "reject" },
+        });
+      }
+
+      if (actionButtons.length > 0) {
+        bodyChildren.push(actionsId);
+        components.push({
+          id: actionsId,
+          component: "Row",
+          children: actionButtons,
+        });
+      }
+
+      components.push({
+        id: cardId,
+        component: "Card",
+        child: bodyId,
+      });
+      components.push({
+        id: bodyId,
+        component: "Column",
+        children: bodyChildren,
+      });
+      components.push({
+        id: titleId,
+        component: "Text",
+        text: step.name || step.id,
+        usageHint: "h3",
+      });
+      const agentInfo = step.uses
+        ? `Calls workflow: ${step.uses}`
+        : `${step.executor?.agent || "orchestrator"} · ${step.executor?.model || "orchestrator"} · ${step.executor?.effort || "orchestrator"}`;
+      components.push({
+        id: metaId,
+        component: "Text",
+        text: agentInfo,
+        usageHint: "caption",
+      });
+      components.push({
+        id: statusId,
+        component: "Text",
+        text: `@path:/steps/${step.id}/status`,
+        usageHint: "body",
+      });
+    });
+  });
+
+  components.unshift({
+    id: "workflow_root",
+    component: "Column",
+    children: rootChildren,
+  });
+
+  const dataContents = [
+    {
+      key: "workflow",
+      valueMap: [
+        { key: "id", valueString: wfId },
+        { key: "name", valueString: wfName },
+        ...(wfDir ? [{ key: "workingDir", valueString: wfDir }] : []),
+      ],
+    },
+    ...(variables.length > 0
+      ? [
+          {
+            key: "variables",
+            valueMap: variables.map((v) => ({ key: v, valueString: "" })),
+          },
+        ]
+      : []),
+    {
+      key: "steps",
+      valueMap: allSteps.map((s) => ({
+        key: s.id,
+        valueMap: [
+          { key: "status", valueString: "pending" },
+          {
+            key: "outputs",
+            valueString: asArray(s.outputs)
+              .map((o) => o?.name)
+              .filter(Boolean)
+              .join(", "),
+          },
+        ],
+      })),
+    },
+  ];
+
+  return [
+    { createSurface: { surfaceId: wfId, root: "workflow_root" } },
+    { updateComponents: { surfaceId: wfId, components } },
+    { updateDataModel: { surfaceId: wfId, contents: dataContents } },
+  ];
+}
+
+export function compileWorkflowToOpenUILang(doc) {
+  const wfId = String(doc?.metadata?.id || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+  const wfName = doc?.metadata?.name || wfId;
+  const wfDir = doc?.workspace?.dir || "";
+  const variables = asArray(doc?.workspace?.variables).filter(Boolean);
+  const layers = computeExportDagLayers(doc?.steps || []);
+  const q = (s) => JSON.stringify(String(s ?? ""));
+
+  const lines = [];
+  const rootItems = ["header"];
+  if (variables.length > 0) rootItems.push("variables_bar");
+  layers.forEach((_, i) => rootItems.push(`stage_${i + 1}`));
+
+  lines.push(`root = Stack([${rootItems.join(", ")}])`);
+  lines.push(`header = Header(${q(wfName)}, ${q(wfDir ? `Working dir: ${wfDir}` : `AgenticWorkflow · ${wfId}`)})`);
+
+  if (variables.length > 0) {
+    const vNames = variables.map((v) => `var_${v}`);
+    lines.push(`variables_bar = Row([${vNames.join(", ")}])`);
+    variables.forEach((v) => {
+      lines.push(`var_${v} = VariableInput(${q(v)}, ${q(`Enter {${v}}`)})`);
+    });
+  }
+
+  layers.forEach((rankSteps, rIdx) => {
+    const sIds = rankSteps.map((s) => `step_${s.id.replace(/[^a-zA-Z0-9_]/g, "_")}`);
+    lines.push(
+      rankSteps.length > 1
+        ? `stage_${rIdx + 1} = Row([${sIds.join(", ")}])`
+        : `stage_${rIdx + 1} = ${sIds[0]}`,
+    );
+
+    rankSteps.forEach((step, idxInRank) => {
+      const varKey = sIds[idxInRank];
+      const title = step.name || step.id;
+      const agent = step.uses ? `uses:${step.uses}` : step.executor?.agent || "orchestrator";
+      const model = step.uses ? "sub-workflow" : step.executor?.model || "orchestrator";
+      const outputs = asArray(step.outputs)
+        .map((o) => o?.name)
+        .filter(Boolean);
+      const hasHuman = asArray(step.verification).some((v) => v && v.type === "human");
+      const isManual = (step.trigger?.type || "manual") === "manual";
+      const isForEach = step.execution?.mode === "for_each";
+
+      const actionRefs = [];
+      if (isManual) actionRefs.push(`${varKey}_run`);
+      if (hasHuman) actionRefs.push(`${varKey}_approve`, `${varKey}_reject`);
+
+      lines.push(
+        `${varKey} = StepCard(${q(step.id)}, ${q(title)}, ${q(agent)}, ${q(model)}, ${JSON.stringify(outputs)}, ${isForEach ? "true" : "false"}, [${actionRefs.join(", ")}])`,
+      );
+      if (isManual) {
+        lines.push(`${varKey}_run = Button(${q(`Run ${title}`)}, @Run("runStep", ${q(step.id)}))`);
+      }
+      if (hasHuman) {
+        lines.push(`${varKey}_approve = Button("Approve", @Run("approveStep", ${q(step.id)}))`);
+        lines.push(`${varKey}_reject = Button("Reject", @Run("rejectStep", ${q(step.id)}))`);
+      }
+    });
+  });
+
+  return `${lines.join("\n")}\n`;
+}
+
+export function compileOpenUILibrarySpec(doc, specVersion = DEFAULT_SPEC_VERSION) {
+  const wfId = String(doc?.metadata?.id || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+  return {
+    $schema: "http://json-schema.org/draft-07/schema#",
+    id: `agenticworkflow-${wfId}`,
+    version: doc?.metadata?.version || `${specVersion}.0`,
+    root: "Stack",
+    components: {
+      Stack: { props: ["children"], description: "Vertical layout container for sequential workflow stages." },
+      Row: { props: ["children"], description: "Horizontal layout container for parallel workflow tracks or action buttons." },
+      Header: { props: ["title", "subtitle"], description: "Workflow header banner." },
+      VariableInput: { props: ["name", "placeholder"], description: "Dynamic workflow variable input (e.g. {ticket_id})." },
+      StepCard: {
+        props: ["stepId", "title", "agent", "model", "outputs", "forEach", "actions"],
+        description: "Interactive workflow step card showing executor, outputs, parallel fan-out mode, and action buttons.",
+      },
+      Button: { props: ["label", "action"], description: "Interactive button invoking @Run host actions." },
+    },
+    actions: {
+      "@Run": {
+        description: "Invoke a workflow host action (runStep, approveStep, rejectStep).",
+        params: ["actionName", "stepId"],
+      },
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Runtime Resolution & Install Plan Generators (CLI / Studio / Paseo)
+// ---------------------------------------------------------------------------
+
+export function normalizeRuntimeId(rawRuntimeId) {
+  const raw = String(rawRuntimeId || "claude-code").trim().toLowerCase();
+  if (raw.includes("kiro")) return "kiro";
+  if (raw.includes("codex")) return "codex";
+  if (raw.includes("opencode")) return "opencode";
+  if (raw.includes("hermes")) return "hermes";
+  if (raw.includes("openbot")) return "openbot";
+  if (raw.includes("grok")) return "grokbot";
+  if (raw.includes("gemini") || raw.includes("antigravity") || raw === "agy") return "antigravity";
+  return "claude-code";
+}
+
+export function inferKnownModelTier(rawModel, allRuntimes = null) {
+  if (!rawModel) return null;
+  const runtimes = Array.isArray(allRuntimes)
+    ? allRuntimes
+    : allRuntimes && typeof allRuntimes === "object"
+      ? Object.values(allRuntimes)
+      : [];
+  let isBuiltInModel = false;
+  for (const rt of runtimes) {
+    if ((rt?.models || []).includes(rawModel)) isBuiltInModel = true;
+    if (rt?.modelTierMap) {
+      for (const [tier, mName] of Object.entries(rt.modelTierMap)) {
+        if (mName === rawModel) return tier;
+      }
+    }
+  }
+  if (runtimes.length > 0 && !isBuiltInModel) return null;
+  const lower = String(rawModel).toLowerCase();
+  if (/opus|sol|o3|pro|carbon|grok-4(?!-fast)|deepseek-r1|reasoning|best/.test(lower)) return "reasoning";
+  if (/haiku|flash_lite|hydrogen|terra|mini|fast/.test(lower)) return "fast";
+  return isBuiltInModel ? "balanced" : null;
+}
+
+export function resolveModelForRuntime(step, profile, options = {}) {
+  const rawModel = step?.executor?.model ? String(step.executor.model).trim() : "";
+  const policy = step?.executor?.modelPolicy ? String(step.executor.modelPolicy).trim() : "";
+
+  if (rawModel === "orchestrator") {
+    return { value: "orchestrator", mappedFrom: null, orchestratorManaged: true };
+  }
+  if (rawModel) {
+    if ((profile?.models || []).includes(rawModel)) {
+      return { value: rawModel, mappedFrom: null };
+    }
+    if (profile?.modelAliasMap && profile.modelAliasMap[rawModel]) {
+      return { value: profile.modelAliasMap[rawModel], mappedFrom: rawModel };
+    }
+    if (options?.runtimes) {
+      const inferredTier = inferKnownModelTier(rawModel, options.runtimes);
+      if (inferredTier) {
+        const tierTarget = profile?.modelTierMap?.[inferredTier] || profile?.defaultModel;
+        if (tierTarget && tierTarget !== rawModel) {
+          return { value: tierTarget, mappedFrom: rawModel };
+        }
+      }
+    }
+    return { value: rawModel, mappedFrom: null };
+  }
+  if (policy && profile?.modelTierMap && profile.modelTierMap[policy]) {
+    return { value: profile.modelTierMap[policy], mappedFrom: `policy:${policy}` };
+  }
+  return { value: profile?.defaultModel || "default", mappedFrom: "default" };
+}
+
+export function resolveEffortForRuntime(step, profile, resolvedModel = null, options = {}) {
+  const effectiveModel = resolvedModel || resolveModelForRuntime(step, profile, options);
+  if (
+    effectiveModel &&
+    Array.isArray(profile?.noEffortModels) &&
+    profile.noEffortModels.includes(effectiveModel.value)
+  ) {
+    return { value: "auto", mappedFrom: null, managed: true };
+  }
+  const rawEffort = step?.executor?.effort ? String(step.executor.effort).trim() : "";
+  if (rawEffort === "orchestrator" || rawEffort === "auto") {
+    return { value: rawEffort, mappedFrom: null, orchestratorManaged: true };
+  }
+  if (rawEffort) {
+    if ((profile?.efforts || []).includes(rawEffort)) {
+      return { value: rawEffort, mappedFrom: null };
+    }
+    if (profile?.effortFallbackMap && profile.effortFallbackMap[rawEffort]) {
+      return { value: profile.effortFallbackMap[rawEffort], mappedFrom: rawEffort };
+    }
+  }
+  return { value: profile?.defaultEffort || "medium", mappedFrom: rawEffort || "default" };
+}
+
+export function escapeYamlScalar(str) {
+  const s = String(str ?? "");
+  if (/[:#\[\]{},&*!?|>'"%@`\n]/.test(s) || s.trim() !== s || s === "") {
+    return JSON.stringify(s);
+  }
+  return s;
+}
+
+export function summarizeStepContract(step, resolvedModel, resolvedEffort, workflowPath, workflowDir = "") {
+  const inputs = asArray(step.inputs);
+  const requiredInputs = inputs.filter((i) => i && i.required !== false);
+  const retryInputs = inputs.filter((i) => i && i.required === false && !i.from && !i.source);
+  const verifications = asArray(step.verification);
+  const outputs = asArray(step.outputs);
+  const onPass = asArray(step.transitions?.on_pass);
+  const onFail = asArray(step.transitions?.on_fail);
+
+  const lines = [];
+  if (step.uses) {
+    lines.push(`Invoke reusable sub-workflow \`${step.uses}\` for step **${step.name || step.id}** (\`${step.id}\`).`);
+    if (step.with && typeof step.with === "object" && Object.keys(step.with).length > 0) {
+      lines.push("");
+      lines.push("## Sub-workflow Inputs (`with`)");
+      for (const [k, v] of Object.entries(step.with)) {
+        lines.push(`- \`${k}\`: \`${v}\``);
+      }
+    }
+  } else {
+    lines.push(`You execute the **${step.name || step.id}** (\`${step.id}\`) step of \`${workflowPath}\`.`);
+    lines.push("");
+    lines.push("## Executor");
+    const agentVal = step.executor?.agent || step.executor?.role || step.id;
+    const isOrchAgent = agentVal === "orchestrator" || agentVal === "auto";
+    lines.push(`- Role/Agent: \`${agentVal}\`${isOrchAgent ? " (orchestrator decides dynamically)" : ""}`);
+    lines.push(
+      `- Model: \`${resolvedModel.value}\`${resolvedModel.orchestratorManaged ? " (orchestrator decides dynamically)" : resolvedModel.mappedFrom ? ` (mapped from \`${resolvedModel.mappedFrom}\`)` : ""}`,
+    );
+    lines.push(
+      `- Effort: \`${resolvedEffort.value}\`${resolvedEffort.orchestratorManaged ? " (orchestrator decides dynamically)" : resolvedEffort.mappedFrom ? ` (mapped from \`${resolvedEffort.mappedFrom}\`)` : ""}`,
+    );
+  }
+
+  if (step.execution?.mode === "for_each") {
+    lines.push("");
+    lines.push("## Parallel Execution (`for_each`)");
+    lines.push(`- Source list: \`${step.execution.items}\`${step.execution.item_key ? ` (field: \`${step.execution.item_key}\`)` : ""}`);
+    if (step.execution.dependency_field) {
+      lines.push(`- Dependency field: \`${step.execution.dependency_field}\` (run independent items in parallel; wait for prerequisites when set)`);
+    } else {
+      lines.push("- Dependencies: none (all items may execute in parallel)");
+    }
+    if (step.execution.max_concurrency) {
+      lines.push(`- Max concurrency: \`${step.execution.max_concurrency}\``);
+    }
+  }
+
+  if (step.instructions && String(step.instructions).trim()) {
+    lines.push("");
+    lines.push("## Step Instructions");
+    lines.push(String(step.instructions).trim());
+  }
+
+  lines.push("");
+  lines.push("## Inputs");
+  if (requiredInputs.length > 0) {
+    for (const inp of requiredInputs) {
+      const origin = inp.from ? `from \`${inp.from}\`` : inp.source ? `source \`${inp.source}\`` : "required";
+      const loc = inp.path ? `, file: \`${inp.path}\`` : inp.dir || workflowDir ? `, dir: \`${inp.dir || workflowDir}\`` : "";
+      lines.push(`- Required: \`${inp.name}\` (${origin}${loc})`);
+    }
+  } else {
+    lines.push("- Required: none");
+  }
+  if (retryInputs.length > 0) {
+    lines.push(`- Optional inputs (read if present, skip if missing): ${retryInputs.map((i) => `\`${i.name}\``).join(", ")}`);
+  }
+
+  if (verifications.length > 0) {
+    lines.push("");
+    lines.push("## Verification Gates");
+    for (const v of verifications) {
+      if (!v) continue;
+      if (v.type === "deterministic") {
+        lines.push(`- [Shell Command] \`${v.id || "check"}\`: run \`${v.command || v.rule || ""}\` (expect exit code \`${v.expectExitCode ?? 0}\`)`);
+      } else if (v.type === "judge") {
+        lines.push(`- [AI Review] \`${v.id || "judge"}\`: ${v.rubric || v.rule || ""}`);
+      } else if (v.type === "human") {
+        lines.push(`- [Human Approval] \`${v.id || "approval"}\`: ${v.message || "Require human approval before continuing."}`);
+      }
+    }
+  }
+
+  lines.push("");
+  lines.push("## Outputs");
+  for (const out of outputs) {
+    if (!out) continue;
+    const loc = out.path ? ` (path: \`${out.path}\`)` : out.dir || workflowDir ? ` (save to: \`${out.dir || workflowDir}\`)` : "";
+    const modeTag = out.mode === "update" ? " [updates existing input]" : "";
+    lines.push(`- \`${out.name}\`${modeTag}${loc}`);
+  }
+
+  lines.push("");
+  lines.push("## Transitions & Loop Bounds");
+  if (step.trigger?.join) {
+    lines.push(`- Incoming join mode: \`${step.trigger.join}\``);
+  }
+  for (const edge of onPass) {
+    if (!edge) continue;
+    if (Array.isArray(edge.parallel)) {
+      lines.push(`- On pass${edge.when ? ` when \`${edge.when}\`` : ""}: run in parallel → ${edge.parallel.map((t) => `\`${t}\``).join(" + ")}`);
+    } else {
+      lines.push(`- On pass${edge.when ? ` when \`${edge.when}\`` : ""}: goto \`${edge.goto}\``);
+    }
+  }
+  for (const edge of onFail) {
+    if (!edge) continue;
+    const maxStr = edge.bounds?.max ? `max ${edge.bounds.max}` : "bounded";
+    const injectStr = edge.inject ? ` · inject ${Object.keys(edge.inject).map((k) => `\`${k}\``).join(", ")}` : "";
+    const escParts = [];
+    if (edge.escalate?.model) escParts.push(`model=${edge.escalate.model}`);
+    if (edge.escalate?.effort) escParts.push(`effort=${edge.escalate.effort}`);
+    const escStr = escParts.length > 0 ? ` · escalate (${escParts.join(", ")})` : "";
+    const exhStr = edge.onExhausted?.goto ? ` · onExhausted → \`${edge.onExhausted.goto}\`` : "";
+    lines.push(`- On fail${edge.when ? ` when \`${edge.when}\`` : ""}: goto \`${edge.goto}\` (${maxStr}${injectStr}${escStr}${exhStr})`);
+  }
+
+  if (retryInputs.length > 0 || (step.retry_instruction && String(step.retry_instruction).trim())) {
+    const retryLine =
+      (step.retry_instruction && String(step.retry_instruction).trim()) ||
+      `On retry: review the injected feedback (${retryInputs.map((i) => i.name).join(", ")}) and fix the root cause before re-verifying.`;
+    lines.push("");
+    lines.push(`> **Retry appendix**: ${retryLine}`);
+  }
+
+  return lines.join("\n");
+}
+
+export function buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepResolutions) {
+  const wfId = doc?.metadata?.id || "workflow";
+  const wfName = doc?.metadata?.name || wfId;
+  const rows = stepResolutions.map(({ step, model, effort }) => {
+    const passTargets =
+      asArray(step.transitions?.on_pass)
+        .map((e) => (Array.isArray(e?.parallel) ? `parallel(${e.parallel.join(" + ")})` : e?.goto))
+        .filter(Boolean)
+        .join(", ") || "END";
+    const failTargets =
+      asArray(step.transitions?.on_fail)
+        .map((e) => {
+          if (!e?.goto) return "";
+          const esc =
+            e.escalate?.model || e.escalate?.effort
+              ? ` ↑${[e.escalate.model, e.escalate.effort].filter(Boolean).join("/")}`
+              : "";
+          return `${e.goto}${e.bounds?.max ? ` (max ${e.bounds.max})` : ""}${esc}`;
+        })
+        .filter(Boolean)
+        .join(", ") || "—";
+    const execCell = step.uses ? `uses: ${step.uses}` : `\`${model.value}\``;
+    const effCell = step.uses ? "—" : `\`${effort.value}\``;
+    return `| \`${step.id}\` | ${step.name || step.id} | ${execCell} | ${effCell} | ${passTargets} | ${failTargets} |`;
+  });
+
+  const hasUltracode = stepResolutions.some((r) => r.effort.value === "ultracode");
+  const fullChatCmd = getStepChatCommand(wfId, "", profile.id);
+  const stepCmdRows = stepResolutions.map(({ step }) => {
+    const cmdInfo = getStepChatCommand(wfId, step.id, profile.id);
+    return `| \`${step.id}\` | ${step.name || step.id} | \`${cmdInfo.command}\` | \`${cmdInfo.filePath}\` |`;
+  });
+  const lines = [
+    `## AgenticWorkflow: ${wfName} (\`${wfId}\`)`,
+    "",
+    `- Source of truth: \`${workflowPath}\``,
+    `- Runtime profile: **${profile.name}** (\`${profile.id}\`)`,
+    `- Full workflow command: \`${fullChatCmd.command}\``,
+    "",
+    "| Step ID | Name | Model | Effort | On Pass | On Fail |",
+    "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ...rows,
+    "",
+    "### Per-Step Execution Commands (Single Step Only)",
+    "| Step ID | Name | Chat Command | Prompt File |",
+    "| :--- | :--- | :--- | :--- |",
+    ...stepCmdRows,
+    "",
+    "### Execution Rules",
+    "- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.",
+    "- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.",
+    "- On `on_fail`, inject failure artifacts into the target step's `required: false` slots and never exceed `bounds.max`.",
+    "- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).",
+  ];
+  if (hasUltracode && profile.id === "claude-code") {
+    lines.push("- Steps marked `effort: ultracode` run at `xhigh` reasoning with autonomous multi-subagent orchestration (`/effort ultracode`).");
+  }
+  return lines.join("\n");
+}
+
+export function buildSingleStepCommandMarkdown(doc, stepResolution, profile, workflowPath) {
+  const { step, model, effort } = stepResolution;
+  const wfId = doc?.metadata?.id || "workflow";
+  const wfName = doc?.metadata?.name || wfId;
+  const wfDir = doc?.workspace?.dir || "";
+  const vars = getWorkflowVariables(doc);
+  const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+  const desc = `Run ONLY step "${step.name || step.id}" (${step.id}) from ${wfName} (${wfId}).`;
+  const lines = [
+    "---",
+    `description: ${escapeYamlScalar(desc)}`,
+    "---",
+    "",
+    `# Run Single Step: ${step.name || step.id} (\`${step.id}\`)`,
+    "",
+    `Execute **ONLY** step \`${step.id}\` from \`${workflowPath}\` (workflow: **${wfName}**).`,
+    "",
+    "## Single-Step Rules",
+    `1. Load \`${workflowPath}\` and locate step \`${step.id}\`.`,
+    "2. If the user passed arguments (`$ARGUMENTS`), parse any `key=value` variable overrides from them.",
+  ];
+  if (vars.length > 0) {
+    const varSummary = vars
+      .map((v) => {
+        const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
+        return `\`{${v}}\`${opts}`;
+      })
+      .join(", ");
+    lines.push(`3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`);
+  } else {
+    lines.push("3. No dynamic workspace variables are required for this workflow.");
+  }
+  if (step.assignee) {
+    lines.push(`4. Step assignee: \`${step.assignee}\`.`);
+  }
+  lines.push(
+    "5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.",
+    "6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
+    "7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.",
+    "",
+    "---",
+    "",
+    summarizeStepContract(step, model, effort, workflowPath, wfDir),
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, stepResolutions) {
+  const wfId = doc?.metadata?.id || "workflow";
+  const wfName = doc?.metadata?.name || wfId;
+  const vars = getWorkflowVariables(doc);
+  const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+  const lines = [
+    "---",
+    `description: ${escapeYamlScalar(`Run the full "${wfName}" AgenticWorkflow (${workflowPath}).`)}`,
+    "---",
+    "",
+    `# Run Workflow: ${wfName} (\`${wfId}\`)`,
+    "",
+    `Read \`${workflowPath}\` in full and execute it strictly using the \`agenticworkflow-runner\` rules.`,
+    "",
+    "- If `$ARGUMENTS` contains `step=<id>` (or a single step ID), run ONLY that step and stop.",
+    "- If `$ARGUMENTS` contains `from=<id>`, start from step `<id>` and continue to `END`.",
+    "- Parse any `key=value` variable pairs from `$ARGUMENTS`.",
+  ];
+  if (vars.length > 0) {
+    const varSummary = vars
+      .map((v) => {
+        const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
+        return `\`{${v}}\`${opts}`;
+      })
+      .join(", ");
+    lines.push(`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`);
+  }
+  lines.push(
+    "",
+    "## Steps",
+    ...stepResolutions.map(({ step }) => {
+      const cmd = getStepChatCommand(wfId, step.id, profile.id);
+      return `- \`${step.id}\` (${step.name || step.id}) — single-step command: \`${cmd.command}\``;
+    }),
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function mergeMarkedSection(existingContent, markerId, sectionContent) {
+  const startTag = `<!-- ${markerId}:start -->`;
+  const endTag = `<!-- ${markerId}:end -->`;
+  const block = `${startTag}\n${sectionContent.trim()}\n${endTag}`;
+
+  const startIdx = existingContent.indexOf(startTag);
+  const endIdx = existingContent.indexOf(endTag);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existingContent.slice(0, startIdx).trimEnd();
+    const after = existingContent.slice(endIdx + endTag.length).trimStart();
+    return `${[before, block, after].filter(Boolean).join("\n\n")}\n`;
+  }
+  const trimmed = existingContent.trimEnd();
+  return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+}
+
+export function generateInstallPlan(doc, rawYaml, profile, options = {}) {
+  const wfId = String(doc?.metadata?.id || "workflow").replace(/[^a-zA-Z0-9_-]/g, "-");
+  const wfName = doc?.metadata?.name || wfId;
+  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+  const workflowPath = profile.install.workflowPath.replace(/\{workflowId\}/g, wfId);
+
+  const stepResolutions = steps.map((step) => {
+    const model = resolveModelForRuntime(step, profile, options);
+    return { step, model, effort: resolveEffortForRuntime(step, profile, model, options) };
+  });
+
+  const files = [];
+  const strategy = profile.install.strategy;
+
+  files.push({
+    path: workflowPath,
+    mode: "write",
+    content: rawYaml.endsWith("\n") ? rawYaml : `${rawYaml}\n`,
+  });
+
+  const overviewMd = buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepResolutions);
+  const wfDir = doc?.workspace?.dir || "";
+  const buildStepContractsMd = (refPath) =>
+    stepResolutions
+      .map(({ step, model, effort }) => `### Step: \`${step.id}\` (${step.name || step.id})\n\n${summarizeStepContract(step, model, effort, refPath, wfDir)}`)
+      .join("\n\n---\n\n");
+
+  if (strategy === "claude-code" || strategy === "codex" || strategy === "opencode") {
+    const stepDetails = buildStepContractsMd(workflowPath);
+    files.push({
+      path: profile.install.entrypointFile,
+      mode: "merge-section",
+      markerId: `agenticworkflow:${wfId}`,
+      content: `${overviewMd}\n\n## Step Contracts\n\n${stepDetails}\n`,
+    });
+  } else if (strategy === "antigravity") {
+    const skillDir = profile.install.skillDir.replace(/\{workflowId\}/g, wfId);
+    const stepDetails = buildStepContractsMd("references/workflow.yaml");
+    const skillMd = [
+      "---",
+      `name: ${wfId}`,
+      `description: ${escapeYamlScalar(doc?.metadata?.description || `Executes the ${wfName} AgenticWorkflow pipeline.`)}`,
+      "---",
+      "",
+      overviewMd,
+      "",
+      "## Step Contracts",
+      "",
+      stepDetails,
+      "",
+    ].join("\n");
+    files.push({
+      path: `${skillDir}/SKILL.md`,
+      mode: "write",
+      content: skillMd,
+    });
+  } else if (strategy === "hermes") {
+    const skillDir = profile.install.skillDir.replace(/\{workflowId\}/g, wfId);
+    const stepDetails = buildStepContractsMd(workflowPath);
+    const skillMd = [
+      "---",
+      `name: ${wfId}`,
+      `description: ${escapeYamlScalar(doc?.metadata?.description || `Hermes Agent skill for ${wfName}`)}`,
+      "---",
+      "",
+      overviewMd,
+      "",
+      "## Step Contracts",
+      "",
+      stepDetails,
+      "",
+    ].join("\n");
+    files.push({
+      path: `${skillDir}/SKILL.md`,
+      mode: "write",
+      content: skillMd,
+    });
+  } else if (strategy === "kiro") {
+    const steeringPath = profile.install.steeringPath.replace(/\{workflowId\}/g, wfId);
+    const stepDetails = buildStepContractsMd(workflowPath);
+    files.push({
+      path: steeringPath,
+      mode: "write",
+      content: `# Kiro Workflow Steering\n\n${overviewMd}\n\n## Step Contracts\n\n${stepDetails}\n`,
+    });
+  } else if (strategy === "bot-adapter") {
+    const adapterPath = profile.install.adapterPath.replace(/\{workflowId\}/g, wfId);
+    const adapterYaml = [
+      `# ${profile.name} adapter generated from AgenticWorkflow`,
+      `runtime: ${profile.id}`,
+      `workflow: ${workflowPath}`,
+      `workflowId: ${wfId}`,
+      "steps:",
+      ...stepResolutions.flatMap(({ step, model, effort }) => [
+        `  - id: ${step.id}`,
+        `    name: ${escapeYamlScalar(step.name || step.id)}`,
+        `    agent: ${escapeYamlScalar(step.executor?.agent || step.id)}`,
+        `    model: ${escapeYamlScalar(model.value)}`,
+        `    effort: ${escapeYamlScalar(effort.value)}`,
+      ]),
+      "",
+    ].join("\n");
+    files.push({
+      path: adapterPath,
+      mode: "write",
+      content: adapterYaml,
+    });
+  }
+
+  if (strategy !== "bot-adapter") {
+    const fullCmdInfo = getStepChatCommand(wfId, "", profile.id);
+    if (strategy !== "hermes") {
+      files.push({
+        path: fullCmdInfo.filePath,
+        mode: "write",
+        content: buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, stepResolutions),
+      });
+    }
+    for (const sr of stepResolutions) {
+      const stepCmdInfo = getStepChatCommand(wfId, sr.step.id, profile.id);
+      files.push({
+        path: stepCmdInfo.filePath,
+        mode: "write",
+        content: buildSingleStepCommandMarkdown(doc, sr, profile, workflowPath),
+      });
+    }
+  }
+
+  return { wfId, wfName, workflowPath, stepResolutions, files };
+}
+

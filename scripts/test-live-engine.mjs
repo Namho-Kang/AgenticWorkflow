@@ -27,7 +27,21 @@ import {
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
   validateBuilderDoc,
+  compileWorkflowToA2UIEnvelopes,
+  compileWorkflowToOpenUILang,
+  compileOpenUILibrarySpec,
+  generateInstallPlan,
+  mergeMarkedSection,
+  normalizeRuntimeId,
 } from "../core/builder-core.js";
+import { RUNTIME_PROFILES } from "../core/spec-meta.js";
+import {
+  buildFlowLayout,
+  computeWorkflowStepRanks,
+  computeDagLayers,
+  CARD_W,
+  CARD_H,
+} from "../core/flow-layout.js";
 import {
   substituteVars,
   joinPath,
@@ -54,6 +68,13 @@ import {
   waitMinimumDuration,
   stepCardRunActionMeta,
   buildRerunSeedState,
+  formatMinuteBucket,
+  globToRegExp,
+  parseGitLogCommits,
+  resolveSubworkflowCandidates,
+  buildProviderInvocation,
+  normalizeCheckpoint,
+  createCheckpointPayload,
 } from "../core/live-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2474,6 +2495,134 @@ steps:
   const graph = computeBuilderGraph(branchDoc.steps, { excludeForkLanes: true });
   assert.ok(graph.forkSourceIds.has("fork"));
   assert.ok(graph.forkStepIds.has("branch_a") && graph.forkStepIds.has("branch_b"));
+});
+
+test("Stage 3: Vixie cron matcher, timezone minute bucket, and shared live-engine utilities", () => {
+  // DOM + DOW OR semantics: Jan 15 2026 is Thursday (dow=4)
+  const jan15ThuUtc = new Date("2026-01-15T09:30:00Z");
+  assert.equal(matchesCron("30 9 15 jan mon", jan15ThuUtc, "UTC"), true, "DOM matches -> OR passes");
+  assert.equal(matchesCron("30 9 20 jan thu", jan15ThuUtc, "UTC"), true, "DOW matches -> OR passes");
+  assert.equal(matchesCron("30 9 20 jan mon", jan15ThuUtc, "UTC"), false);
+  // Sunday wrap-around 5-0 matches Fri/Sat/Sun (Jun 14 2026 is Sunday)
+  assert.equal(matchesCron("15 9 * * fri-sun", new Date("2026-06-14T09:15:00Z"), "UTC"), true);
+  assert.equal(formatMinuteBucket(new Date("2026-06-14T23:45:00Z"), "Asia/Seoul"), "2026-06-15 08:45");
+
+  assert.equal(globToRegExp("Feature_*.md").test("Feature_42.md"), true);
+  assert.equal(globToRegExp("Feature_*.md").test("Other_42.md"), false);
+  assert.deepEqual(parseGitLogCommits("abc123\tfeat: x\ndef456 fix y"), [
+    { sha: "abc123", subject: "feat: x" },
+    { sha: "def456", subject: "fix y" },
+  ]);
+  const subCands = resolveSubworkflowCandidates("review", { baseDir: "/wf", cwd: "/repo", repoRoot: "/tool" });
+  assert.ok(subCands.includes("/wf/review.yaml") && subCands.includes("/repo/.agenticWorkflows/review.yaml"));
+});
+
+test("Stage 3: buildProviderInvocation and canonical checkpoint normalization", () => {
+  const step = { id: "s1", executor: { agent: "reviewer", model: "opus", effort: "high" } };
+  const kiroInv = buildProviderInvocation("kiro", "/usr/local/bin/kiro-cli", step, "Do review", {
+    shortName: "Kiro",
+    efforts: ["low", "medium", "high"],
+  }, { headlessDirect: true });
+  assert.equal(kiroInv.kind, "kiro");
+  assert.ok(kiroInv.argv.includes("--no-interactive") && kiroInv.argv.includes("--trust-all-tools"));
+
+  const aliasInv = buildProviderInvocation("claude-code", "claude", { executor: { model: "sonnet-latest", effort: "medium" } }, "Hi", {
+    shortName: "Claude",
+    models: ["claude-sonnet-4-5"],
+    modelAliasMap: { "sonnet-latest": "claude-sonnet-4-5" },
+    efforts: ["low", "medium", "high"],
+  }, { headlessDirect: true });
+  assert.equal(aliasInv.model, "claude-sonnet-4-5");
+  assert.equal(aliasInv.warnings.length, 0);
+
+  const warnInv = buildProviderInvocation("claude-code", "claude", { executor: { model: "unknown-x" } }, "Hi", {
+    shortName: "Claude",
+    models: ["claude-sonnet-4-5"],
+  });
+  assert.equal(warnInv.model, "");
+  assert.equal(warnInv.warnings.length, 1);
+
+  const legCp = normalizeCheckpoint({
+    runId: "r1",
+    workflowId: "wf1",
+    status: "done",
+    stepTerminals: { plan: { agentId: "a1" } },
+    edgeRetryCounts: { "a->b": 2 },
+  });
+  assert.equal(legCp.status, "completed");
+  assert.deepEqual(legCp.stepAgents, { plan: { agentId: "a1" } });
+  assert.deepEqual(legCp.retryCounts, { "a->b": 2 });
+
+  const canon = createCheckpointPayload({
+    workflowId: "wf1",
+    runId: "r2",
+    status: "done",
+    retryCounts: new Map([["e1", 1]]),
+    completedSteps: new Set(["plan"]),
+  });
+  assert.equal(canon.status, "completed");
+  assert.deepEqual(canon.completedSteps, ["plan"]);
+  assert.deepEqual(canon.retryCounts, { e1: 1 });
+  assert.equal("edgeRetryCounts" in canon, false);
+});
+
+test("Stage 3: core/flow-layout.js produces 0-hex layouts, DAG layers, and labels", () => {
+  assert.equal(CARD_W, 264);
+  assert.equal(CARD_H, 152);
+  const wf = {
+    steps: [
+      { id: "start", name: "Start", trigger: { type: "manual" }, transitions: { on_pass: [{ parallel: ["a", "b"] }] } },
+      { id: "a", name: "Branch A", transitions: { on_pass: { goto: "join" } } },
+      { id: "b", name: "Branch B", transitions: { on_pass: { goto: "join" }, on_fail: { goto: "b", bounds: { max: 2 } } } },
+      { id: "join", name: "Join", trigger: { type: "after_step", from: ["a", "b"], join: "all" }, transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+  const ranks = computeWorkflowStepRanks(wf.steps);
+  assert.equal(ranks.labelByStep.get("start"), "1");
+  assert.equal(ranks.labelByStep.get("a"), "2A");
+  assert.equal(ranks.labelByStep.get("b"), "2B");
+  const layers = computeDagLayers(wf.steps);
+  assert.equal(layers.length, 3);
+  assert.deepEqual(layers[1].map((s) => s.id), ["a", "b"]);
+
+  const layoutTD = buildFlowLayout(wf, "TD");
+  const layoutLR = buildFlowLayout(wf, "LR", { viewMode: "yaml" });
+  assert.equal(layoutTD.nodes.length, 4);
+  assert.ok(layoutTD.totalWidth > 0 && layoutLR.totalHeight > 0);
+  assert.equal(/#[0-9a-f]{3,8}/i.test(JSON.stringify(layoutTD)), false, "flow-layout output must contain 0 hex colors");
+});
+
+test("Stage 3: canonical A2UI/OpenUI compilers and generateInstallPlan across runtimes", () => {
+  const wf = {
+    specVersion: "0.4",
+    kind: "AgenticWorkflow",
+    metadata: { id: "demo-stage3", name: "Demo Stage 3" },
+    workspace: { variables: ["ticket_id"] },
+    steps: [
+      { id: "plan", name: "Plan", trigger: { type: "manual" }, executor: { agent: "planner", modelPolicy: "reasoning", effort: "high" }, outputs: [{ name: "plan_{ticket_id}.md" }], transitions: { on_pass: { goto: "END" } } },
+    ],
+  };
+  const envelopes = compileWorkflowToA2UIEnvelopes(wf);
+  assert.equal(envelopes.length, 3);
+  assert.equal(envelopes[0].createSurface.surfaceId, "demo-stage3");
+  const openui = compileWorkflowToOpenUILang(wf);
+  assert.ok(openui.includes('VariableInput("ticket_id"'));
+  const libSpec = compileOpenUILibrarySpec(wf);
+  assert.equal(libSpec.root, "Stack");
+
+  assert.equal(normalizeRuntimeId("gemini"), "antigravity");
+  assert.equal(normalizeRuntimeId("Kiro CLI"), "kiro");
+  for (const rtId of ["claude-code", "kiro", "hermes", "antigravity"]) {
+    const profile = RUNTIME_PROFILES[rtId];
+    const plan = generateInstallPlan(wf, "specVersion: \"0.4\"\n", profile, { runtimes: RUNTIME_PROFILES });
+    assert.ok(plan.files.some((f) => f.path.endsWith(".yaml")));
+    assert.ok(plan.files.some((f) => f.path.includes("plan")));
+  }
+  const merged = mergeMarkedSection("# Doc\n", "awf:demo", "Hello");
+  assert.ok(merged.includes("<!-- awf:demo:start -->"));
+  const mergedAgain = mergeMarkedSection(merged, "awf:demo", "Updated");
+  assert.equal(mergedAgain.includes("Hello"), false);
+  assert.ok(mergedAgain.includes("Updated"));
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

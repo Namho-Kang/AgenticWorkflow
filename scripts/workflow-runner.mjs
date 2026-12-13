@@ -19,7 +19,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseYaml } from './install-workflow.mjs';
-import { getHerdrStatus, runHcCmd } from './herdr-bridge.mjs';
+import { getHerdrStatus, runStepInHc } from './herdr-bridge.mjs';
 import { SPEC_VERSION } from './spec-version.mjs';
 import {
   substituteVars,
@@ -36,7 +36,16 @@ import {
   parseJudgeVerdict,
   checkStepArtifacts,
   executeWorkflowGraph,
+  stripAnsi,
+  formatMinuteBucket,
+  matchesCron,
+  globToRegExp,
+  parseGitLogCommits,
+  resolveSubworkflowCandidates,
+  buildProviderInvocation,
 } from '../core/live-engine.js';
+
+export { matchesCron };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,203 +53,6 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 
 const MAX_SUBWORKFLOW_DEPTH = 6;
 const TERMINAL_STATES = new Set(['END', 'ABORT', 'HUMAN_ESCALATION']);
-
-const CRON_SHORTHANDS = {
-  '@yearly': '0 0 1 1 *',
-  '@annually': '0 0 1 1 *',
-  '@monthly': '0 0 1 * *',
-  '@weekly': '0 0 * * 0',
-  '@daily': '0 0 * * *',
-  '@midnight': '0 0 * * *',
-  '@hourly': '0 * * * *',
-};
-
-const MONTH_NAMES = {
-  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
-  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
-};
-
-const DOW_NAMES = {
-  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
-};
-
-const WEEKDAY_SHORT_MAP = {
-  Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
-};
-
-// ---------------------------------------------------------------------------
-// 5-Field Cron Expression Matcher (with IANA Timezone support)
-// ---------------------------------------------------------------------------
-
-function parseCronTokenValue(raw, { min, max, aliases = null, isDow = false }) {
-  const cleaned = String(raw || '').trim().toLowerCase();
-  if (!cleaned) return null;
-  if (aliases && Object.prototype.hasOwnProperty.call(aliases, cleaned)) {
-    return aliases[cleaned];
-  }
-  if (!/^\d+$/.test(cleaned)) return null;
-  const num = Number(cleaned);
-  if (!Number.isInteger(num)) return null;
-  const upper = isDow ? 7 : max;
-  if (num < min || num > upper) return null;
-  return num;
-}
-
-function parseCronField(fieldExpr, opts) {
-  const { min, max, isDow = false } = opts;
-  const trimmed = String(fieldExpr || '').trim();
-  if (!trimmed) return null;
-
-  const isWildcard = trimmed === '*';
-  const values = new Set();
-
-  const segments = trimmed.split(',');
-  for (const segRaw of segments) {
-    const seg = segRaw.trim();
-    if (!seg) return null;
-
-    const slashParts = seg.split('/');
-    if (slashParts.length > 2) return null;
-
-    const rangePart = slashParts[0];
-    let step = 1;
-    if (slashParts.length === 2) {
-      if (!/^\d+$/.test(slashParts[1])) return null;
-      step = Number(slashParts[1]);
-      if (!Number.isInteger(step) || step <= 0) return null;
-    }
-
-    let start;
-    let end;
-    if (rangePart === '*') {
-      start = min;
-      end = isDow ? 6 : max;
-    } else if (rangePart.includes('-')) {
-      const dashParts = rangePart.split('-');
-      if (dashParts.length !== 2) return null;
-      start = parseCronTokenValue(dashParts[0], opts);
-      end = parseCronTokenValue(dashParts[1], opts);
-      if (start === null || end === null) return null;
-      if (start > end) {
-        // Handle Sunday wrap-around like 5-0 -> 5-7
-        if (isDow && end === 0) {
-          end = 7;
-        } else {
-          return null;
-        }
-      }
-    } else {
-      const single = parseCronTokenValue(rangePart, opts);
-      if (single === null) return null;
-      start = single;
-      end = slashParts.length === 2 ? (isDow ? 7 : max) : single;
-    }
-
-    for (let v = start; v <= end; v += step) {
-      const normalized = isDow && v === 7 ? 0 : v;
-      if (normalized >= min && normalized <= max) {
-        values.add(normalized);
-      }
-    }
-  }
-
-  return values.size > 0 ? { values, isWildcard } : null;
-}
-
-function extractDatePartsInTimezone(date, timezone = null) {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return null;
-
-  const options = {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-    hourCycle: 'h23',
-  };
-  if (timezone) {
-    options.timeZone = timezone;
-  }
-
-  let parts;
-  try {
-    parts = new Intl.DateTimeFormat('en-US', options).formatToParts(d);
-  } catch {
-    return null;
-  }
-
-  const map = {};
-  for (const p of parts) {
-    if (p.type !== 'literal') map[p.type] = p.value;
-  }
-
-  const year = Number(map.year);
-  const month = Number(map.month);
-  const day = Number(map.day);
-  const hour = Number(map.hour) % 24;
-  const minute = Number(map.minute);
-  const dow = WEEKDAY_SHORT_MAP[map.weekday];
-
-  if (
-    !Number.isInteger(year) ||
-    !Number.isInteger(month) ||
-    !Number.isInteger(day) ||
-    !Number.isInteger(hour) ||
-    !Number.isInteger(minute) ||
-    dow === undefined
-  ) {
-    return null;
-  }
-
-  return { year, month, day, hour, minute, dow };
-}
-
-function formatMinuteBucket(date, timezone = null) {
-  const p = extractDatePartsInTimezone(date, timezone);
-  if (!p) return null;
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}`;
-}
-
-/**
- * Match a standard 5-field cron expression (`min hour dom mon dow`) against a Date,
- * optionally evaluated in an IANA timezone (e.g. `Asia/Seoul`, `UTC`, `America/New_York`).
- */
-export function matchesCron(cronExpr, date = new Date(), timezone = null) {
-  if (!cronExpr || typeof cronExpr !== 'string') return false;
-  const raw = cronExpr.trim();
-  if (!raw) return false;
-
-  const expanded = CRON_SHORTHANDS[raw.toLowerCase()] || raw;
-  const fields = expanded.split(/\s+/);
-  if (fields.length !== 5) return false;
-
-  const minSpec = parseCronField(fields[0], { min: 0, max: 59 });
-  const hourSpec = parseCronField(fields[1], { min: 0, max: 23 });
-  const domSpec = parseCronField(fields[2], { min: 1, max: 31 });
-  const monSpec = parseCronField(fields[3], { min: 1, max: 12, aliases: MONTH_NAMES });
-  const dowSpec = parseCronField(fields[4], { min: 0, max: 6, aliases: DOW_NAMES, isDow: true });
-
-  if (!minSpec || !hourSpec || !domSpec || !monSpec || !dowSpec) return false;
-
-  const parts = extractDatePartsInTimezone(date, timezone || null);
-  if (!parts) return false;
-
-  if (!minSpec.values.has(parts.minute)) return false;
-  if (!hourSpec.values.has(parts.hour)) return false;
-  if (!monSpec.values.has(parts.month)) return false;
-
-  const domMatches = domSpec.values.has(parts.day);
-  const dowMatches = dowSpec.values.has(parts.dow);
-
-  if (!domSpec.isWildcard && !dowSpec.isWildcard) {
-    // Classic Vixie cron semantics: when both DOM and DOW are restricted, either satisfies
-    return domMatches || dowMatches;
-  }
-  return domMatches && dowMatches;
-}
 
 // ---------------------------------------------------------------------------
 // Trigger & Workflow Discovery
@@ -522,123 +334,9 @@ function resolveProviderRuntime(runtimeId, step, catalog) {
   };
 }
 
-function buildProviderInvocation(runtimeId, binary, step, prompt, profile, { headlessDirect = false } = {}) {
-  const binLower = String(binary || '').toLowerCase();
-  const kind =
-    runtimeId === 'claude-code' || binLower.endsWith('/claude') || binLower === 'claude'
-      ? 'claude'
-      : runtimeId === 'antigravity' || binLower.endsWith('/agy') || binLower === 'agy'
-      ? 'agy'
-      : runtimeId === 'codex' || binLower.endsWith('/codex') || binLower === 'codex'
-      ? 'codex'
-      : runtimeId === 'opencode' || binLower.endsWith('/opencode') || binLower === 'opencode'
-      ? 'opencode'
-      : runtimeId === 'kiro' || binLower.endsWith('/kiro-cli') || binLower.endsWith('/kiro') || binLower === 'kiro-cli' || binLower === 'kiro'
-      ? 'kiro'
-      : runtimeId === 'hermes' || binLower.endsWith('/hermes') || binLower === 'hermes'
-      ? 'hermes'
-      : runtimeId === 'openbot' || binLower.endsWith('/openbot') || binLower === 'openbot'
-      ? 'openbot'
-      : runtimeId === 'grokbot' || binLower.endsWith('/grokbot') || binLower.endsWith('/grok') || binLower === 'grokbot' || binLower === 'grok'
-      ? 'grokbot'
-      : runtimeId === 'gemini' || binLower.endsWith('/gemini') || binLower === 'gemini'
-      ? 'gemini'
-      : runtimeId === 'pi' || binLower.endsWith('/pi') || binLower === 'pi'
-      ? 'pi'
-      : 'generic';
-
-  const rawModel = String(step?.executor?.model || '').trim();
-  const isGenericModel = !rawModel || /^(orchestrator|auto|default)$/i.test(rawModel);
-  let model = isGenericModel ? '' : rawModel;
-  if (model && profile?.modelAliasMap?.[model]) {
-    model = profile.modelAliasMap[model];
-  }
-  if (model && Array.isArray(profile?.models) && profile.models.length > 0 && !profile.models.includes(model)) {
-    const evergreen = Array.isArray(profile.evergreenAliases) ? profile.evergreenAliases : [];
-    if (!evergreen.includes(model)) {
-      model = '';
-    }
-  }
-
-  const rawEffort = String(step?.executor?.effort || '').trim().toLowerCase();
-  const validEfforts =
-    Array.isArray(profile?.efforts) && profile.efforts.length > 0
-      ? profile.efforts
-      : ['low', 'medium', 'high', 'xhigh', 'max'];
-  const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : '';
-
-  const rawAgent = String(step?.executor?.agent || '').trim();
-  const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : '';
-
-  const argv = [binary];
-  let postLaunchPrompt = null;
-
-  if (kind === 'claude') {
-    if (headlessDirect) argv.push('-p');
-    if (model) argv.push('--model', model);
-    if (effort) argv.push('--effort', effort);
-    if (agent) argv.push('--agent', agent);
-    argv.push(prompt);
-  } else if (kind === 'agy') {
-    if (model) argv.push('--model', model);
-    if (effort) argv.push('--effort', effort);
-    if (agent) argv.push('--agent', agent);
-    argv.push(headlessDirect ? '-p' : '-i', prompt);
-  } else if (kind === 'codex') {
-    if (headlessDirect) argv.push('exec');
-    if (model) argv.push('-m', model);
-    if (effort) argv.push('-c', `model_reasoning_effort=${effort}`);
-    argv.push(prompt);
-  } else if (kind === 'opencode') {
-    if (headlessDirect) argv.push('run');
-    if (model) argv.push('-m', model);
-    if (agent) argv.push('--agent', agent);
-    if (headlessDirect) argv.push(prompt);
-    else argv.push('--prompt', prompt);
-  } else if (kind === 'kiro') {
-    argv.push('chat');
-    if (headlessDirect) argv.push('--no-interactive', '--trust-all-tools');
-    if (model) argv.push('--model', model);
-    if (effort) argv.push('--effort', effort);
-    if (agent) argv.push('--agent', agent);
-    argv.push(prompt);
-  } else if (kind === 'hermes') {
-    argv.push('chat');
-    if (model) argv.push('--model', model);
-    if (headlessDirect) {
-      argv.push('-q', prompt);
-    } else {
-      postLaunchPrompt = prompt;
-    }
-  } else if (kind === 'openbot' || kind === 'grokbot') {
-    if (model) argv.push('--model', model);
-    argv.push(prompt);
-  } else if (kind === 'gemini') {
-    if (model) argv.push('-m', model);
-    argv.push(headlessDirect ? '-p' : '-i', prompt);
-  } else if (kind === 'pi') {
-    if (headlessDirect) argv.push('-p');
-    if (model) argv.push('--model', model);
-    if (effort) argv.push('--thinking', effort);
-    argv.push(prompt);
-  } else {
-    argv.push(prompt);
-  }
-
-  return { argv, postLaunchPrompt, kind, model, effort, agent };
-}
-
 // ---------------------------------------------------------------------------
-// Async Process & Herdr Core Helpers
+// Async Process Helper
 // ---------------------------------------------------------------------------
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function stripAnsi(str) {
-  return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, '');
-}
 
 function spawnAsync(
   command,
@@ -786,139 +484,6 @@ function spawnAsync(
   });
 }
 
-async function runAgentViaHerdrCore({ step, workflowId, cwd, prompt, runtimeId, binary, profile, timeoutSec, onLog }) {
-  const safeStep = String(step.id || 'step').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20).toLowerCase();
-  const safeWf = String(workflowId || 'workflow').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20);
-  const termName = `${safeStep}_${String(Date.now()).slice(-4)}_${crypto.randomBytes(1).toString('hex')}`.slice(0, 31);
-  const { argv, postLaunchPrompt, kind, model, effort } = buildProviderInvocation(
-    runtimeId,
-    binary,
-    step,
-    prompt,
-    profile,
-    {
-      headlessDirect: false,
-    }
-  );
-
-  onLog(`[Herdr Core] Launching persistent session "${termName}" (${kind}${model ? ` · ${model}` : ''}${effort ? ` · ${effort}` : ''})`);
-
-  const runArgs = [
-    'run',
-    '--bg',
-    '--json',
-    '--no-parent',
-    '--outlive-parent',
-    '--name',
-    termName,
-    '--cwd',
-    cwd,
-    '--label',
-    `awf_step=${step.id}`,
-    '--label',
-    `awf_wf=${safeWf}`,
-    '--',
-    ...argv,
-  ];
-
-  const launchRes = runHcCmd(runArgs, { timeout: 20000 });
-  if (!launchRes.ok) {
-    return {
-      ok: false,
-      backend: 'hc',
-      terminal: termName,
-      stdout: launchRes.stdout || '',
-      stderr: launchRes.stderr || '',
-      error: `hc run failed: ${launchRes.stderr || launchRes.stdout || `exit ${launchRes.status}`}`,
-    };
-  }
-
-  const launched = launchRes.data && typeof launchRes.data === 'object' ? launchRes.data : {};
-  const termAddr = launched.address || termName;
-  const initialTurn = Number(launched.turn) || 0;
-
-  if (postLaunchPrompt) {
-    runHcCmd(['wait', termAddr, '--timeout', '15'], { timeout: 20000 });
-    runHcCmd(['send', termAddr, postLaunchPrompt], { timeout: 15000 });
-  }
-
-  const deadline = Date.now() + timeoutSec * 1000;
-  let sawWorking = false;
-  let ok = false;
-  let error = null;
-
-  while (Date.now() < deadline) {
-    await sleep(500);
-    const getRes = runHcCmd(['get', termAddr, '--json'], { timeout: 10000 });
-    if (!getRes.ok || !getRes.data || typeof getRes.data !== 'object') {
-      continue;
-    }
-    const term = getRes.data;
-    const tStatus = term.status || null;
-    const tTurn = Number(term.turn) || 0;
-
-    if (term.state === 'finished') {
-      if (term.exit_code === 0 || (sawWorking && tTurn > initialTurn)) {
-        ok = true;
-      } else {
-        ok = false;
-        error = term.reason
-          ? `Herdr session ended (${term.reason}, exit ${term.exit_code})`
-          : `Herdr session exited with code ${term.exit_code}`;
-      }
-      break;
-    }
-
-    if (tStatus === 'working') {
-      sawWorking = true;
-      continue;
-    }
-
-    if (tStatus === 'error') {
-      ok = false;
-      error = 'Herdr agent session reported an error.';
-      break;
-    }
-
-    if ((sawWorking || tTurn > initialTurn) && (tStatus === 'done' || tStatus === 'idle')) {
-      await sleep(800);
-      const recheck = runHcCmd(['get', termAddr, '--json'], { timeout: 10000 });
-      if (recheck.ok && recheck.data?.status === 'working') {
-        continue;
-      }
-      ok = true;
-      break;
-    }
-  }
-
-  if (!ok && !error && Date.now() >= deadline) {
-    error = `Herdr session "${termAddr}" timed out after ${timeoutSec}s`;
-  }
-
-  const readRes = runHcCmd(['read', termAddr], { timeout: 15000 });
-  const transcript = typeof readRes.data === 'string' ? readRes.data : readRes.stdout || '';
-  const cleanLines = stripAnsi(transcript)
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim());
-  for (const line of cleanLines.slice(-80)) {
-    onLog(line, ok ? 'info' : 'error');
-  }
-  const detailSnippet = cleanLines.join('\n').slice(-600);
-  const fullError = !ok && error && detailSnippet ? `${error} — ${detailSnippet}` : error;
-
-  onLog(`[Herdr Core] Session "${termAddr}" ${ok ? 'completed' : `failed: ${fullError}`}`, ok ? 'ok' : 'error');
-
-  return {
-    ok,
-    backend: 'hc',
-    terminal: termAddr,
-    stdout: transcript,
-    stderr: fullError || '',
-    error: fullError,
-  };
-}
-
 async function executeAgentPrompt({
   step,
   workflowId,
@@ -945,7 +510,7 @@ async function executeAgentPrompt({
   if (useHerdr === true) {
     const hStatus = getHerdrStatus();
     if (hStatus.hc?.running) {
-      return runAgentViaHerdrCore({
+      return runStepInHc({
         step,
         workflowId,
         cwd,
@@ -1008,14 +573,6 @@ function normalizeArray(val) {
   return Array.isArray(val) ? val : [val];
 }
 
-function globToRegExp(pattern) {
-  const escaped = String(pattern || '')
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp(`^${escaped}$`);
-}
-
 /**
  * Zero-dependency wildcard glob matcher for a directory using `fs.readdirSync`.
  * Returns sorted full paths matching `pattern` inside `dir`.
@@ -1060,29 +617,7 @@ async function getGitCommitsSince(cwd, beforeSha) {
       timeoutMs: 10000,
     });
     if (res.exitCode !== 0 || res.error || res.timedOut) return [];
-    const commits = [];
-    for (const rawLine of res.stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const tabIdx = line.indexOf('\t');
-      if (tabIdx > 0) {
-        commits.push({
-          sha: line.slice(0, tabIdx).trim(),
-          subject: line.slice(tabIdx + 1).trim(),
-        });
-      } else {
-        const spaceIdx = line.indexOf(' ');
-        if (spaceIdx > 0) {
-          commits.push({
-            sha: line.slice(0, spaceIdx).trim(),
-            subject: line.slice(spaceIdx + 1).trim(),
-          });
-        } else {
-          commits.push({ sha: line, subject: '' });
-        }
-      }
-    }
-    return commits;
+    return parseGitLogCommits(res.stdout);
   } catch {
     return [];
   }
@@ -1102,27 +637,7 @@ function createReadFileAsync() {
 }
 
 function resolveSubWorkflowPath(usesValue, { baseDir, cwd }) {
-  const raw = String(usesValue || '').trim();
-  if (!raw) return null;
-
-  const candidates = [];
-  if (path.isAbsolute(raw)) {
-    candidates.push(raw);
-  } else {
-    if (baseDir) candidates.push(path.resolve(baseDir, raw));
-    if (cwd) candidates.push(path.resolve(cwd, raw));
-    candidates.push(path.resolve(REPO_ROOT, raw));
-
-    const exts = /\.ya?ml$/i.test(raw) ? [''] : ['.yaml', '.yml'];
-    for (const rootDir of [baseDir, cwd, REPO_ROOT].filter(Boolean)) {
-      for (const sub of ['.agenticWorkflows', 'local-workflows', 'examples']) {
-        for (const ext of exts) {
-          candidates.push(path.resolve(rootDir, sub, `${raw}${ext}`));
-        }
-      }
-    }
-  }
-
+  const candidates = resolveSubworkflowCandidates(usesValue, { baseDir, cwd, repoRoot: REPO_ROOT });
   for (const c of candidates) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;

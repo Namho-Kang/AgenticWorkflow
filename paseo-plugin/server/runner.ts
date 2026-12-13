@@ -29,12 +29,16 @@ import {
   checkStepArtifacts,
   evaluateCondition,
   executeWorkflowGraph,
+  formatMinuteBucket,
+  globToRegExp,
   loadStepOutputsContext,
   matchesCron,
   parseForEachItems,
+  parseGitLogCommits,
   parseJudgeVerdict,
   resolveEscalatedExecutor,
   resolveInjectPayload,
+  resolveSubworkflowCandidates,
   runWithConcurrencyAndDeps,
   selectPassEdge,
   substituteVars,
@@ -776,14 +780,6 @@ function normalizeArray<T>(val: T | T[] | null | undefined): T[] {
   return Array.isArray(val) ? val : [val];
 }
 
-function globToRegExp(pattern: string): RegExp {
-  const escaped = String(pattern || "")
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`);
-}
-
 async function listMatches(dir: string, pattern: string): Promise<string[]> {
   try {
     if (!dir || !fs.existsSync(dir)) return [];
@@ -837,29 +833,7 @@ async function getGitCommitsSince(
       timeout: 10_000,
       signal,
     });
-    const commits: Array<{ sha: string; subject: string }> = [];
-    for (const rawLine of (res.stdout || "").split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const tabIdx = line.indexOf("\t");
-      if (tabIdx > 0) {
-        commits.push({
-          sha: line.slice(0, tabIdx).trim(),
-          subject: line.slice(tabIdx + 1).trim(),
-        });
-      } else {
-        const spaceIdx = line.indexOf(" ");
-        if (spaceIdx > 0) {
-          commits.push({
-            sha: line.slice(0, spaceIdx).trim(),
-            subject: line.slice(spaceIdx + 1).trim(),
-          });
-        } else {
-          commits.push({ sha: line, subject: "" });
-        }
-      }
-    }
-    return commits;
+    return parseGitLogCommits(res.stdout || "");
   } catch {
     return [];
   }
@@ -912,25 +886,10 @@ function resolveSubWorkflowPath(
   usesValue: string,
   opts: { baseDir: string; cwd: string },
 ): string | null {
-  const raw = String(usesValue || "").trim();
-  if (!raw) return null;
-
-  const candidates: string[] = [];
-  if (path.isAbsolute(raw)) {
-    candidates.push(raw);
-  } else {
-    candidates.push(path.resolve(opts.baseDir, raw));
-    candidates.push(path.resolve(opts.cwd, raw));
-    const exts = /\.ya?ml$/i.test(raw) ? [""] : [".yaml", ".yml"];
-    for (const rootDir of [opts.baseDir, opts.cwd]) {
-      for (const sub of [".agenticWorkflows", "local-workflows", "examples"]) {
-        for (const ext of exts) {
-          candidates.push(path.resolve(rootDir, sub, `${raw}${ext}`));
-        }
-      }
-    }
-  }
-
+  const candidates = resolveSubworkflowCandidates(usesValue, {
+    baseDir: opts.baseDir,
+    cwd: opts.cwd,
+  });
   for (const c of candidates) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
@@ -1117,7 +1076,7 @@ class WorkspaceRunController {
 
   private snapshot: RunSnapshot;
   private readonly stepRunCounts = new Map<string, number>();
-  private readonly edgeRetryCounts = new Map<string, number>();
+  private readonly retryCounts = new Map<string, number>();
   private readonly completedSteps = new Set<string>();
   private readonly humanWaiters = new Map<string, (res: HumanDecisionResult) => void>();
   private readonly manualDoneWaiters = new Map<string, (res: ManualStepDoneResult) => void>();
@@ -1185,8 +1144,8 @@ class WorkspaceRunController {
       for (const [k, v] of Object.entries(checkpoint.stepRunCounts || {})) {
         this.stepRunCounts.set(k, v);
       }
-      for (const [k, v] of Object.entries(checkpoint.edgeRetryCounts || {})) {
-        this.edgeRetryCounts.set(k, v);
+      for (const [k, v] of Object.entries(checkpoint.retryCounts || {})) {
+        this.retryCounts.set(k, v);
       }
     } else if (!params.resume && params.startStepId && prevSnapshot) {
       const wfId = params.doc.metadata?.id || "workflow";
@@ -1327,8 +1286,8 @@ class WorkspaceRunController {
     if (this.superseded) return;
     const stepRunCountsObj: Record<string, number> = {};
     for (const [k, v] of this.stepRunCounts.entries()) stepRunCountsObj[k] = v;
-    const edgeRetryCountsObj: Record<string, number> = {};
-    for (const [k, v] of this.edgeRetryCounts.entries()) edgeRetryCountsObj[k] = v;
+    const retryCountsObj: Record<string, number> = {};
+    for (const [k, v] of this.retryCounts.entries()) retryCountsObj[k] = v;
 
     saveCheckpoint(this.workspaceCwd, {
       runId: this.runId,
@@ -1343,7 +1302,7 @@ class WorkspaceRunController {
       stepEscalation: { ...this.snapshot.stepEscalation },
       completedSteps: Array.from(this.completedSteps),
       stepRunCounts: stepRunCountsObj,
-      edgeRetryCounts: edgeRetryCountsObj,
+      retryCounts: retryCountsObj,
       currentStepId: this.currentStepId,
       updatedAt: new Date().toISOString(),
     });
@@ -1750,8 +1709,8 @@ class WorkspaceRunController {
       for (const id of result.completedSteps) this.completedSteps.add(id);
       this.stepRunCounts.clear();
       for (const [k, v] of result.stepRunCounts.entries()) this.stepRunCounts.set(k, v);
-      this.edgeRetryCounts.clear();
-      for (const [k, v] of result.retryCounts.entries()) this.edgeRetryCounts.set(k, v);
+      this.retryCounts.clear();
+      for (const [k, v] of result.retryCounts.entries()) this.retryCounts.set(k, v);
 
       if (this.abortController.signal.aborted || result.aborted) {
         this.snapshot.status = "aborted";
@@ -2282,7 +2241,7 @@ class WorkspaceRunController {
         for (const failEdge of normalizeArray(step.transitions?.on_fail)) {
           if (failEdge?.bounds?.scope === "per_attempt") {
             const edgeKey = failEdge.id || `${step.id}->${failEdge.goto || ""}`;
-            this.edgeRetryCounts.delete(edgeKey);
+            this.retryCounts.delete(edgeKey);
           }
         }
         this.snapshot.stepStatus[step.id] = "passed";
@@ -2329,7 +2288,7 @@ class WorkspaceRunController {
     return executeWorkflowGraph<WorkflowStep, PendingRetryState>(doc, {
       startStepId,
       initialCompletedSteps: trackOnSnapshot ? initialCompletedSteps : undefined,
-      initialRetryCounts: trackOnSnapshot ? this.edgeRetryCounts : undefined,
+      initialRetryCounts: trackOnSnapshot ? this.retryCounts : undefined,
       initialStepRunCounts: trackOnSnapshot ? this.stepRunCounts : undefined,
       maxTotalExecutions: MAX_STEPS_PER_RUN,
       isAborted: () => this.abortController.signal.aborted,
@@ -2389,7 +2348,7 @@ class WorkspaceRunController {
       }) => {
         if (trackOnSnapshot) {
           const edgeKey = failEdge.id || `${fromStep.id}->${failEdge.goto || ""}`;
-          this.edgeRetryCounts.set(edgeKey, attempt);
+          this.retryCounts.set(edgeKey, attempt);
         }
 
         // Resolve escalation (`model` + `effort: "+1"`) using live provider efforts if available
@@ -2875,7 +2834,6 @@ export class WorkflowRunnerManager {
 
   private tickCronScheduler(): void {
     const now = new Date();
-    const minuteBucket = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")} ${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
 
     // Prune dedup buckets older than 10 minutes
     const cutoff = Date.now() - 10 * 60_000;
@@ -2901,7 +2859,10 @@ export class WorkflowRunnerManager {
 
       const { schedules } = discoverTriggers(ws.cwd);
       for (const sched of schedules) {
-        if (!matchesCron(sched.cron, now, sched.timezone ?? null)) continue;
+        const tz = sched.timezone ?? null;
+        if (!matchesCron(sched.cron, now, tz)) continue;
+        const minuteBucket = formatMinuteBucket(now, tz);
+        if (!minuteBucket) continue;
         const dedupKey = `${ws.cwd}:${sched.workflowId}:${sched.stepId}:${minuteBucket}`;
         if (this.cronFiredBuckets.has(dedupKey)) continue;
         this.cronFiredBuckets.set(dedupKey, Date.now());

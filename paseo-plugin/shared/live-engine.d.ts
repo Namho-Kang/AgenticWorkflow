@@ -359,6 +359,11 @@ export interface WorkflowGraphResult {
   stepRunCounts: Map<string, number>;
 }
 
+export declare const LIVE_TERMINAL_STATES: Set<string>;
+export declare function stripExtension(name: string): string;
+export declare function stripAnsi(text: string): string;
+export declare function resolveDottedSegments(root: unknown, segments: string[]): unknown;
+
 export declare function extractTextFields(
   text: string,
 ): Record<string, string | number | boolean | null>;
@@ -438,6 +443,10 @@ export declare function checkStepArtifacts(
   readFile?: ReadFileFn | null,
   extraCtx?: EngineExtraCtx,
 ): Promise<ArtifactCheckResult>;
+export declare function formatMinuteBucket(
+  date?: Date | number | string,
+  timezone?: string | null,
+): string | null;
 export declare function matchesCron(
   cronExpr: string | null | undefined,
   date?: Date | number | string,
@@ -518,3 +527,60 @@ export declare function buildRerunSeedState<TAgent = unknown, TEsc = unknown>(
     retryCounts?: Record<string, number> | Map<string, number> | null;
   },
 ): RerunSeedState<TAgent, TEsc>;
+
+export declare function globToRegExp(pattern: string): RegExp;
+export declare function parseGitLogCommits(stdout: string): Array<{ sha: string; subject: string }>;
+export declare function resolveSubworkflowCandidates(
+  usesValue: string,
+  opts?: { baseDir?: string; cwd?: string; repoRoot?: string },
+): string[];
+
+export interface ProviderInvocationResult {
+  argv: string[];
+  postLaunchPrompt: string | null;
+  warnings: string[];
+  kind: string;
+  model: string;
+  effort: string;
+  agent: string;
+}
+
+export declare function buildProviderInvocation(
+  runtimeId: string | null | undefined,
+  binary: string,
+  step: EngineWorkflowStep | null | undefined,
+  prompt: string,
+  profile?: RuntimeEffortProfile & {
+    shortName?: string;
+    models?: string[];
+    evergreenAliases?: string[];
+    modelAliasMap?: Record<string, string>;
+  },
+  options?: { headlessDirect?: boolean },
+): ProviderInvocationResult;
+
+export interface CanonicalCheckpoint {
+  version: number;
+  runId: string;
+  workflowId: string;
+  filePath: string | null;
+  mode: "dry-run" | "live";
+  status: string;
+  selectedProvider: string | null;
+  varValues: Record<string, string>;
+  stepStatus: Record<string, string>;
+  stepAgents: Record<string, unknown>;
+  stepEscalation: Record<string, unknown>;
+  completedSteps: string[];
+  stepRunCounts: Record<string, number>;
+  retryCounts: Record<string, number>;
+  currentStepId: string | null;
+  updatedAt: string;
+}
+
+export declare function normalizeCheckpoint(
+  raw: Record<string, unknown> | null | undefined,
+  defaults?: { status?: string; runId?: string; workflowId?: string; filePath?: string | null },
+): CanonicalCheckpoint | null;
+
+export declare function createCheckpointPayload(fields?: Record<string, unknown>): CanonicalCheckpoint;

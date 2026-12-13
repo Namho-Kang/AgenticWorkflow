@@ -39,6 +39,14 @@ export declare function splitFilenameParts(rawName: string): {
   ext: string;
 };
 export declare function joinFilenameParts(stem: string, varName: string, ext: string): string;
+export declare function splitBaseAndExt(rawName: string): { base: string; ext: string };
+export declare function joinBaseAndExt(base: string, ext: string): string;
+export declare function splitArtifactFilename(fullName: string): {
+  stem: string;
+  varName: string;
+  ext: string;
+};
+export declare function composeArtifactFilename(stem: string, varName: string, ext: string): string;
 export declare function toTitleCase(str: string): string;
 export declare function humanizeIdentifier(id: string): string;
 export declare function humanizeAgentName(agentId: string): string;
@@ -193,3 +201,133 @@ export declare function buildRuntimeInstallSummary(
   doc: WorkflowDoc | null | undefined,
   runtimeId?: string,
 ): string;
+
+export interface A2UIEnvelope {
+  createSurface?: { surfaceId: string; root: string };
+  updateComponents?: { surfaceId: string; components: Array<Record<string, unknown>> };
+  updateDataModel?: { surfaceId: string; contents: Array<Record<string, unknown>> };
+}
+
+export interface OpenUILibrarySpec {
+  $schema: string;
+  id: string;
+  version: string;
+  root: string;
+  components: Record<string, { props: string[]; description: string }>;
+  actions: Record<string, { description: string; params: string[] }>;
+}
+
+export declare function compileWorkflowToA2UIEnvelopes(
+  doc: WorkflowDoc | null | undefined,
+): A2UIEnvelope[];
+export declare function compileWorkflowToOpenUILang(doc: WorkflowDoc | null | undefined): string;
+export declare function compileOpenUILibrarySpec(
+  doc: WorkflowDoc | null | undefined,
+  specVersion?: string,
+): OpenUILibrarySpec;
+
+export interface InstallRuntimeProfile {
+  id: string;
+  name: string;
+  shortName?: string;
+  description?: string;
+  models?: string[];
+  efforts?: string[];
+  noEffortModels?: string[];
+  defaultModel?: string;
+  defaultEffort?: string;
+  modelTierMap?: Record<string, string>;
+  modelAliasMap?: Record<string, string>;
+  effortFallbackMap?: Record<string, string>;
+  install: {
+    strategy: string;
+    summary: string;
+    workflowPath: string;
+    entrypointFile?: string;
+    skillDir?: string;
+    steeringPath?: string;
+    adapterPath?: string;
+  };
+}
+
+export interface ResolvedValue {
+  value: string;
+  mappedFrom: string | null;
+  orchestratorManaged?: boolean;
+  managed?: boolean;
+}
+
+export interface StepResolution {
+  step: WorkflowStep;
+  model: ResolvedValue;
+  effort: ResolvedValue;
+}
+
+export interface InstallPlanFile {
+  path: string;
+  mode: "write" | "merge-section";
+  markerId?: string;
+  content: string;
+}
+
+export interface InstallPlan {
+  wfId: string;
+  wfName: string;
+  workflowPath: string;
+  stepResolutions: StepResolution[];
+  files: InstallPlanFile[];
+}
+
+export declare function normalizeRuntimeId(rawRuntimeId: string | null | undefined): string;
+export declare function inferKnownModelTier(
+  rawModel: string | null | undefined,
+  allRuntimes?: Record<string, InstallRuntimeProfile> | InstallRuntimeProfile[] | null,
+): string | null;
+export declare function resolveModelForRuntime(
+  step: WorkflowStep | null | undefined,
+  profile: Partial<InstallRuntimeProfile> | null | undefined,
+  options?: { runtimes?: Record<string, InstallRuntimeProfile> | InstallRuntimeProfile[] | null },
+): ResolvedValue;
+export declare function resolveEffortForRuntime(
+  step: WorkflowStep | null | undefined,
+  profile: Partial<InstallRuntimeProfile> | null | undefined,
+  resolvedModel?: ResolvedValue | null,
+  options?: { runtimes?: Record<string, InstallRuntimeProfile> | InstallRuntimeProfile[] | null },
+): ResolvedValue;
+export declare function escapeYamlScalar(str: unknown): string;
+export declare function summarizeStepContract(
+  step: WorkflowStep,
+  resolvedModel: ResolvedValue,
+  resolvedEffort: ResolvedValue,
+  workflowPath: string,
+  workflowDir?: string,
+): string;
+export declare function buildWorkflowOverviewMarkdown(
+  doc: WorkflowDoc | null | undefined,
+  profile: InstallRuntimeProfile,
+  workflowPath: string,
+  stepResolutions: StepResolution[],
+): string;
+export declare function buildSingleStepCommandMarkdown(
+  doc: WorkflowDoc | null | undefined,
+  stepResolution: StepResolution,
+  profile: InstallRuntimeProfile,
+  workflowPath: string,
+): string;
+export declare function buildFullWorkflowCommandMarkdown(
+  doc: WorkflowDoc | null | undefined,
+  profile: InstallRuntimeProfile,
+  workflowPath: string,
+  stepResolutions: StepResolution[],
+): string;
+export declare function mergeMarkedSection(
+  existingContent: string,
+  markerId: string,
+  sectionContent: string,
+): string;
+export declare function generateInstallPlan(
+  doc: WorkflowDoc,
+  rawYaml: string,
+  profile: InstallRuntimeProfile,
+  options?: { runtimes?: Record<string, InstallRuntimeProfile> | InstallRuntimeProfile[] | null },
+): InstallPlan;

@@ -18,7 +18,7 @@ import {
   checking,
   notify,
 } from "herdr";
-import { buildFlowLayoutAndSvg } from "./flow-layout.js";
+import { buildFlowLayout, CARD_W, CARD_H } from "./flow-layout.js";
 import { REPO_ROOT, NODE_BIN, SHELL_BIN, SPEC_VERSION } from "./config.js";
 import {
   substituteVars,
@@ -35,8 +35,15 @@ import {
   buildJudgePrompt,
   parseJudgeVerdict,
   checkStepArtifacts,
+  formatMinuteBucket,
   matchesCron,
   executeWorkflowGraph,
+  globToRegExp,
+  parseGitLogCommits,
+  resolveSubworkflowCandidates,
+  buildProviderInvocation,
+  normalizeCheckpoint,
+  createCheckpointPayload,
   DRY_RUN_MIN_STEP_MS,
   DRY_RUN_MIN_SUBSTEP_MS,
   RUNNING_BORDER_ANIM,
@@ -493,13 +500,13 @@ export default class AgenticWorkflowCanvas extends View {
       const pat = String(pattern || "");
       if (!pat || !pat.includes("*")) return [];
       const targetDir = dir ? joinPath(cwd || ".", dir) : cwd || ".";
+      const rxSource = globToRegExp(pat).source;
       const script =
         "const fs=require('fs'),path=require('path');" +
-        "const d=process.argv[1],p=process.argv[2];" +
-        "const rx=new RegExp('^'+p.replace(/[.+^${}()|[\\]\\\\]/g,'\\\\$&').replace(/\\*/g,'.*')+'$');" +
+        "const d=process.argv[1],rx=new RegExp(process.argv[2]);" +
         "try{const out=fs.readdirSync(d).filter(f=>rx.test(f)).sort().map(f=>path.join(d,f));process.stdout.write(JSON.stringify(out));}catch(_){process.stdout.write('[]');}";
       try {
-        const res = await exec(NODE_BIN, ["-e", script, targetDir, pat]);
+        const res = await exec(NODE_BIN, ["-e", script, targetDir, rxSource]);
         if (res.code === 0 && res.stdout) {
           const arr = JSON.parse(res.stdout);
           return Array.isArray(arr) ? arr : [];
@@ -518,32 +525,11 @@ export default class AgenticWorkflowCanvas extends View {
     return "";
   }
 
-  parseGitLogCommits(stdout) {
-    if (!stdout || typeof stdout !== "string") return [];
-    const commits = [];
-    for (const rawLine of stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const tabIdx = line.indexOf("\t");
-      if (tabIdx > 0) {
-        const sha = line.slice(0, tabIdx).trim();
-        const subject = line.slice(tabIdx + 1).trim();
-        if (sha) commits.push({ sha, subject });
-      } else {
-        const spaceIdx = line.indexOf(" ");
-        const sha = spaceIdx > 0 ? line.slice(0, spaceIdx).trim() : line;
-        const subject = spaceIdx > 0 ? line.slice(spaceIdx + 1).trim() : "";
-        if (sha) commits.push({ sha, subject });
-      }
-    }
-    return commits;
-  }
-
   async getGitCommitsSince(cwd, beforeSha) {
     if (!cwd || !beforeSha || checking()) return [];
     try {
       const res = await exec("git", ["log", "--format=%H\t%s", `${beforeSha}..HEAD`], { cwd });
-      if (res.code === 0 && res.stdout) return this.parseGitLogCommits(res.stdout);
+      if (res.code === 0 && res.stdout) return parseGitLogCommits(res.stdout);
     } catch (_) {}
     return [];
   }
@@ -553,13 +539,13 @@ export default class AgenticWorkflowCanvas extends View {
     try {
       const up = await exec("git", ["log", "--format=%H\t%s", "@{u}..HEAD"], { cwd });
       if (up.code === 0 && up.stdout && up.stdout.trim()) {
-        return this.parseGitLogCommits(up.stdout);
+        return parseGitLogCommits(up.stdout);
       }
     } catch (_) {}
     try {
       const head = await exec("git", ["log", "-n", "1", "--format=%H\t%s", "HEAD"], { cwd });
       if (head.code === 0 && head.stdout && head.stdout.trim()) {
-        return this.parseGitLogCommits(head.stdout);
+        return parseGitLogCommits(head.stdout);
       }
     } catch (_) {}
     return [];
@@ -568,7 +554,7 @@ export default class AgenticWorkflowCanvas extends View {
   saveCheckpoint(cwd, payload) {
     if (!cwd || checking()) return Promise.resolve();
     const targetPath = joinPath(cwd, ".agenticWorkflows/.runs/latest.json");
-    const jsonStr = JSON.stringify({ ...payload, updatedAt: new Date().toISOString() }, null, 2);
+    const jsonStr = JSON.stringify(createCheckpointPayload({ ...payload, updatedAt: new Date().toISOString() }), null, 2);
     const script =
       "const fs=require('fs'),path=require('path');" +
       "const dest=process.argv[1],data=process.argv[2];" +
@@ -596,7 +582,12 @@ export default class AgenticWorkflowCanvas extends View {
       return null;
     }
     try {
-      const cp = JSON.parse(raw);
+      const cp = normalizeCheckpoint(JSON.parse(raw));
+      if (!cp) {
+        this.resumableCheckpoint = null;
+        if (cx) cx.notify();
+        return null;
+      }
       const wfId = doc?.metadata?.id || "";
       const matchesFile = Boolean(filePath && cp.filePath && cp.filePath === filePath);
       const matchesId = Boolean(wfId && cp.workflowId && cp.workflowId === wfId);
@@ -681,97 +672,6 @@ export default class AgenticWorkflowCanvas extends View {
     const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || this.liveCliBinary;
     const profile = (selectedRt && this.runtimeProfiles?.[selectedRt]) || {};
     return { selectedRt, binary, profile };
-  }
-
-  buildProviderArgv(runtimeId, binary, step, prompt) {
-    const warnings = [];
-    const profile = this.runtimeProfiles?.[runtimeId] || {};
-    const rtName = profile.shortName || runtimeId || "provider";
-    const binLower = String(binary || "").toLowerCase();
-    const kind =
-      runtimeId === "claude-code" || binLower.endsWith("/claude") || binLower === "claude"
-        ? "claude"
-        : runtimeId === "antigravity" || binLower.endsWith("/agy") || binLower === "agy"
-        ? "agy"
-        : runtimeId === "codex" || binLower.endsWith("/codex") || binLower === "codex"
-        ? "codex"
-        : runtimeId === "opencode" || binLower.endsWith("/opencode") || binLower === "opencode"
-        ? "opencode"
-        : runtimeId === "kiro" || binLower.endsWith("/kiro-cli") || binLower.endsWith("/kiro") || binLower === "kiro-cli" || binLower === "kiro"
-        ? "kiro"
-        : runtimeId === "hermes" || binLower.endsWith("/hermes") || binLower === "hermes"
-        ? "hermes"
-        : runtimeId === "openbot" || binLower.endsWith("/openbot") || binLower === "openbot"
-        ? "openbot"
-        : runtimeId === "grokbot" || binLower.endsWith("/grokbot") || binLower.endsWith("/grok") || binLower === "grokbot" || binLower === "grok"
-        ? "grokbot"
-        : runtimeId === "gemini" || binLower.endsWith("/gemini") || binLower === "gemini"
-        ? "gemini"
-        : runtimeId === "pi" || binLower.endsWith("/pi") || binLower === "pi"
-        ? "pi"
-        : "generic";
-
-    const rawModel = String(step.executor?.model || "").trim();
-    const isGenericModel = !rawModel || /^(orchestrator|auto|default)$/i.test(rawModel);
-    let model = isGenericModel ? "" : rawModel;
-    if (model && Array.isArray(profile.models) && profile.models.length > 0 && !profile.models.includes(model)) {
-      warnings.push(`Model "${model}" is not in ${rtName}'s detected catalog; using ${rtName} default.`);
-      model = "";
-    }
-
-    const rawEffort = String(step.executor?.effort || "").trim().toLowerCase();
-    const validEfforts = Array.isArray(profile.efforts) && profile.efforts.length > 0
-      ? profile.efforts
-      : ["low", "medium", "high", "xhigh", "max"];
-    const effort = rawEffort && validEfforts.includes(rawEffort) ? rawEffort : "";
-
-    const rawAgent = String(step.executor?.agent || "").trim();
-    const agent = rawAgent && !/^(orchestrator|default|auto)$/i.test(rawAgent) ? rawAgent : "";
-
-    const argv = [binary];
-    let postLaunchPrompt = null;
-    if (kind === "claude") {
-      if (model) argv.push("--model", model);
-      if (effort) argv.push("--effort", effort);
-      if (agent) argv.push("--agent", agent);
-      argv.push(prompt);
-    } else if (kind === "agy") {
-      if (model) argv.push("--model", model);
-      if (effort) argv.push("--effort", effort);
-      if (agent) argv.push("--agent", agent);
-      argv.push("-i", prompt);
-    } else if (kind === "codex") {
-      if (model) argv.push("-m", model);
-      if (effort) argv.push("-c", `model_reasoning_effort=${effort}`);
-      argv.push(prompt);
-    } else if (kind === "opencode") {
-      if (model) argv.push("-m", model);
-      if (agent) argv.push("--agent", agent);
-      argv.push("--prompt", prompt);
-    } else if (kind === "kiro") {
-      argv.push("chat");
-      if (model) argv.push("--model", model);
-      if (effort) argv.push("--effort", effort);
-      if (agent) argv.push("--agent", agent);
-      argv.push(prompt);
-    } else if (kind === "hermes") {
-      argv.push("chat");
-      if (model) argv.push("--model", model);
-      postLaunchPrompt = prompt;
-    } else if (kind === "openbot" || kind === "grokbot") {
-      if (model) argv.push("--model", model);
-      argv.push(prompt);
-    } else if (kind === "gemini") {
-      if (model) argv.push("-m", model);
-      argv.push("-i", prompt);
-    } else if (kind === "pi") {
-      if (model) argv.push("--model", model);
-      if (effort) argv.push("--thinking", effort);
-      argv.push(prompt);
-    } else {
-      argv.push(prompt);
-    }
-    return { argv, postLaunchPrompt, warnings, kind, model, effort, agent };
   }
 
   focusStepSession(stepId) {
@@ -915,11 +815,13 @@ export default class AgenticWorkflowCanvas extends View {
     allowManualDone = true,
     updateCardStatus = true,
   }) {
-    const { argv, postLaunchPrompt, warnings, model, effort } = this.buildProviderArgv(
+    const { argv, postLaunchPrompt, warnings, model, effort } = buildProviderInvocation(
       selectedRt,
       binary,
       executorStep,
-      prompt
+      prompt,
+      this.runtimeProfiles?.[selectedRt] || {},
+      { headlessDirect: false },
     );
     for (const w of warnings) appendLog(logStepId, `[Live] ${w}`, "warn");
 
@@ -1145,36 +1047,13 @@ export default class AgenticWorkflowCanvas extends View {
   async loadSubWorkflow(usesExpr, currentFilePath, cwd, varValues, extraCtx) {
     const raw = substituteVars(String(usesExpr || ""), varValues, extraCtx).trim();
     if (!raw) return { error: "Empty uses path" };
-    const candidates = [];
-    const addWithExts = (p) => {
-      if (!p) return;
-      candidates.push(p);
-      if (!/\.(ya?ml)$/i.test(p)) {
-        candidates.push(`${p}.yaml`, `${p}.yml`);
-      }
-    };
-    if (raw.startsWith("/")) {
-      addWithExts(raw);
-    } else {
-      const curDir =
-        currentFilePath && currentFilePath.includes("/")
-          ? currentFilePath.slice(0, currentFilePath.lastIndexOf("/"))
-          : "";
-      if (curDir) addWithExts(joinPath(curDir, raw));
-      if (cwd) {
-        addWithExts(joinPath(cwd, raw));
-        addWithExts(joinPath(cwd, `.agenticWorkflows/${raw}`));
-        addWithExts(joinPath(cwd, `local-workflows/${raw}`));
-      }
-      addWithExts(joinPath(REPO_ROOT, raw));
-      addWithExts(joinPath(REPO_ROOT, `examples/${raw}`));
-      addWithExts(joinPath(REPO_ROOT, `local-workflows/${raw}`));
-    }
-    const seen = new Set();
+    const curDir =
+      currentFilePath && currentFilePath.includes("/")
+        ? currentFilePath.slice(0, currentFilePath.lastIndexOf("/"))
+        : "";
+    const candidates = resolveSubworkflowCandidates(raw, { baseDir: curDir, cwd, repoRoot: REPO_ROOT });
     let lastErr = "";
     for (const fp of candidates) {
-      if (seen.has(fp)) continue;
-      seen.add(fp);
       try {
         const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse", fp]);
         if (res.code === 0 && res.stdout) {
@@ -1900,18 +1779,19 @@ export default class AgenticWorkflowCanvas extends View {
       listCommits,
     });
 
-    const buildCheckpointPayload = (status) => ({
-      workflowId,
-      filePath: filePath || "",
-      runId: activeRunId,
-      mode,
-      status,
-      completedSteps: Array.from(completedSteps),
-      stepStatus: { ...(getOrInitSharedState().stepStatus || {}) },
-      retryCounts: Object.fromEntries(retryCounts.entries()),
-      stepRunCounts: Object.fromEntries(stepRunCounts.entries()),
-      varValues: { ...(varValues || {}) },
-    });
+    const buildCheckpointPayload = (status) =>
+      createCheckpointPayload({
+        workflowId,
+        filePath: filePath || "",
+        runId: activeRunId,
+        mode,
+        status,
+        completedSteps,
+        stepStatus: { ...(getOrInitSharedState().stepStatus || {}) },
+        retryCounts,
+        stepRunCounts,
+        varValues: { ...(varValues || {}) },
+      });
 
     const persistCheckpoint = (status) => {
       if (isSub || isSuperseded()) return;
@@ -2236,7 +2116,7 @@ export default class AgenticWorkflowCanvas extends View {
         const doneSet = new Set(pausedSnap.completedSteps);
         this.resumableCheckpoint = steps.some((s) => !doneSet.has(s.id)) ? pausedSnap : null;
       } else {
-        this.saveCheckpoint(cwd, buildCheckpointPayload(ok ? "done" : "failed"));
+        this.saveCheckpoint(cwd, buildCheckpointPayload(ok ? "completed" : "failed"));
         this.resumableCheckpoint = null;
       }
       this.activeRunCheckpoint = null;
@@ -2455,7 +2335,10 @@ export default class AgenticWorkflowCanvas extends View {
             const tz = entryTrig.timezone || null;
             if (matchesCron(entryTrig.cron, now, tz)) {
               const wfId = cur.doc?.metadata?.id || "workflow";
-              const minuteKey = `${wfId}@${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${now.getMinutes()}`;
+              const bucket =
+                formatMinuteBucket(now, tz) ||
+                `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${now.getMinutes()}`;
+              const minuteKey = `${wfId}@${bucket}`;
               if (this.lastCronFireKey !== minuteKey && cur.runStatus !== "running" && cur.runStatus !== "paused") {
                 this.lastCronFireKey = minuteKey;
                 appendLog("", `[Schedule] ⏱ Cron "${entryTrig.cron}" matched — launching workflow…`, "ok");
@@ -3006,7 +2889,7 @@ export default class AgenticWorkflowCanvas extends View {
     const doc = st.doc || DEFAULT_DEMO_WORKFLOW;
     const key = `${st.revision || 0}:${this.direction}:${(doc.steps || []).length}:${doc.metadata?.id || ""}`;
     if (this.lastLayoutKey !== key || !this.flowLayout) {
-      this.flowLayout = buildFlowLayoutAndSvg(doc, this.direction);
+      this.flowLayout = buildFlowLayout(doc, this.direction);
       this.lastLayoutKey = key;
     }
     return this.flowLayout;
@@ -3525,6 +3408,28 @@ export default class AgenticWorkflowCanvas extends View {
                   const totalW = sc(fl.totalWidth);
                   const totalH = sc(fl.totalHeight);
                   const arrowFont = Math.max(9, Math.round(14 * z));
+                  const TONE_COLOR = {
+                    neutral: "#5b6678",
+                    pass: "#5b6678",
+                    fail: "#f87171",
+                    skip: "#38bdf8",
+                    warn: "#fbbf24",
+                  };
+                  const BADGE_TEXT_COLOR = {
+                    neutral: "#d1d7e2",
+                    pass: "#d1d7e2",
+                    fail: "#fca5a5",
+                    skip: "#7dd3fc",
+                    warn: "#fcd34d",
+                  };
+                  const PILL_STYLES = {
+                    start: { bg: "#1d2027", border: "#3a4150", text: "#f3f4f6" },
+                    end: { bg: "#16181d", border: "#5b6678", text: "#d1d7e2" },
+                    abort: { bg: "#16181d", border: "#f87171", text: "#fca5a5" },
+                    escalation: { bg: "#16181d", border: "#fbbf24", text: "#fcd34d" },
+                  };
+                  const toneStroke = (tone) => TONE_COLOR[tone] || TONE_COLOR.neutral;
+                  const toneText = (tone) => BADGE_TEXT_COLOR[tone] || BADGE_TEXT_COLOR.neutral;
                   return div()
                     .relative()
                     .w(totalW)
@@ -3535,7 +3440,8 @@ export default class AgenticWorkflowCanvas extends View {
                     // 1. Outer-lane U-loops (crimson dashed Retry Loops & sky-blue dashed Bypass/Skip arrows)
                     .children(
                       (fl.primitives?.uLoops || []).map((u, i) => {
-                        const el = div().id(`ul-${i}`).absolute().left(sc(u.x)).top(sc(u.y)).w(sc(u.w)).h(sc(u.h)).border_dashed().border_color(u.color);
+                        const col = toneStroke(u.tone);
+                        const el = div().id(`ul-${i}`).absolute().left(sc(u.x)).top(sc(u.y)).w(sc(u.w)).h(sc(u.h)).border_dashed().border_color(col);
                         if (u.side === "left") return el.border_l_2().border_t_2().border_b_2().rounded_l(Math.max(4, sc(10)));
                         if (u.side === "right") return el.border_r_2().border_t_2().border_b_2().rounded_r(Math.max(4, sc(10)));
                         if (u.side === "top") return el.border_t_2().border_l_2().border_r_2().rounded_t(Math.max(4, sc(10)));
@@ -3545,12 +3451,12 @@ export default class AgenticWorkflowCanvas extends View {
                     // 2. Horizontal & Vertical dashed stems, fork/join buses, arm extensions
                     .children(
                       (fl.primitives?.hLines || []).map((l, i) =>
-                        div().id(`hl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(Math.max(2, sc(l.w))).h(2).border_t_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
+                        div().id(`hl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(Math.max(2, sc(l.w))).h(2).border_t_2().border_color(toneStroke(l.tone)).when(l.dashed, (e) => e.border_dashed())
                       )
                     )
                     .children(
                       (fl.primitives?.vLines || []).map((l, i) =>
-                        div().id(`vl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(2).h(Math.max(2, sc(l.h))).border_l_2().border_color(l.color).when(l.dashed, (e) => e.border_dashed())
+                        div().id(`vl-${i}`).absolute().left(sc(l.x)).top(sc(l.y)).w(2).h(Math.max(2, sc(l.h))).border_l_2().border_color(toneStroke(l.tone)).when(l.dashed, (e) => e.border_dashed())
                       )
                     )
                     // 3. Crisp bold solid triangle arrowheads at exact edge endpoints
@@ -3559,17 +3465,18 @@ export default class AgenticWorkflowCanvas extends View {
                         const glyph = a.dir === "down" ? "▼" : a.dir === "up" ? "▲" : a.dir === "right" ? "▶" : "◀";
                         const ox = a.dir === "right" ? -sc(12) : a.dir === "left" ? -1 : -sc(7);
                         const oy = a.dir === "down" ? -sc(13) : a.dir === "up" ? -2 : -sc(9);
-                        return div().id(`ar-${i}`).absolute().left(sc(a.x) + ox).top(sc(a.y) + oy).text_size(arrowFont).text_color(a.color).child(glyph);
+                        return div().id(`ar-${i}`).absolute().left(sc(a.x) + ox).top(sc(a.y) + oy).text_size(arrowFont).text_color(toneStroke(a.tone)).child(glyph);
                       })
                     )
                     // 4. Start, Complete Workflow, and Side Terminal pills
                     .children(
-                      (fl.primitives?.pills || []).map((p, i) =>
-                        div().id(`pl-${i}`).absolute().left(sc(p.x)).top(sc(p.y)).w(sc(p.w)).h(sc(p.h)).rounded_full()
-                          .bg(p.bg).border_1().border_color(p.borderColor)
-                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(11 * z))).text_color(p.textColor)
-                          .child(p.text)
-                      )
+                      (fl.primitives?.pills || []).map((p, i) => {
+                        const ps = PILL_STYLES[p.kind] || PILL_STYLES.start;
+                        return div().id(`pl-${i}`).absolute().left(sc(p.x)).top(sc(p.y)).w(sc(p.w)).h(sc(p.h)).rounded_full()
+                          .bg(ps.bg).border_1().border_color(ps.border)
+                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(11 * z))).text_color(ps.text)
+                          .child(p.text);
+                      })
                     )
                     // 5. Interactive GPUI Step Cards (aligned pixel-for-pixel to edge endpoints)
                     .children(
@@ -3607,8 +3514,8 @@ export default class AgenticWorkflowCanvas extends View {
                         const bw = sc(b.w);
                         const bh = Math.max(15, sc(21));
                         return div().id(`bd-${i}`).absolute().left(sc(b.cx) - Math.round(bw / 2)).top(sc(b.cy) - Math.round(bh / 2)).w(bw).h(bh).rounded(6)
-                          .bg("#16181d").border_1().border_color(b.borderColor)
-                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(10 * z))).text_color(b.textColor).truncate().px(4)
+                          .bg("#16181d").border_1().border_color(toneStroke(b.tone))
+                          .flex().items_center().justify_center().text_size(Math.max(8, Math.round(10 * z))).text_color(toneText(b.tone)).truncate().px(4)
                           .child(b.text);
                       })
                     );
