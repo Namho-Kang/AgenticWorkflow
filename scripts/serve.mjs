@@ -28,6 +28,7 @@ import {
   globToRegExp,
   normalizeCheckpoint,
   createCheckpointPayload,
+  getStepExecutorProvider,
   DEFAULT_SHELL_GATE_TIMEOUT_MS,
 } from '../core/live-engine.js';
 import {
@@ -441,12 +442,19 @@ async function handleRunStepApi(req, res) {
 
     const runId = String(payload.runId || 'studio');
     const workflowId = String(payload.workflowMeta?.id || payload.workflowId || '');
+    const stepProvider = getStepExecutorProvider(step);
+    const effectiveRuntimeId = stepProvider || payload.runtimeId || 'portable';
     emitProtocolEvent({
       runId,
       workflowId,
       stepId: step.id,
       type: 'step.started',
-      payload: { mode, agent: step.executor?.agent || 'orchestrator', model: step.executor?.model || 'orchestrator' },
+      payload: {
+        mode,
+        ...(stepProvider ? { provider: stepProvider } : {}),
+        agent: step.executor?.agent || 'orchestrator',
+        model: step.executor?.model || 'orchestrator',
+      },
     });
 
     const extraCtx = {
@@ -462,7 +470,7 @@ async function handleRunStepApi(req, res) {
 
     logs.push(`[${mode.toUpperCase()}] Step "${step.name || step.id}" (${step.id}) · cwd=${cwd}`);
     if (step.executor) {
-      logs.push(`Executor: agent=${step.executor.agent || 'orchestrator'} · model=${step.executor.model || 'orchestrator'} · effort=${step.executor.effort || 'orchestrator'}`);
+      logs.push(`Executor:${stepProvider ? ` provider=${stepProvider} ·` : ''} agent=${step.executor.agent || 'orchestrator'} · model=${step.executor.model || 'orchestrator'} · effort=${step.executor.effort || 'orchestrator'}`);
     }
 
     const existsReader = async (p) => {
@@ -493,7 +501,7 @@ async function handleRunStepApi(req, res) {
           step,
           cwd,
           resolvedPrompt,
-          runtimeId: payload.runtimeId || 'portable',
+          runtimeId: effectiveRuntimeId,
           workflowId,
           session: payload.herdrSession || null,
           workspaceId: payload.herdrWorkspaceId || null,

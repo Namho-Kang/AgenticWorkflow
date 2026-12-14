@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildProviderInvocation, stripAnsi } from '../core/live-engine.js';
+import { buildProviderInvocation, getStepExecutorProvider, stripAnsi } from '../core/live-engine.js';
 
 import { findBinaryPath } from './env-utils.mjs';
 
@@ -151,11 +151,12 @@ function sanitizeAgentName(stepId) {
 }
 
 function buildHcLaunchSpec({ step, workflowId = '', cwd, promptText, runtimeId = 'claude-code', binary = null, profile = {} }) {
+  const effectiveRuntime = getStepExecutorProvider(step) || runtimeId;
   const safeStep = String(step?.id || 'step').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20).toLowerCase();
   const safeWf = String(workflowId || 'workflow').replace(/[^a-z0-9_-]/gi, '_').slice(0, 20);
   const termName = `${safeStep}_${String(Date.now()).slice(-4)}_${crypto.randomBytes(1).toString('hex')}`.slice(0, 31);
-  const resolvedBin = binary || resolveHerdrAgentKind(runtimeId, step?.executor?.agent);
-  const inv = buildProviderInvocation(runtimeId, resolvedBin, step || {}, promptText, profile || {}, {
+  const resolvedBin = binary || resolveHerdrAgentKind(effectiveRuntime, step?.executor?.agent);
+  const inv = buildProviderInvocation(effectiveRuntime, resolvedBin, step || {}, promptText, profile || {}, {
     headlessDirect: false,
   });
 
@@ -214,7 +215,8 @@ export async function runStepInHc({
   onLog = () => {},
 }) {
   const promptText = prompt || resolvedPrompt || `Execute workflow step "${step?.name || step?.id}".`;
-  const spec = buildHcLaunchSpec({ step, workflowId, cwd, promptText, runtimeId, binary, profile });
+  const effectiveRuntime = getStepExecutorProvider(step) || runtimeId;
+  const spec = buildHcLaunchSpec({ step, workflowId, cwd, promptText, runtimeId: effectiveRuntime, binary, profile });
 
   onLog(
     `[Herdr Core] Launching persistent session "${spec.termName}" (${spec.kind}${spec.model ? ` · ${spec.model}` : ''}${spec.effort ? ` · ${spec.effort}` : ''})`,
@@ -389,8 +391,9 @@ export function runStepInHerdr({
     return { ok: false, skipped: true, reason: 'No active Herdr server session (open Herdr app or run `hc server start` / `herdr`)' };
   }
 
+  const effectiveRuntime = getStepExecutorProvider(step) || runtimeId;
   if (status.backend === 'hc' && !session) {
-    return runStepInHcSync({ step, cwd, resolvedPrompt, runtimeId, workflowId, timeoutMs, onLog });
+    return runStepInHcSync({ step, cwd, resolvedPrompt, runtimeId: effectiveRuntime, workflowId, timeoutMs, onLog });
   }
 
   let targetWs = workspaceId || status.workspaces[0]?.id;
@@ -407,7 +410,7 @@ export function runStepInHerdr({
     }
   }
 
-  const kind = resolveHerdrAgentKind(runtimeId, step.executor?.agent);
+  const kind = resolveHerdrAgentKind(effectiveRuntime, step.executor?.agent);
   const agentName = sanitizeAgentName(step.id);
   const label = `awf:${step.id}`.slice(0, 28);
 

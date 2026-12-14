@@ -42,6 +42,7 @@ import {
   globToRegExp,
   parseGitLogCommits,
   resolveSubworkflowCandidates,
+  resolveStepProviderId,
   buildProviderInvocation,
   DEFAULT_STEP_TIMEOUT_SEC,
 } from '../core/live-engine.js';
@@ -298,12 +299,30 @@ const RUNTIME_BINARY_CANDIDATES = {
 
 function resolveProviderRuntime(runtimeId, step, catalog) {
   const runtimes = catalog.runtimes || {};
-  let selectedId = runtimeId && runtimeId !== 'portable' ? runtimeId : null;
+  const defaultFallback =
+    runtimeId && runtimeId !== 'portable'
+      ? runtimeId
+      : catalog.defaultRuntime && catalog.defaultRuntime !== 'portable'
+      ? catalog.defaultRuntime
+      : null;
 
-  if (!selectedId && catalog.defaultRuntime && catalog.defaultRuntime !== 'portable') {
-    selectedId = catalog.defaultRuntime;
+  const stepProv = resolveStepProviderId(step, defaultFallback, Object.values(runtimes));
+  if (stepProv.explicit) {
+    const selectedId = stepProv.resolvedId;
+    const profile = runtimes[selectedId] || { id: selectedId, efforts: [] };
+    const binary =
+      profile.binary ||
+      findCliOnPath(RUNTIME_BINARY_CANDIDATES[selectedId] || [selectedId]);
+    return {
+      runtimeId: selectedId,
+      profile,
+      binary,
+      explicit: true,
+      requested: stepProv.requested,
+    };
   }
 
+  let selectedId = defaultFallback;
   if (!selectedId) {
     const detected = Object.values(runtimes).find((rt) => rt.id !== 'portable' && rt.detected && rt.binary);
     if (detected) selectedId = detected.id;
@@ -332,6 +351,8 @@ function resolveProviderRuntime(runtimeId, step, catalog) {
     runtimeId: selectedId || 'portable',
     profile,
     binary,
+    explicit: false,
+    requested: stepProv.requested || selectedId || '',
   };
 }
 
@@ -504,7 +525,9 @@ async function executeAgentPrompt({
       backend: 'none',
       stdout: '',
       stderr: '',
-      error: `No provider CLI binary detected for runtime "${resolved.runtimeId}".`,
+      error: resolved.explicit
+        ? `Step "${step?.id || 'step'}" requires provider "${resolved.requested || resolved.runtimeId}", whose CLI binary was not found on this host.`
+        : `No provider CLI binary detected for runtime "${resolved.runtimeId}".`,
     };
   }
 

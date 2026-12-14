@@ -210,6 +210,14 @@
           "type": "string",
           "description": "Installed agent name, or 'orchestrator' / 'auto' to let the orchestrator choose dynamically."
         },
+        "provider": {
+          "type": "string",
+          "description": "Optional per-step AI runtime/provider override (e.g., claude-code, codex, kiro, antigravity, opencode, hermes). Omit to use the active default host provider."
+        },
+        "runtime": {
+          "type": "string",
+          "description": "Optional alias of executor.provider."
+        },
         "role": { "type": "string" },
         "model": {
           "type": "string",
@@ -360,6 +368,7 @@
           "additionalProperties": false,
           "description": "Optional model and/or reasoning effort upgrade applied when retrying through this loop.",
           "properties": {
+            "provider": { "type": "string", "minLength": 1 },
             "model": { "type": "string", "minLength": 1 },
             "effort": {
               "type": "string",

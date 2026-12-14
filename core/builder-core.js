@@ -2019,6 +2019,97 @@ export function compileOpenUILibrarySpec(doc, specVersion = DEFAULT_SPEC_VERSION
 // Canonical Runtime Resolution & Install Plan Generators (CLI / Studio / Paseo)
 // ---------------------------------------------------------------------------
 
+const BUILDER_PROVIDER_ALIAS_GROUPS = [
+  ["claude", "claude-code", "claude code", "claude_code"],
+  ["antigravity", "agy", "antigravity (agy)"],
+  ["kiro", "kiro-cli", "kiro cli"],
+  ["codex", "openai-codex", "openai codex"],
+  ["opencode", "open-code", "open code"],
+  ["hermes", "hermes-agent", "hermes agent"],
+  ["gemini", "gemini-cli", "gemini cli"],
+  ["openbot", "open-bot"],
+  ["grokbot", "grok", "grok-bot"],
+];
+
+function builderProviderCanonKey(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (!norm) return "";
+  for (const grp of BUILDER_PROVIDER_ALIAS_GROUPS) {
+    if (grp.includes(norm)) return grp[0];
+  }
+  return norm;
+}
+
+export function getStepExecutorProvider(step) {
+  const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+  if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) return "";
+  return raw;
+}
+
+export function resolveStepRuntimeProfile(step, fallbackRuntimeId = null, runtimesMapOrList = null) {
+  const rawProvider = getStepExecutorProvider(step);
+  const explicit = Boolean(rawProvider);
+  const requested = explicit ? rawProvider : String(fallbackRuntimeId ?? "").trim();
+
+  const entries = [];
+  if (Array.isArray(runtimesMapOrList)) {
+    for (const p of runtimesMapOrList) {
+      if (p && typeof p === "object" && p.id) entries.push(p);
+    }
+  } else if (runtimesMapOrList && typeof runtimesMapOrList === "object") {
+    for (const [id, p] of Object.entries(runtimesMapOrList)) {
+      if (p && typeof p === "object") entries.push({ id, ...p });
+    }
+  }
+
+  let matchedProfile = null;
+  if (requested) {
+    const reqLower = requested.toLowerCase();
+    const reqCanon = builderProviderCanonKey(requested);
+    matchedProfile =
+      entries.find((p) => String(p.id).toLowerCase() === reqLower) ||
+      entries.find((p) =>
+        [p.id, p.name, p.shortName].some((v) => v && String(v).trim().toLowerCase() === reqLower),
+      ) ||
+      entries.find((p) =>
+        [p.id, p.name, p.shortName].some((v) => v && builderProviderCanonKey(v) === reqCanon),
+      ) ||
+      null;
+  }
+
+  if (matchedProfile) {
+    return {
+      runtimeId: String(matchedProfile.id),
+      profile: matchedProfile,
+      explicit,
+      matched: true,
+      rawProvider,
+    };
+  }
+
+  const fbId = explicit ? rawProvider : requested || "portable";
+  return {
+    runtimeId: fbId,
+    profile: null,
+    explicit,
+    matched: false,
+    rawProvider,
+  };
+}
+
+export function formatStepProviderBadge(step, runtimesMapOrList = null) {
+  const rawProvider = getStepExecutorProvider(step);
+  if (!rawProvider) return "";
+  const resolved = resolveStepRuntimeProfile(step, null, runtimesMapOrList);
+  return String(
+    resolved.profile?.shortName ||
+      resolved.profile?.name ||
+      resolved.profile?.id ||
+      resolved.runtimeId ||
+      rawProvider,
+  );
+}
+
 export function normalizeRuntimeId(rawRuntimeId) {
   const raw = String(rawRuntimeId || "claude-code").trim().toLowerCase();
   if (raw.includes("kiro")) return "kiro";
@@ -2140,6 +2231,10 @@ export function summarizeStepContract(step, resolvedModel, resolvedEffort, workf
     lines.push(`You execute the **${step.name || step.id}** (\`${step.id}\`) step of \`${workflowPath}\`.`);
     lines.push("");
     lines.push("## Executor");
+    const explicitProv = getStepExecutorProvider(step);
+    if (explicitProv) {
+      lines.push(`- Provider: \`${explicitProv}\` (step override)`);
+    }
     const agentVal = step.executor?.agent || step.executor?.role || step.id;
     const isOrchAgent = agentVal === "orchestrator" || agentVal === "auto";
     lines.push(`- Role/Agent: \`${agentVal}\`${isOrchAgent ? " (orchestrator decides dynamically)" : ""}`);

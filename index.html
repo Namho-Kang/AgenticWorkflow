@@ -3347,6 +3347,97 @@
       // Canonical Runtime Resolution & Install Plan Generators (CLI / Studio / Paseo)
       // ---------------------------------------------------------------------------
 
+      const BUILDER_PROVIDER_ALIAS_GROUPS = [
+        ["claude", "claude-code", "claude code", "claude_code"],
+        ["antigravity", "agy", "antigravity (agy)"],
+        ["kiro", "kiro-cli", "kiro cli"],
+        ["codex", "openai-codex", "openai codex"],
+        ["opencode", "open-code", "open code"],
+        ["hermes", "hermes-agent", "hermes agent"],
+        ["gemini", "gemini-cli", "gemini cli"],
+        ["openbot", "open-bot"],
+        ["grokbot", "grok", "grok-bot"],
+      ];
+
+      function builderProviderCanonKey(raw) {
+        const norm = String(raw ?? "").trim().toLowerCase();
+        if (!norm) return "";
+        for (const grp of BUILDER_PROVIDER_ALIAS_GROUPS) {
+          if (grp.includes(norm)) return grp[0];
+        }
+        return norm;
+      }
+
+      function getStepExecutorProvider(step) {
+        const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+        if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) return "";
+        return raw;
+      }
+
+      function resolveStepRuntimeProfile(step, fallbackRuntimeId = null, runtimesMapOrList = null) {
+        const rawProvider = getStepExecutorProvider(step);
+        const explicit = Boolean(rawProvider);
+        const requested = explicit ? rawProvider : String(fallbackRuntimeId ?? "").trim();
+
+        const entries = [];
+        if (Array.isArray(runtimesMapOrList)) {
+          for (const p of runtimesMapOrList) {
+            if (p && typeof p === "object" && p.id) entries.push(p);
+          }
+        } else if (runtimesMapOrList && typeof runtimesMapOrList === "object") {
+          for (const [id, p] of Object.entries(runtimesMapOrList)) {
+            if (p && typeof p === "object") entries.push({ id, ...p });
+          }
+        }
+
+        let matchedProfile = null;
+        if (requested) {
+          const reqLower = requested.toLowerCase();
+          const reqCanon = builderProviderCanonKey(requested);
+          matchedProfile =
+            entries.find((p) => String(p.id).toLowerCase() === reqLower) ||
+            entries.find((p) =>
+              [p.id, p.name, p.shortName].some((v) => v && String(v).trim().toLowerCase() === reqLower),
+            ) ||
+            entries.find((p) =>
+              [p.id, p.name, p.shortName].some((v) => v && builderProviderCanonKey(v) === reqCanon),
+            ) ||
+            null;
+        }
+
+        if (matchedProfile) {
+          return {
+            runtimeId: String(matchedProfile.id),
+            profile: matchedProfile,
+            explicit,
+            matched: true,
+            rawProvider,
+          };
+        }
+
+        const fbId = explicit ? rawProvider : requested || "portable";
+        return {
+          runtimeId: fbId,
+          profile: null,
+          explicit,
+          matched: false,
+          rawProvider,
+        };
+      }
+
+      function formatStepProviderBadge(step, runtimesMapOrList = null) {
+        const rawProvider = getStepExecutorProvider(step);
+        if (!rawProvider) return "";
+        const resolved = resolveStepRuntimeProfile(step, null, runtimesMapOrList);
+        return String(
+          resolved.profile?.shortName ||
+            resolved.profile?.name ||
+            resolved.profile?.id ||
+            resolved.runtimeId ||
+            rawProvider,
+        );
+      }
+
       function normalizeRuntimeId(rawRuntimeId) {
         const raw = String(rawRuntimeId || "claude-code").trim().toLowerCase();
         if (raw.includes("kiro")) return "kiro";
@@ -3468,6 +3559,10 @@
           lines.push(`You execute the **${step.name || step.id}** (\`${step.id}\`) step of \`${workflowPath}\`.`);
           lines.push("");
           lines.push("## Executor");
+          const explicitProv = getStepExecutorProvider(step);
+          if (explicitProv) {
+            lines.push(`- Provider: \`${explicitProv}\` (step override)`);
+          }
           const agentVal = step.executor?.agent || step.executor?.role || step.id;
           const isOrchAgent = agentVal === "orchestrator" || agentVal === "auto";
           lines.push(`- Role/Agent: \`${agentVal}\`${isOrchAgent ? " (orchestrator decides dynamically)" : ""}`);
@@ -3869,7 +3964,7 @@
       }
 
 
-      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, splitBaseAndExt, joinBaseAndExt, splitArtifactFilename, composeArtifactFilename, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAfterStepTriggers, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, compileWorkflowToA2UIEnvelopes, compileWorkflowToOpenUILang, compileOpenUILibrarySpec, normalizeRuntimeId, inferKnownModelTier, resolveModelForRuntime, resolveEffortForRuntime, escapeYamlScalar, summarizeStepContract, buildWorkflowOverviewMarkdown, buildSingleStepCommandMarkdown, buildFullWorkflowCommandMarkdown, mergeMarkedSection, generateInstallPlan, DEFAULT_SPEC_VERSION, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
+      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, splitBaseAndExt, joinBaseAndExt, splitArtifactFilename, composeArtifactFilename, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAfterStepTriggers, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, compileWorkflowToA2UIEnvelopes, compileWorkflowToOpenUILang, compileOpenUILibrarySpec, getStepExecutorProvider, resolveStepRuntimeProfile, formatStepProviderBadge, normalizeRuntimeId, inferKnownModelTier, resolveModelForRuntime, resolveEffortForRuntime, escapeYamlScalar, summarizeStepContract, buildWorkflowOverviewMarkdown, buildSingleStepCommandMarkdown, buildFullWorkflowCommandMarkdown, mergeMarkedSection, generateInstallPlan, DEFAULT_SPEC_VERSION, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -5015,9 +5110,85 @@
       // 9. resolveEscalatedExecutor
       // ---------------------------------------------------------------------------
 
+      const PROVIDER_ALIAS_GROUPS = [
+        ["claude", "claude-code", "claude code", "claude_code"],
+        ["antigravity", "agy", "antigravity (agy)"],
+        ["kiro", "kiro-cli", "kiro cli"],
+        ["codex", "openai-codex", "openai codex"],
+        ["opencode", "open-code", "open code"],
+        ["hermes", "hermes-agent", "hermes agent"],
+        ["gemini", "gemini-cli", "gemini cli"],
+        ["openbot", "open-bot"],
+        ["grokbot", "grok", "grok-bot"],
+      ];
+
+      function canonicalProviderKey(raw) {
+        const norm = String(raw ?? "").trim().toLowerCase();
+        if (!norm) return "";
+        for (const grp of PROVIDER_ALIAS_GROUPS) {
+          if (grp.includes(norm)) return grp[0];
+        }
+        return norm;
+      }
+
+      function getStepExecutorProvider(step) {
+        const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+        if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) return "";
+        return raw;
+      }
+
+      function resolveStepProviderId(stepOrRaw, fallbackProvider = null, candidates = []) {
+        const raw =
+          stepOrRaw && typeof stepOrRaw === "object"
+            ? getStepExecutorProvider(stepOrRaw)
+            : (() => {
+                const s = String(stepOrRaw ?? "").trim();
+                return !s || /^(default|inherit|auto|orchestrator|portable)$/i.test(s) ? "" : s;
+              })();
+
+        const explicit = Boolean(raw);
+        const requested = explicit ? raw : String(fallbackProvider ?? "").trim();
+        if (!requested) {
+          return { requested: "", resolvedId: "", explicit: false, matched: false };
+        }
+
+        const list = Array.isArray(candidates) ? candidates : [];
+        const normList = list
+          .map((item) => {
+            if (typeof item === "string") {
+              const s = item.trim();
+              return s ? { id: s, names: [s] } : null;
+            }
+            if (item && typeof item === "object") {
+              const id = String(item.id ?? "").trim();
+              if (!id) return null;
+              return {
+                id,
+                names: [id, item.name, item.shortName].map((v) => String(v ?? "").trim()).filter(Boolean),
+              };
+            }
+            return null;
+          })
+          .filter(Boolean);
+
+        const reqLower = requested.toLowerCase();
+        const reqCanon = canonicalProviderKey(requested);
+
+        const idMatch = normList.find((c) => c.id.toLowerCase() === reqLower);
+        if (idMatch) return { requested, resolvedId: idMatch.id, explicit, matched: true };
+
+        const nameMatch = normList.find((c) => c.names.some((n) => n.toLowerCase() === reqLower));
+        if (nameMatch) return { requested, resolvedId: nameMatch.id, explicit, matched: true };
+
+        const aliasMatch = normList.find((c) => c.names.some((n) => canonicalProviderKey(n) === reqCanon));
+        if (aliasMatch) return { requested, resolvedId: aliasMatch.id, explicit, matched: true };
+
+        return { requested, resolvedId: requested, explicit, matched: false };
+      }
+
       /**
        * Returns a new `executor` object applying `failEdge?.escalate`:
-       * - Overrides `model` if `escalate.model` is set.
+       * - Overrides `provider` and/or `model` if set on `escalate`.
        * - Applies `escalate.effort`: if `"+1"`, bumps one step higher in
        *   `runtimeProfile.efforts` (or `DEFAULT_EFFORTS`); otherwise sets explicit effort.
        */
@@ -5025,6 +5196,11 @@
         const next = { ...(step?.executor || {}) };
         const esc = failEdge?.escalate;
         if (!esc || typeof esc !== "object") return next;
+
+        if (typeof esc.provider === "string" && esc.provider.trim()) {
+          next.provider = esc.provider.trim();
+          delete next.runtime;
+        }
 
         if (typeof esc.model === "string" && esc.model.trim()) {
           next.model = esc.model.trim();
@@ -7592,7 +7768,7 @@
         });
       }
 
-      return { stripExtension, stripAnsi, resolveDottedSegments, extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, formatMinuteBucket, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, stepCardRunActionMeta, buildRerunSeedState, globToRegExp, parseGitLogCommits, resolveSubworkflowCandidates, buildProviderInvocation, normalizeCheckpoint, createCheckpointPayload, LIVE_TERMINAL_STATES, DEFAULT_SHELL_GATE_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_SEC, MAX_TOTAL_EXECUTIONS, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
+      return { stripExtension, stripAnsi, resolveDottedSegments, extractTextFields, substituteVars, joinPath, resolveArtifactPath, buildStepPrompt, evaluateCondition, loadStepOutputsContext, selectPassEdge, selectFailEdge, getStepExecutorProvider, resolveStepProviderId, resolveEscalatedExecutor, resolveInjectPayload, parseForEachItems, runWithConcurrencyAndDeps, buildJudgePrompt, parseJudgeVerdict, checkStepArtifacts, formatMinuteBucket, matchesCron, collectDownstreamSteps, executeWorkflowGraph, waitMinimumDuration, stepCardRunActionMeta, buildRerunSeedState, globToRegExp, parseGitLogCommits, resolveSubworkflowCandidates, buildProviderInvocation, normalizeCheckpoint, createCheckpointPayload, LIVE_TERMINAL_STATES, DEFAULT_SHELL_GATE_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_SEC, MAX_TOTAL_EXECUTIONS, DRY_RUN_MIN_STEP_MS, DRY_RUN_MIN_SUBSTEP_MS, RUNNING_BORDER_ANIM, CANVAS_ZOOM_BOUNDS };
     })();
     // === END CORE: live-engine.js ===
 
@@ -8428,6 +8604,45 @@
         return profile.defaultEffort || "medium";
       }
 
+      const YAML_PROVIDER_ALIAS_GROUPS = [
+        ["claude", "claude-code", "claude code", "claude_code"],
+        ["antigravity", "agy", "antigravity (agy)"],
+        ["kiro", "kiro-cli", "kiro cli"],
+        ["codex", "openai-codex", "openai codex"],
+        ["opencode", "open-code", "open code"],
+        ["hermes", "hermes-agent", "hermes agent"],
+        ["gemini", "gemini-cli", "gemini cli"],
+        ["openbot", "open-bot"],
+        ["grokbot", "grok", "grok-bot"],
+      ];
+
+      function yamlCanonProviderKey(raw) {
+        const norm = String(raw ?? "").trim().toLowerCase();
+        if (!norm) return "";
+        for (const grp of YAML_PROVIDER_ALIAS_GROUPS) {
+          if (grp.includes(norm)) return grp[0];
+        }
+        return norm;
+      }
+
+      function resolveStepValidationRuntimeProfile(step, fallbackProfile, registry) {
+        const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+        if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) {
+          return fallbackProfile;
+        }
+        const runtimes = registry?.runtimes;
+        if (!runtimes || typeof runtimes !== "object") return null;
+        if (runtimes[raw]) return runtimes[raw];
+        const reqLower = raw.toLowerCase();
+        const reqCanon = yamlCanonProviderKey(raw);
+        const list = Object.values(runtimes);
+        return (
+          list.find((rt) => rt && [rt.id, rt.name, rt.shortName].some((v) => v && String(v).trim().toLowerCase() === reqLower)) ||
+          list.find((rt) => rt && [rt.id, rt.name, rt.shortName].some((v) => v && yamlCanonProviderKey(v) === reqCanon)) ||
+          null
+        );
+      }
+
       function collectAllowedEfforts(registry, baseAllowed) {
         const set = new Set(baseAllowed);
         for (const e of registry?.standardEfforts || DEFAULT_STANDARD_EFFORTS) {
@@ -8771,6 +8986,19 @@
                 'Missing required executor block (or declare "uses" for a sub-workflow).',
               );
             } else {
+              for (const pField of ["provider", "runtime"]) {
+                if (step.executor[pField] !== undefined) {
+                  if (typeof step.executor[pField] !== "string" || !step.executor[pField].trim()) {
+                    add(
+                      "error",
+                      "E_EXECUTOR_PROVIDER",
+                      `${step.id}.executor.${pField}`,
+                      `executor.${pField} must be a non-empty string when specified.`,
+                    );
+                  }
+                }
+              }
+              const stepRuntimeProfile = resolveStepValidationRuntimeProfile(step, runtimeProfile, registry);
               if (!step.executor.agent && !step.executor.role) {
                 add("warning", "W_EXECUTOR_AGENT", `${step.id}.executor`, 'Executor should declare "agent" or "role".');
               }
@@ -8818,17 +9046,17 @@
                   `Invalid effort "${step.executor.effort}". Allowed: ${Array.from(allowedEfforts).join(", ")}.`,
                 );
               } else if (
-                runtimeProfile &&
+                stepRuntimeProfile &&
                 step.executor.effort !== "orchestrator" &&
                 step.executor.effort !== "auto" &&
-                !(runtimeProfile.efforts || []).includes(step.executor.effort)
+                !(stepRuntimeProfile.efforts || []).includes(step.executor.effort)
               ) {
-                const fb = resolveEffortFallbackValue(step, runtimeProfile);
+                const fb = resolveEffortFallbackValue(step, stepRuntimeProfile);
                 add(
                   "warning",
                   "W_RUNTIME_EFFORT_FALLBACK",
                   `${step.id}.executor.effort`,
-                  `"${step.executor.effort}" is not native to ${runtimeProfile.name}; installs as "${fb}".`,
+                  `"${step.executor.effort}" is not native to ${stepRuntimeProfile.name}; installs as "${fb}".`,
                 );
               }
             }
@@ -11854,6 +12082,9 @@ steps:
           ? '#60a5fa'
           : '#f59e0b';
         const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
+        const stepProviderBadge = !step.uses
+          ? AWF_BUILDER_CORE.formatStepProviderBadge(step, runtimeRegistry.runtimes)
+          : '';
         const assigneePillHtml = stepAssignee
           ? `<span class="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold max-w-[108px] truncate shrink-0 border" style="background-color: var(--panel); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(stepAssignee)}"><svg class="w-2.5 h-2.5 shrink-0 opacity-75" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="5.2" r="2.7"/><path d="M3 13.5c.8-2.4 2.7-3.7 5-3.7s4.2 1.3 5 3.7"/></svg><span class="truncate">${escapeHtml(stepAssignee)}</span></span>`
           : '';
@@ -11874,6 +12105,7 @@ steps:
               <div class="ob-node-meta">
                 <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
                   <span class="w-2 h-2 rounded-full shrink-0" style="background-color:${agentDotColor};"></span>
+                  ${stepProviderBadge ? `<span class="px-1 py-0.5 rounded font-mono text-[9.5px] font-semibold shrink-0" style="background-color: var(--action-soft); color: var(--action);">${escapeHtml(stepProviderBadge)}</span>` : ''}
                   <span class="truncate font-medium" style="color: var(--ink-secondary);">${escapeHtml(agentName)}</span>
                 </span>
                 <span class="font-mono text-[10.5px] truncate shrink-0" style="color: var(--muted);" title="${escapeHtml(modelRaw)}">${escapeHtml(modelRaw)}</span>
@@ -12118,6 +12350,9 @@ steps:
         }
 
         const kbAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
+        const kbProviderBadge = !step.uses
+          ? AWF_BUILDER_CORE.formatStepProviderBadge(step, runtimeRegistry.runtimes)
+          : '';
         const kbAssigneeHtml = kbAssignee
           ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold max-w-[116px] truncate border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(kbAssignee)}"><svg class="w-2.5 h-2.5 shrink-0 opacity-75" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="5.2" r="2.7"/><path d="M3 13.5c.8-2.4 2.7-3.7 5-3.7s4.2 1.3 5 3.7"/></svg><span class="truncate">${escapeHtml(kbAssignee)}</span></span>`
           : '';
@@ -12138,6 +12373,7 @@ steps:
             <div class="ob-node-meta">
               <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color:${agentDotColor};"></span>
+                ${kbProviderBadge ? `<span class="px-1 py-0.5 rounded font-mono text-[9.5px] font-semibold shrink-0" style="background-color: var(--action-soft); color: var(--action);">${escapeHtml(kbProviderBadge)}</span>` : ''}
                 <span class="truncate font-medium" style="color: var(--ink-secondary);">${escapeHtml(agentName)}</span>
               </span>
               <span class="font-mono text-[10.5px] truncate shrink-0 max-w-[55%]" style="color: var(--muted);" title="${escapeHtml(modelRaw)}">${escapeHtml(modelRaw)}</span>
@@ -14471,11 +14707,19 @@ steps:
                         </div>
                       </div>
                       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                        ${(() => {
+                          const rawTargetStep = steps.find((s) => s && s.id === edge.goto) || step;
+                          const escTargetStep = edge.escalate?.provider
+                            ? { ...rawTargetStep, executor: { ...(rawTargetStep?.executor || {}), provider: edge.escalate.provider } }
+                            : rawTargetStep;
+                          const escRt = AWF_BUILDER_CORE.resolveStepRuntimeProfile(escTargetStep, state.targetRuntime, runtimeRegistry.runtimes);
+                          const escProfile = escRt.profile || activeProfile;
+                          return `
                         <div>
                           <label class="block text-[11px] font-medium mb-1" style="color: var(--ink-secondary);">↑ Escalate model on retry</label>
                           <select data-step-idx="${idx}" data-fail-idx="${fIdx}" data-esc-field="model" class="vb-fail-escalate st-input w-full px-2.5 py-1.5 text-[11.5px] font-mono" style="background-color: var(--panel);">
                             <option value="" ${!edge.escalate?.model ? 'selected' : ''}>Keep same model</option>
-                            ${uniqueStringList([...(activeProfile.models || []), ...(edge.escalate?.model ? [edge.escalate.model] : [])])
+                            ${uniqueStringList([...(escProfile.models || []), ...(edge.escalate?.model ? [edge.escalate.model] : [])])
                               .map((m) => `<option value="${escapeHtml(m)}" ${edge.escalate?.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`)
                               .join('')}
                           </select>
@@ -14485,11 +14729,12 @@ steps:
                           <select data-step-idx="${idx}" data-fail-idx="${fIdx}" data-esc-field="effort" class="vb-fail-escalate st-input w-full px-2.5 py-1.5 text-[11.5px] font-mono" style="background-color: var(--panel);">
                             <option value="" ${!edge.escalate?.effort ? 'selected' : ''}>Keep same effort</option>
                             <option value="+1" ${edge.escalate?.effort === '+1' ? 'selected' : ''}>+1 level (auto step-up)</option>
-                            ${(activeProfile.efforts || ['low', 'medium', 'high'])
+                            ${(escProfile.efforts || ['low', 'medium', 'high'])
                               .map((ef) => `<option value="${escapeHtml(ef)}" ${edge.escalate?.effort === ef ? 'selected' : ''}>${escapeHtml(ef)}</option>`)
                               .join('')}
                           </select>
-                        </div>
+                        </div>`;
+                        })()}
                       </div>`
                 }
                 ${
@@ -14512,6 +14757,9 @@ steps:
 
         const stepAssignee = AWF_BUILDER_CORE.formatStepAssigneeBadge(step);
         const stepAssigneeOptions = AWF_BUILDER_CORE.getStepAssigneeOptions(doc, step, state.workspaceLists?.assignees);
+        const stepHeaderProvider = !isSubworkflow
+          ? AWF_BUILDER_CORE.formatStepProviderBadge(step, runtimeRegistry.runtimes)
+          : '';
 
         cardHtml += `
           <div data-vb-step-id="${escapeHtml(step.id)}" class="vb-step-item ${state.selectedStepId === step.id ? 'active-step' : ''} overflow-hidden">
@@ -14521,6 +14769,7 @@ steps:
                   <div class="flex flex-wrap items-center gap-1">
                     <span class="${compact ? 'text-[12.5px]' : 'text-[13.5px]'} font-bold tracking-[-0.015em] truncate" style="color: var(--ink);">${escapeHtml(step.name || humanizeIdentifier(step.id))}</span>
                     ${stepAssignee ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] text-[10px] font-semibold max-w-[120px] truncate border" style="background-color: var(--panel-subtle); border-color: var(--line); color: var(--ink-secondary);" title="Assignee: ${escapeHtml(stepAssignee)}">👤 ${escapeHtml(stepAssignee)}</span>` : ''}
+                    ${stepHeaderProvider ? `<span class="px-1.5 py-0.5 rounded-[6px] font-mono text-[10px] font-semibold shrink-0" style="background-color: var(--action-soft); color: var(--action);">${escapeHtml(stepHeaderProvider)}</span>` : ''}
                     ${
                       isSubworkflow
                         ? `<span class="px-1.5 py-0.5 rounded-[6px] font-mono text-[10px] font-semibold max-w-full truncate" style="background-color: var(--action-soft); color: var(--action);">Sub-workflow</span>`
@@ -14765,128 +15014,152 @@ steps:
                 ${retryInjectHtml}
               </div>
 
+              ${(() => {
+                const stepRuntimeRes = AWF_BUILDER_CORE.resolveStepRuntimeProfile(step, state.targetRuntime, runtimeRegistry.runtimes);
+                const stepProfile = stepRuntimeRes.profile || activeProfile;
+                const currentProvider = AWF_BUILDER_CORE.getStepExecutorProvider(step);
+                const runtimeChoices = Object.values(runtimeRegistry.runtimes || {}).filter((r) => r && r.id && r.id !== 'portable');
+                runtimeChoices.sort((a, b) => {
+                  if (state.envProfileSource) {
+                    const aDet = a.detected ? 1 : 0;
+                    const bDet = b.detected ? 1 : 0;
+                    if (aDet !== bDet) return bDet - aDet;
+                  }
+                  return 0;
+                });
+                const providerSelectHtml = [
+                  `<option value="" ${!currentProvider ? 'selected' : ''}>Default (${escapeHtml(activeProfile.shortName || activeProfile.name || state.targetRuntime)})</option>`,
+                  ...runtimeChoices.map((r) => {
+                    const isSel = Boolean(currentProvider && r.id === stepRuntimeRes.runtimeId);
+                    const suffix = state.envProfileSource && r.detected ? ' · host' : '';
+                    return `<option value="${escapeHtml(r.id)}" ${isSel ? 'selected' : ''}>${escapeHtml((r.shortName || r.name || r.id) + suffix)}</option>`;
+                  }),
+                  ...(currentProvider && !stepRuntimeRes.matched
+                    ? [`<option value="${escapeHtml(currentProvider)}" selected>${escapeHtml(currentProvider)} (custom)</option>`]
+                    : []),
+                ].join('');
+
+                const currentAgent = (step.executor?.agent || step.executor?.role || '').trim();
+                const detectedAgents = uniqueStringList(stepProfile.agents || []);
+                const isOrchAgent = currentAgent === 'orchestrator' || currentAgent === 'auto';
+                const isCustomAgent =
+                  state.customAgentSteps.has(step.id) ||
+                  (isDashboardMode ? !detectedAgents.includes(currentAgent) : Boolean(currentAgent) && !isOrchAgent && !detectedAgents.includes(currentAgent));
+
+                const agentOptionsHtml = [
+                  !isDashboardMode
+                    ? `<option value="orchestrator" ${!isCustomAgent && (isOrchAgent || !currentAgent) ? 'selected' : ''}>Auto (orchestrator decides)</option>`
+                    : '',
+                  detectedAgents.length > 0
+                    ? `<optgroup label="Detected on host (${escapeHtml(stepProfile.shortName || stepRuntimeRes.runtimeId)})">${detectedAgents
+                        .map((a) => `<option value="${escapeHtml(a)}" ${!isCustomAgent && currentAgent === a ? 'selected' : ''}>${escapeHtml(a)}</option>`)
+                        .join('')}</optgroup>`
+                    : '',
+                  `<option value="__custom__" ${isCustomAgent ? 'selected' : ''}>Custom agent...</option>`,
+                ].join('');
+
+                const currentModel = (step.executor?.model || '').trim();
+                const runtimeModels = uniqueStringList(stepProfile.models || []);
+                const isOrchModel = currentModel === 'orchestrator';
+                const isCustomModel =
+                  state.customModelSteps.has(step.id) ||
+                  (isDashboardMode ? Boolean(currentModel) && !runtimeModels.includes(currentModel) : Boolean(currentModel) && !isOrchModel && !runtimeModels.includes(currentModel));
+
+                const modelOptionsHtml = [
+                  !isDashboardMode
+                    ? `<option value="orchestrator" ${!isCustomModel && (isOrchModel || !currentModel) ? 'selected' : ''}>Auto (orchestrator decides)</option>`
+                    : '',
+                  ...runtimeModels.map((m) => {
+                    const mNote = stepProfile.modelNotes?.[m];
+                    return `<option value="${escapeHtml(m)}" ${!isCustomModel && currentModel === m ? 'selected' : ''}>${escapeHtml(mNote ? `${m} — ${mNote}` : m)}</option>`;
+                  }),
+                  `<option value="__custom__" ${isCustomModel ? 'selected' : ''}>Custom model...</option>`,
+                ].join('');
+
+                const resEffort = resolveEffortForRuntime(step, stepProfile);
+                const effortManaged = Boolean(resEffort.managed);
+                const runtimeEfforts = uniqueStringList(stepProfile.efforts || ['low', 'medium', 'high']).filter((e) => e !== 'orchestrator' && e !== 'auto');
+                const isOrchEffort = effortVal === 'orchestrator' || effortVal === 'auto' || effortManaged;
+                const effortOptionsHtml = [
+                  effortManaged
+                    ? `<option value="auto" selected>Auto (managed by ${escapeHtml(stepProfile.shortName || stepRuntimeRes.runtimeId)})</option>`
+                    : !isDashboardMode
+                    ? `<option value="orchestrator" ${isOrchEffort ? 'selected' : ''}>Auto (orchestrator decides)</option>`
+                    : '',
+                  ...runtimeEfforts.map((eff) => {
+                    const eNote = stepProfile.effortNotes?.[eff];
+                    return `<option value="${escapeHtml(eff)}" ${!effortManaged && (isDashboardMode ? effortVal === eff || (isOrchEffort && eff === stepProfile.defaultEffort) : !isOrchEffort && effortVal === eff) ? 'selected' : ''}>${escapeHtml(eNote ? `${eff} — ${eNote}` : eff)}</option>`;
+                  }),
+                ].join('');
+
+                const resModel = resolveModelForRuntime(step, stepProfile);
+                const note = stepProfile.effortNotes?.[effortVal] || stepProfile.effortNotes?.[resEffort.value] || '';
+                const chips = [];
+                if (resEffort.managed) {
+                  chips.push(
+                    `<div class="text-[11px] px-2 py-1 rounded-[4px] border" style="background-color: var(--panel-subtle); border-color: var(--line-strong); color: var(--ink-secondary);">Effort is managed automatically by ${escapeHtml(stepProfile.shortName || stepRuntimeRes.runtimeId)} for <code class="font-mono font-semibold">${escapeHtml(resModel.value)}</code>. Pick a specific model to set effort.</div>`
+                  );
+                }
+                if (stepProfile.id !== 'portable' && (resModel.mappedFrom || resEffort.mappedFrom)) {
+                  chips.push(
+                    `<div class="text-[11px] px-2 py-1 rounded-[4px] border" style="background-color: var(--warn-soft); border-color: var(--warn); color: var(--warn);">On ${escapeHtml(stepProfile.shortName || stepRuntimeRes.runtimeId)}: <code class="font-mono font-semibold">${escapeHtml(resModel.value)}</code> · <code class="font-mono font-semibold">${escapeHtml(resEffort.value)}</code></div>`
+                  );
+                }
+                if (note) {
+                  chips.push(`<div class="text-[11px] px-0.5" style="color: var(--muted);">${escapeHtml(note)}</div>`);
+                }
+
+                return `
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between gap-2">
                   <label class="text-[11.5px] font-semibold" style="color: var(--ink);">3. Agent, model &amp; effort</label>
-                  <span class="font-mono text-[10.5px] font-medium px-1.5 py-0.5 rounded-[4px] border" style="background-color: var(--surface); border-color: var(--line); color: var(--muted);">${escapeHtml(activeProfile.shortName || activeProfile.name)}${state.envProfileSource && activeProfile.detected ? ' · host' : ''}</span>
+                  <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Step Provider" title="Provider / host runtime for this step (Default inherits toolbar runtime)" class="vb-provider-select st-input px-2 py-0.5 text-[10.5px] font-mono max-w-[190px]">
+                    ${providerSelectHtml}
+                  </select>
                 </div>
-                ${(() => {
-                  const currentAgent = (step.executor?.agent || step.executor?.role || '').trim();
-                  const detectedAgents = uniqueStringList(activeProfile.agents || []);
-                  const isOrchAgent = currentAgent === 'orchestrator' || currentAgent === 'auto';
-                  const isCustomAgent =
-                    state.customAgentSteps.has(step.id) ||
-                    (isDashboardMode ? !detectedAgents.includes(currentAgent) : Boolean(currentAgent) && !isOrchAgent && !detectedAgents.includes(currentAgent));
-
-                  const agentOptionsHtml = [
-                    !isDashboardMode
-                      ? `<option value="orchestrator" ${!isCustomAgent && (isOrchAgent || !currentAgent) ? 'selected' : ''}>Auto (orchestrator decides)</option>`
-                      : '',
-                    detectedAgents.length > 0
-                      ? `<optgroup label="Detected on host">${detectedAgents
-                          .map((a) => `<option value="${escapeHtml(a)}" ${!isCustomAgent && currentAgent === a ? 'selected' : ''}>${escapeHtml(a)}</option>`)
-                          .join('')}</optgroup>`
-                      : '',
-                    `<option value="__custom__" ${isCustomAgent ? 'selected' : ''}>Custom agent...</option>`,
-                  ].join('');
-
-                  const currentModel = (step.executor?.model || '').trim();
-                  const runtimeModels = uniqueStringList(activeProfile.models || []);
-                  const isOrchModel = currentModel === 'orchestrator';
-                  const isCustomModel =
-                    state.customModelSteps.has(step.id) ||
-                    (isDashboardMode ? Boolean(currentModel) && !runtimeModels.includes(currentModel) : Boolean(currentModel) && !isOrchModel && !runtimeModels.includes(currentModel));
-
-                  const modelOptionsHtml = [
-                    !isDashboardMode
-                      ? `<option value="orchestrator" ${!isCustomModel && (isOrchModel || !currentModel) ? 'selected' : ''}>Auto (orchestrator decides)</option>`
-                      : '',
-                    ...runtimeModels.map((m) => {
-                      const mNote = activeProfile.modelNotes?.[m];
-                      return `<option value="${escapeHtml(m)}" ${!isCustomModel && currentModel === m ? 'selected' : ''}>${escapeHtml(mNote ? `${m} — ${mNote}` : m)}</option>`;
-                    }),
-                    `<option value="__custom__" ${isCustomModel ? 'selected' : ''}>Custom model...</option>`,
-                  ].join('');
-
-                  const resEffort = resolveEffortForRuntime(step, activeProfile);
-                  const effortManaged = Boolean(resEffort.managed);
-                  const runtimeEfforts = uniqueStringList(activeProfile.efforts || ['low', 'medium', 'high']).filter((e) => e !== 'orchestrator' && e !== 'auto');
-                  const isOrchEffort = effortVal === 'orchestrator' || effortVal === 'auto' || effortManaged;
-                  const effortOptionsHtml = [
-                    effortManaged
-                      ? `<option value="auto" selected>Auto (managed by ${escapeHtml(activeProfile.shortName)})</option>`
-                      : !isDashboardMode
-                      ? `<option value="orchestrator" ${isOrchEffort ? 'selected' : ''}>Auto (orchestrator decides)</option>`
-                      : '',
-                    ...runtimeEfforts.map((eff) => {
-                      const eNote = activeProfile.effortNotes?.[eff];
-                      return `<option value="${escapeHtml(eff)}" ${!effortManaged && (isDashboardMode ? effortVal === eff || (isOrchEffort && eff === activeProfile.defaultEffort) : !isOrchEffort && effortVal === eff) ? 'selected' : ''}>${escapeHtml(eNote ? `${eff} — ${eNote}` : eff)}</option>`;
-                    }),
-                  ].join('');
-
-                  return `
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                      <div class="space-y-1">
-                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Agent</label>
-                        <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Agent" class="vb-agent-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]">
-                          ${agentOptionsHtml}
-                        </select>
-                        ${
-                          isCustomAgent
-                            ? `<input type="text" data-step-idx="${idx}" data-field="agent" value="${escapeHtml(isOrchAgent ? '' : currentAgent)}" class="vb-exec-field vb-agent-custom st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="Custom agent name" />`
-                            : ''
-                        }
-                      </div>
-                      <div class="space-y-1">
-                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Model</label>
-                        <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Model" class="vb-model-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]">
-                          ${modelOptionsHtml}
-                        </select>
-                        ${
-                          isCustomModel
-                            ? `<input type="text" data-step-idx="${idx}" data-field="model" value="${escapeHtml(isOrchModel ? '' : currentModel)}" class="vb-exec-field vb-model-custom st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="Custom model (e.g. ${escapeHtml(activeProfile.defaultModel)})" />`
-                            : ''
-                        }
-                      </div>
-                      <div class="space-y-1">
-                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Effort</label>
-                        <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Effort" ${effortManaged ? 'disabled' : ''} class="vb-effort-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px] ${effortManaged ? 'opacity-50 cursor-not-allowed' : ''}">
-                          ${effortOptionsHtml}
-                        </select>
-                      </div>
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
-                      <div class="space-y-1">
-                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Timeout (sec)</label>
-                        <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.executor?.budget?.timeoutSec ?? '')}" class="vb-budget-timeout st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="optional (e.g. 300)" />
-                      </div>
-                      <div class="space-y-1">
-                        <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Max total runs (bounds.max)</label>
-                        <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.bounds?.max ?? '')}" class="vb-step-bounds-max st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="unlimited" />
-                      </div>
-                    </div>`;
-                })()}
-                ${(() => {
-                  const resModel = resolveModelForRuntime(step, activeProfile);
-                  const resEffort = resolveEffortForRuntime(step, activeProfile);
-                  const note = activeProfile.effortNotes?.[effortVal] || activeProfile.effortNotes?.[resEffort.value] || '';
-                  const chips = [];
-                  if (resEffort.managed) {
-                    chips.push(
-                      `<div class="text-[11px] px-2 py-1 rounded-[4px] border" style="background-color: var(--panel-subtle); border-color: var(--line-strong); color: var(--ink-secondary);">Effort is managed automatically by ${escapeHtml(activeProfile.shortName)} for <code class="font-mono font-semibold">${escapeHtml(resModel.value)}</code>. Pick a specific model to set effort.</div>`
-                    );
-                  }
-                  if (activeProfile.id !== 'portable' && (resModel.mappedFrom || resEffort.mappedFrom)) {
-                    chips.push(
-                      `<div class="text-[11px] px-2 py-1 rounded-[4px] border" style="background-color: var(--warn-soft); border-color: var(--warn); color: var(--warn);">On ${escapeHtml(activeProfile.shortName)}: <code class="font-mono font-semibold">${escapeHtml(resModel.value)}</code> · <code class="font-mono font-semibold">${escapeHtml(resEffort.value)}</code></div>`
-                    );
-                  }
-                  if (note) {
-                    chips.push(`<div class="text-[11px] px-0.5" style="color: var(--muted);">${escapeHtml(note)}</div>`);
-                  }
-                  return chips.join('');
-                })()}
-              </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <div class="space-y-1">
+                    <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Agent</label>
+                    <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Agent" class="vb-agent-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]">
+                      ${agentOptionsHtml}
+                    </select>
+                    ${
+                      isCustomAgent
+                        ? `<input type="text" data-step-idx="${idx}" data-field="agent" value="${escapeHtml(isOrchAgent ? '' : currentAgent)}" class="vb-exec-field vb-agent-custom st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="Custom agent name" />`
+                        : ''
+                    }
+                  </div>
+                  <div class="space-y-1">
+                    <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Model</label>
+                    <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Model" class="vb-model-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]">
+                      ${modelOptionsHtml}
+                    </select>
+                    ${
+                      isCustomModel
+                        ? `<input type="text" data-step-idx="${idx}" data-field="model" value="${escapeHtml(isOrchModel ? '' : currentModel)}" class="vb-exec-field vb-model-custom st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="Custom model (e.g. ${escapeHtml(stepProfile.defaultModel || '')})" />`
+                        : ''
+                    }
+                  </div>
+                  <div class="space-y-1">
+                    <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Effort</label>
+                    <select data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}" aria-label="Effort" ${effortManaged ? 'disabled' : ''} class="vb-effort-select st-input w-full px-2.5 py-1.5 font-mono text-[11.5px] ${effortManaged ? 'opacity-50 cursor-not-allowed' : ''}">
+                      ${effortOptionsHtml}
+                    </select>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                  <div class="space-y-1">
+                    <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Timeout (sec)</label>
+                    <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.executor?.budget?.timeoutSec ?? '')}" class="vb-budget-timeout st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="optional (e.g. 300)" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Max total runs (bounds.max)</label>
+                    <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.bounds?.max ?? '')}" class="vb-step-bounds-max st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="unlimited" />
+                  </div>
+                </div>
+                ${chips.join('')}
+              </div>`;
+              })()}
 
               ${
                 isSubworkflow
@@ -15376,6 +15649,23 @@ steps:
           const out = state.currentWorkflow?.steps?.[sIdx]?.outputs?.[oIdx];
           if (!out) return;
           delete out.dir;
+          syncBuilderToYAML(true);
+        });
+      });
+
+      el.vbStepsList.querySelectorAll('.vb-provider-select').forEach((sel) => {
+        sel.addEventListener('change', () => {
+          const sIdx = parseInt(sel.dataset.stepIdx, 10);
+          const step = state.currentWorkflow?.steps?.[sIdx];
+          if (!step) return;
+          if (!step.executor) step.executor = { effort: 'medium' };
+          const val = sel.value.trim();
+          if (val) {
+            step.executor.provider = val;
+          } else {
+            delete step.executor.provider;
+          }
+          delete step.executor.runtime;
           syncBuilderToYAML(true);
         });
       });
@@ -18406,10 +18696,11 @@ steps:
       const subst = (s) => AWF_LIVE_ENGINE.substituteVars(s, vars, { doc: state.currentWorkflow, workspace: state.currentWorkflow?.workspace || {}, run: { id: state.runState.runId || 'studio' } });
       const ver = Array.isArray(step.verification) ? step.verification : [];
       const humanGate = ver.find((v) => v && v.type === 'human');
+      const simProv = AWF_LIVE_ENGINE.getStepExecutorProvider(step);
       const simLogs = [
         {
           level: 'info',
-          text: `[DRY-RUN] "${step.name || step.id}" · agent=${step.executor?.agent || (step.uses ? `uses:${step.uses}` : 'orchestrator')} · model=${step.executor?.model || 'default'} · effort=${step.executor?.effort || 'default'}`,
+          text: `[DRY-RUN] "${step.name || step.id}"${simProv ? ` · provider=${simProv}` : ''} · agent=${step.executor?.agent || (step.uses ? `uses:${step.uses}` : 'orchestrator')} · model=${step.executor?.model || 'default'} · effort=${step.executor?.effort || 'default'}`,
         },
       ];
       if (step.uses) {

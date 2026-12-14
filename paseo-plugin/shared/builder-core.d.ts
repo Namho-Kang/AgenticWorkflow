@@ -278,6 +278,36 @@ export interface InstallPlan {
   files: InstallPlanFile[];
 }
 
+export interface RuntimeProfileLike {
+  id?: string;
+  name?: string;
+  shortName?: string;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  models?: string[];
+  efforts?: string[];
+  agents?: string[];
+  [key: string]: unknown;
+}
+
+export interface StepRuntimeResolution {
+  runtimeId: string;
+  profile: RuntimeProfileLike | null;
+  explicit: boolean;
+  matched: boolean;
+  rawProvider: string;
+}
+
+export declare function getStepExecutorProvider(step: WorkflowStep | null | undefined): string;
+export declare function resolveStepRuntimeProfile(
+  step: WorkflowStep | null | undefined,
+  fallbackRuntimeId?: string | null,
+  runtimesMapOrList?: Record<string, RuntimeProfileLike> | RuntimeProfileLike[] | null,
+): StepRuntimeResolution;
+export declare function formatStepProviderBadge(
+  step: WorkflowStep | null | undefined,
+  runtimesMapOrList?: Record<string, RuntimeProfileLike> | RuntimeProfileLike[] | null,
+): string;
 export declare function normalizeRuntimeId(rawRuntimeId: string | null | undefined): string;
 export declare function inferKnownModelTier(
   rawModel: string | null | undefined,

@@ -55,6 +55,7 @@ import {
 } from "../shared/live-engine";
 import {
   formatStepAssigneeBadge,
+  formatStepProviderBadge,
   getVariableValueOptions,
 } from "../shared/builder-core";
 import {
@@ -410,12 +411,17 @@ function stepKicker(step: WorkflowStep, index: number): string {
   return parts.join(" · ");
 }
 
-function stepAgentSummary(step: WorkflowStep, fallbackProvider?: string | null): string {
+function stepAgentSummary(
+  step: WorkflowStep,
+  fallbackProvider?: string | null,
+  providers?: ProviderSummary[] | null,
+): string {
   if (step.uses) return step.uses;
+  const provBadge = formatStepProviderBadge(step, providers);
   const agent = step.executor?.agent || fallbackProvider || "orchestrator";
   const model = step.executor?.model;
   const effort = step.executor?.effort;
-  const parts = [agent];
+  const parts = provBadge ? [`[${provBadge}]`, agent] : [agent];
   if (model && model !== "orchestrator") parts.push(model);
   if (effort && effort !== "orchestrator") parts.push(effort);
   return parts.join(" · ");
@@ -1741,7 +1747,7 @@ export function WorkflowCanvasCore({
                         color: theme.colors.foregroundMuted,
                       }}
                     >
-                      {stepAgentSummary(step, selectedProvider)}
+                      {stepAgentSummary(step, selectedProvider, providers)}
                     </Text>
                     {escalation && (
                       <Text
@@ -2782,7 +2788,7 @@ export function WorkflowCanvasCore({
                               color: theme.colors.foregroundMuted,
                             }}
                           >
-                            {stepAgentSummary(step, selectedProvider)}
+                            {stepAgentSummary(step, selectedProvider, providers)}
                           </Text>
                           {escalation && (
                             <Text

@@ -24,6 +24,8 @@ export interface EngineVerificationGate {
 export interface EngineExecutor {
   agent?: string;
   role?: string;
+  provider?: string;
+  runtime?: string;
   model?: string;
   modelPolicy?: string;
   effort?: string;
@@ -49,7 +51,7 @@ export interface EngineFailEdge {
   goto?: string;
   bounds?: { min?: number; max?: number; scope?: string };
   inject?: Record<string, string>;
-  escalate?: { model?: string; effort?: string };
+  escalate?: { provider?: string; model?: string; effort?: string };
   invalidate_ephemeral_inputs?: boolean;
   onExhausted?: { goto?: string };
 }
@@ -406,6 +408,21 @@ export declare function selectFailEdge(
   step: EngineWorkflowStep | null | undefined,
   ctx?: Record<string, unknown>,
 ): Promise<EdgeSelectionResult<EngineFailEdge>>;
+export interface ResolvedStepProvider {
+  requested: string;
+  resolvedId: string;
+  explicit: boolean;
+  matched: boolean;
+}
+
+export declare function getStepExecutorProvider(step: EngineWorkflowStep | null | undefined): string;
+
+export declare function resolveStepProviderId(
+  stepOrRaw: EngineWorkflowStep | string | null | undefined,
+  fallbackProvider?: string | null,
+  candidates?: Array<string | { id: string; name?: string; shortName?: string }>,
+): ResolvedStepProvider;
+
 export declare function resolveEscalatedExecutor(
   step: EngineWorkflowStep | null | undefined,
   failEdge: EngineFailEdge | null | undefined,

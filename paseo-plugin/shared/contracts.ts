@@ -66,6 +66,8 @@ export const ExecutorSchema = z
   .object({
     agent: z.string().optional(),
     role: z.string().optional(),
+    provider: z.string().optional(),
+    runtime: z.string().optional(),
     model: z.string().optional(),
     modelPolicy: z.enum(["fast", "balanced", "reasoning"]).optional(),
     effort: z.string().optional(),
@@ -120,6 +122,7 @@ export type PassEdge = z.infer<typeof PassEdgeSchema>;
 
 export const EscalateSchema = z
   .object({
+    provider: z.string().optional(),
     model: z.string().optional(),
     effort: z.string().optional(),
   })

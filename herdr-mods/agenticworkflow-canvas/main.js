@@ -52,6 +52,8 @@ import {
   waitMinimumDuration,
   stepCardRunActionMeta,
   buildRerunSeedState,
+  getStepExecutorProvider,
+  resolveStepProviderId,
 } from "./live-engine.js";
 
 const STATE_KEY = "agenticworkflow.state";
@@ -664,7 +666,15 @@ export default class AgenticWorkflowCanvas extends View {
     return home();
   }
 
-  resolveActiveRuntime(st) {
+  resolveActiveRuntime(st, step = null) {
+    const fallbackId = st.selectedRuntime && st.selectedRuntime !== "portable" ? st.selectedRuntime : null;
+    const stepProv = resolveStepProviderId(step, fallbackId, Object.values(this.runtimeProfiles || {}));
+    if (stepProv.explicit) {
+      const selectedRt = stepProv.resolvedId;
+      const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || null;
+      const profile = (selectedRt && this.runtimeProfiles?.[selectedRt]) || { id: selectedRt, efforts: [] };
+      return { selectedRt, binary, profile, explicit: true, requested: stepProv.requested };
+    }
     let selectedRt = st.selectedRuntime;
     if (!selectedRt || selectedRt === "portable" || !this.runtimeBinaries?.[selectedRt]) {
       const firstDetected = (this.runtimeOrder || []).find((id) => id !== "portable" && this.runtimeBinaries?.[id]);
@@ -672,7 +682,7 @@ export default class AgenticWorkflowCanvas extends View {
     }
     const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || this.liveCliBinary;
     const profile = (selectedRt && this.runtimeProfiles?.[selectedRt]) || {};
-    return { selectedRt, binary, profile };
+    return { selectedRt, binary, profile, explicit: false, requested: selectedRt || "" };
   }
 
   focusStepSession(stepId) {
@@ -1235,9 +1245,12 @@ export default class AgenticWorkflowCanvas extends View {
     }
 
     if (mode === "live") {
-      const { selectedRt, binary } = this.resolveActiveRuntime(st);
+      const effectiveStep = retryContext?.executorOverride ? { ...step, executor: retryContext.executorOverride } : step;
+      const { selectedRt, binary, explicit: rtExplicit, requested: rtRequested } = this.resolveActiveRuntime(st, effectiveStep);
       if (!binary) {
-        const reason = "No CLI runtime binary detected in env-profile.json.";
+        const reason = rtExplicit
+          ? `Step "${stepId}" requires provider "${rtRequested || selectedRt}", whose CLI binary was not detected.`
+          : "No CLI runtime binary detected in env-profile.json.";
         appendLog(logStepId, `[Live] ${reason}`, "error");
         if (!isSub) {
           const cur = getOrInitSharedState();
@@ -1265,7 +1278,6 @@ export default class AgenticWorkflowCanvas extends View {
 
       const stepLabel = step.name || stepId;
       const wfId = (doc?.metadata?.id || "workflow").replace(/[^a-z0-9_-]/gi, "_").slice(0, 20);
-      const effectiveStep = retryContext?.executorOverride ? { ...step, executor: retryContext.executorOverride } : step;
       const timeoutSec = Number(effectiveStep.executor?.budget?.timeoutSec) || 0;
       const verificationResults = {};
       const beforeSha = await this.getGitHead(cwd);
@@ -2021,7 +2033,11 @@ export default class AgenticWorkflowCanvas extends View {
         });
 
         const curSt = getOrInitSharedState();
-        const { profile: activeProfile } = this.resolveActiveRuntime(curSt);
+        const escProbeStep =
+          targetStep && failEdge?.escalate?.provider
+            ? { ...targetStep, executor: { ...(targetStep.executor || {}), provider: failEdge.escalate.provider } }
+            : targetStep || fromStep;
+        const { profile: activeProfile } = this.resolveActiveRuntime(curSt, escProbeStep);
         const escalatedExecutor = failEdge?.escalate
           ? resolveEscalatedExecutor(targetStep || fromStep, failEdge, activeProfile)
           : null;
@@ -2488,6 +2504,16 @@ export default class AgenticWorkflowCanvas extends View {
     });
 
     const preview = String(step.instructions || "Executes step instructions.").replace(/\s+/g, " ").slice(0, 78);
+    const rawProv = getStepExecutorProvider(step);
+    const matchedProv = rawProv
+      ? resolveStepProviderId(step, null, Object.values(this.runtimeProfiles || {}))
+      : null;
+    const provBadge = rawProv
+      ? this.runtimeProfiles?.[matchedProv?.resolvedId]?.shortName ||
+        this.runtimeProfiles?.[matchedProv?.resolvedId]?.name ||
+        matchedProv?.resolvedId ||
+        rawProv
+      : "";
     const agent = step.uses ? step.uses : step.executor?.agent || "orchestrator";
     const model = step.uses ? "sub-workflow" : step.executor?.model || step.executor?.effort || "medium";
     const failList = getEdges(step.transitions?.on_fail);
@@ -2641,6 +2667,12 @@ export default class AgenticWorkflowCanvas extends View {
               .child(
                 h_flex().items_center().gap(5).min_w(0)
                   .child(div().size(7).rounded_full().bg(agent === "orchestrator" ? pal.working : pal.warning).flex_none())
+                  .when(Boolean(provBadge) && !step.uses, (r) =>
+                    r.child(
+                      div().px(4).py(1).rounded(4).bg(pal.accentBg).text_color(pal.accentText).text_size(9).flex_none()
+                        .child(provBadge)
+                    )
+                  )
                   .child(div().text_color(pal.fgSecondary).truncate().child(agent))
               )
               .child(div().text_color(pal.fgMuted).truncate().child(model))

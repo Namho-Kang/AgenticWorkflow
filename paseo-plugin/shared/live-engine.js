@@ -1138,9 +1138,85 @@ export async function selectFailEdge(step, ctx = {}) {
 // 9. resolveEscalatedExecutor
 // ---------------------------------------------------------------------------
 
+const PROVIDER_ALIAS_GROUPS = [
+  ["claude", "claude-code", "claude code", "claude_code"],
+  ["antigravity", "agy", "antigravity (agy)"],
+  ["kiro", "kiro-cli", "kiro cli"],
+  ["codex", "openai-codex", "openai codex"],
+  ["opencode", "open-code", "open code"],
+  ["hermes", "hermes-agent", "hermes agent"],
+  ["gemini", "gemini-cli", "gemini cli"],
+  ["openbot", "open-bot"],
+  ["grokbot", "grok", "grok-bot"],
+];
+
+function canonicalProviderKey(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (!norm) return "";
+  for (const grp of PROVIDER_ALIAS_GROUPS) {
+    if (grp.includes(norm)) return grp[0];
+  }
+  return norm;
+}
+
+export function getStepExecutorProvider(step) {
+  const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+  if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) return "";
+  return raw;
+}
+
+export function resolveStepProviderId(stepOrRaw, fallbackProvider = null, candidates = []) {
+  const raw =
+    stepOrRaw && typeof stepOrRaw === "object"
+      ? getStepExecutorProvider(stepOrRaw)
+      : (() => {
+          const s = String(stepOrRaw ?? "").trim();
+          return !s || /^(default|inherit|auto|orchestrator|portable)$/i.test(s) ? "" : s;
+        })();
+
+  const explicit = Boolean(raw);
+  const requested = explicit ? raw : String(fallbackProvider ?? "").trim();
+  if (!requested) {
+    return { requested: "", resolvedId: "", explicit: false, matched: false };
+  }
+
+  const list = Array.isArray(candidates) ? candidates : [];
+  const normList = list
+    .map((item) => {
+      if (typeof item === "string") {
+        const s = item.trim();
+        return s ? { id: s, names: [s] } : null;
+      }
+      if (item && typeof item === "object") {
+        const id = String(item.id ?? "").trim();
+        if (!id) return null;
+        return {
+          id,
+          names: [id, item.name, item.shortName].map((v) => String(v ?? "").trim()).filter(Boolean),
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+
+  const reqLower = requested.toLowerCase();
+  const reqCanon = canonicalProviderKey(requested);
+
+  const idMatch = normList.find((c) => c.id.toLowerCase() === reqLower);
+  if (idMatch) return { requested, resolvedId: idMatch.id, explicit, matched: true };
+
+  const nameMatch = normList.find((c) => c.names.some((n) => n.toLowerCase() === reqLower));
+  if (nameMatch) return { requested, resolvedId: nameMatch.id, explicit, matched: true };
+
+  const aliasMatch = normList.find((c) => c.names.some((n) => canonicalProviderKey(n) === reqCanon));
+  if (aliasMatch) return { requested, resolvedId: aliasMatch.id, explicit, matched: true };
+
+  return { requested, resolvedId: requested, explicit, matched: false };
+}
+
 /**
  * Returns a new `executor` object applying `failEdge?.escalate`:
- * - Overrides `model` if `escalate.model` is set.
+ * - Overrides `provider` and/or `model` if set on `escalate`.
  * - Applies `escalate.effort`: if `"+1"`, bumps one step higher in
  *   `runtimeProfile.efforts` (or `DEFAULT_EFFORTS`); otherwise sets explicit effort.
  */
@@ -1148,6 +1224,11 @@ export function resolveEscalatedExecutor(step, failEdge, runtimeProfile = {}) {
   const next = { ...(step?.executor || {}) };
   const esc = failEdge?.escalate;
   if (!esc || typeof esc !== "object") return next;
+
+  if (typeof esc.provider === "string" && esc.provider.trim()) {
+    next.provider = esc.provider.trim();
+    delete next.runtime;
+  }
 
   if (typeof esc.model === "string" && esc.model.trim()) {
     next.model = esc.model.trim();

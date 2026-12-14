@@ -493,6 +493,45 @@ function resolveEffortFallbackValue(step, profile) {
   return profile.defaultEffort || "medium";
 }
 
+const YAML_PROVIDER_ALIAS_GROUPS = [
+  ["claude", "claude-code", "claude code", "claude_code"],
+  ["antigravity", "agy", "antigravity (agy)"],
+  ["kiro", "kiro-cli", "kiro cli"],
+  ["codex", "openai-codex", "openai codex"],
+  ["opencode", "open-code", "open code"],
+  ["hermes", "hermes-agent", "hermes agent"],
+  ["gemini", "gemini-cli", "gemini cli"],
+  ["openbot", "open-bot"],
+  ["grokbot", "grok", "grok-bot"],
+];
+
+function yamlCanonProviderKey(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (!norm) return "";
+  for (const grp of YAML_PROVIDER_ALIAS_GROUPS) {
+    if (grp.includes(norm)) return grp[0];
+  }
+  return norm;
+}
+
+function resolveStepValidationRuntimeProfile(step, fallbackProfile, registry) {
+  const raw = String(step?.executor?.provider ?? step?.executor?.runtime ?? "").trim();
+  if (!raw || /^(default|inherit|auto|orchestrator|portable)$/i.test(raw)) {
+    return fallbackProfile;
+  }
+  const runtimes = registry?.runtimes;
+  if (!runtimes || typeof runtimes !== "object") return null;
+  if (runtimes[raw]) return runtimes[raw];
+  const reqLower = raw.toLowerCase();
+  const reqCanon = yamlCanonProviderKey(raw);
+  const list = Object.values(runtimes);
+  return (
+    list.find((rt) => rt && [rt.id, rt.name, rt.shortName].some((v) => v && String(v).trim().toLowerCase() === reqLower)) ||
+    list.find((rt) => rt && [rt.id, rt.name, rt.shortName].some((v) => v && yamlCanonProviderKey(v) === reqCanon)) ||
+    null
+  );
+}
+
 function collectAllowedEfforts(registry, baseAllowed) {
   const set = new Set(baseAllowed);
   for (const e of registry?.standardEfforts || DEFAULT_STANDARD_EFFORTS) {
@@ -836,6 +875,19 @@ export function validateWorkflowDoc(doc, options = {}) {
           'Missing required executor block (or declare "uses" for a sub-workflow).',
         );
       } else {
+        for (const pField of ["provider", "runtime"]) {
+          if (step.executor[pField] !== undefined) {
+            if (typeof step.executor[pField] !== "string" || !step.executor[pField].trim()) {
+              add(
+                "error",
+                "E_EXECUTOR_PROVIDER",
+                `${step.id}.executor.${pField}`,
+                `executor.${pField} must be a non-empty string when specified.`,
+              );
+            }
+          }
+        }
+        const stepRuntimeProfile = resolveStepValidationRuntimeProfile(step, runtimeProfile, registry);
         if (!step.executor.agent && !step.executor.role) {
           add("warning", "W_EXECUTOR_AGENT", `${step.id}.executor`, 'Executor should declare "agent" or "role".');
         }
@@ -883,17 +935,17 @@ export function validateWorkflowDoc(doc, options = {}) {
             `Invalid effort "${step.executor.effort}". Allowed: ${Array.from(allowedEfforts).join(", ")}.`,
           );
         } else if (
-          runtimeProfile &&
+          stepRuntimeProfile &&
           step.executor.effort !== "orchestrator" &&
           step.executor.effort !== "auto" &&
-          !(runtimeProfile.efforts || []).includes(step.executor.effort)
+          !(stepRuntimeProfile.efforts || []).includes(step.executor.effort)
         ) {
-          const fb = resolveEffortFallbackValue(step, runtimeProfile);
+          const fb = resolveEffortFallbackValue(step, stepRuntimeProfile);
           add(
             "warning",
             "W_RUNTIME_EFFORT_FALLBACK",
             `${step.id}.executor.effort`,
-            `"${step.executor.effort}" is not native to ${runtimeProfile.name}; installs as "${fb}".`,
+            `"${step.executor.effort}" is not native to ${stepRuntimeProfile.name}; installs as "${fb}".`,
           );
         }
       }

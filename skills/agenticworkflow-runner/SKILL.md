@@ -60,6 +60,7 @@ Users may invoke a single step directly via chat (e.g., *"run only step `review`
 
 ### Executor (`executor`) & prompt (`instructions`)
 - Invoke a dedicated subagent/worker matching `executor`:
+  - `provider` (or `runtime`): If set (e.g., `codex`, `claude-code`, `kiro`, `antigravity`), route this step exclusively to that provider/host runtime; if omitted, use the active default provider. If the requested provider is unavailable, stop and report an error instead of silently switching providers.
   - `agent`: Use the named installed agent. If `orchestrator` (or `auto`), choose the best available specialist agent yourself.
   - `model`: Use the specified model. If `orchestrator`, choose appropriately.
   - `effort`: Use the specified reasoning effort (`none..max`, `ultracode`). If `orchestrator` (or `auto`), choose appropriately.
@@ -67,7 +68,7 @@ Users may invoke a single step directly via chat (e.g., *"run only step `review`
 - On retry (via `on_fail` loop):
   - Pass all injected feedback artifacts from `on_fail.inject`.
   - Append `retry_instruction` as the **last line** of the prompt.
-  - Apply `on_fail.escalate` (`model` and/or `effort`, where `+1` steps up one effort tier) if present.
+  - Apply `on_fail.escalate` (`provider`, `model`, and/or `effort`, where `+1` steps up one effort tier) if present.
 
 ### Parallel per-item fan-out (`execution.mode: for_each`)
 1. Extract work items from `execution.items`:

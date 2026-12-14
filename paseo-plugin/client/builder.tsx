@@ -60,6 +60,9 @@ import {
   getWorkflowAssignees,
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
+  getStepExecutorProvider,
+  resolveStepRuntimeProfile,
+  formatStepProviderBadge,
   splitBaseAndExt as splitFilenameParts,
   joinBaseAndExt as joinFilenameParts,
 } from "../shared/builder-core";
@@ -2009,13 +2012,18 @@ export function WorkflowBuilderCore({
                           numberOfLines={1}
                           style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
                         >
-                          {`${step.trigger?.type || "after_step"} · ${
-                            step.uses
-                              ? `uses ${step.uses}`
-                              : `${step.executor?.agent || "orchestrator"} / ${step.executor?.model || "orchestrator"}`
-                          }${step.execution?.mode === "for_each" ? " · for_each" : ""}${
-                            formatStepAssigneeBadge(step) ? ` · ${formatStepAssigneeBadge(step)}` : ""
-                          }`}
+                          {(() => {
+                            const provBadge = !step.uses
+                              ? formatStepProviderBadge(step, providers)
+                              : "";
+                            return `${step.trigger?.type || "after_step"} · ${
+                              step.uses
+                                ? `uses ${step.uses}`
+                                : `${provBadge ? `[${provBadge}] ` : ""}${step.executor?.agent || "orchestrator"} / ${step.executor?.model || "orchestrator"}`
+                            }${step.execution?.mode === "for_each" ? " · for_each" : ""}${
+                              formatStepAssigneeBadge(step) ? ` · ${formatStepAssigneeBadge(step)}` : ""
+                            }`;
+                          })()}
                         </Text>
                         {(skipNotes.length > 0 || retryNotes.length > 0) && (
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
@@ -3038,16 +3046,49 @@ export function WorkflowBuilderCore({
                         {step.uses === undefined &&
                           (() => {
                             const isDash = doc.orchestration === "dashboard";
+                            const curProviderRaw = getStepExecutorProvider(step);
+                            const stepProviderRes = resolveStepRuntimeProfile(
+                              step,
+                              selectedProvider,
+                              providers,
+                            );
+                            const stepProviderObj =
+                              (stepProviderRes.profile as ProviderSummary | null | undefined) ??
+                              currentProviderObj;
+                            const stepAgents = stepProviderObj?.agents ?? [];
+                            const stepModels = stepProviderObj?.models ?? [];
+                            const stepEfforts =
+                              stepProviderObj && stepProviderObj.efforts.length > 0
+                                ? stepProviderObj.efforts
+                                : FALLBACK_EFFORTS;
+                            const defaultProvLabel =
+                              currentProviderObj?.name || selectedProvider || "Auto";
+                            const providerOpts = [
+                              { value: "", label: `Default (${defaultProvLabel})` },
+                              ...providers.map((p) => ({
+                                value: p.id,
+                                label: `${p.name}${p.available ? "" : " (unavailable)"}`,
+                              })),
+                              ...(curProviderRaw && !stepProviderRes.matched
+                                ? [{ value: curProviderRaw, label: `${curProviderRaw} (custom)` }]
+                                : []),
+                            ];
+                            const selectedProvVal = curProviderRaw
+                              ? stepProviderRes.matched
+                                ? stepProviderRes.runtimeId
+                                : curProviderRaw
+                              : "";
+
                             const curAgent = String(step.executor?.agent ?? (isDash ? "" : "orchestrator")).trim();
                             const isOrchAgent = !curAgent || curAgent === "orchestrator" || curAgent === "auto";
                             const isCustomAgent =
                               Boolean(customAgentSteps[step.id]) ||
-                              (!isOrchAgent && !providerAgents.includes(curAgent));
+                              (!isOrchAgent && !stepAgents.includes(curAgent));
                             const agentOpts = [
                               ...(!isDash
                                 ? [{ value: "orchestrator", label: "Auto (orchestrator decides)" }]
                                 : []),
-                              ...providerAgents.map((a) => ({ value: a, label: a })),
+                              ...stepAgents.map((a) => ({ value: a, label: a })),
                               { value: "__custom__", label: "Custom agent…" },
                             ];
 
@@ -3055,12 +3096,12 @@ export function WorkflowBuilderCore({
                             const isOrchModel = !curModel || curModel === "orchestrator";
                             const isCustomModel =
                               Boolean(customModelSteps[step.id]) ||
-                              (!isOrchModel && !providerModels.includes(curModel));
+                              (!isOrchModel && !stepModels.includes(curModel));
                             const modelOpts = [
                               ...(!isDash
                                 ? [{ value: "orchestrator", label: "Auto (orchestrator decides)" }]
                                 : []),
-                              ...providerModels.map((m) => ({ value: m, label: m })),
+                              ...stepModels.map((m) => ({ value: m, label: m })),
                               { value: "__custom__", label: "Custom model…" },
                             ];
 
@@ -3069,12 +3110,32 @@ export function WorkflowBuilderCore({
                               ...(!isDash
                                 ? [{ value: "orchestrator", label: "Auto (orchestrator decides)" }]
                                 : []),
-                              ...providerEfforts.map((eff) => ({ value: eff, label: eff })),
+                              ...stepEfforts.map((eff) => ({ value: eff, label: eff })),
                             ];
 
                             return (
                               <View style={{ gap: 8 }}>
                                 <Text style={labelStyle}>3. Agent, model &amp; effort</Text>
+                                <View style={{ gap: 4 }}>
+                                  <Text style={labelStyle}>Provider / Host</Text>
+                                  {renderDropdown(
+                                    "Provider / Host",
+                                    selectedProvVal,
+                                    providerOpts,
+                                    (val) => {
+                                      updateStep(idx, (s) => {
+                                        const nextExec: NonNullable<WorkflowStep["executor"]> = {
+                                          ...(s.executor ?? { effort: "medium" }),
+                                        };
+                                        if (val) nextExec.provider = val;
+                                        else delete nextExec.provider;
+                                        delete nextExec.runtime;
+                                        return { ...s, executor: nextExec };
+                                      });
+                                    },
+                                    `Default (${defaultProvLabel})`,
+                                  )}
+                                </View>
                                 <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
                                   <View style={{ flex: 1, gap: 4 }}>
                                     <Text style={labelStyle}>Agent</Text>
@@ -4138,6 +4199,33 @@ export function WorkflowBuilderCore({
                                     style={inputStyle}
                                   />
                                 </View>
+                                {(() => {
+                                  const rawEscTarget =
+                                    (doc.steps ?? []).find((s) => s && s.id === fe.goto) ?? step;
+                                  const escProbeStep: WorkflowStep = fe.escalate?.provider
+                                    ? {
+                                        ...rawEscTarget,
+                                        executor: {
+                                          ...(rawEscTarget.executor ?? { effort: "medium" }),
+                                          provider: fe.escalate.provider,
+                                        },
+                                      }
+                                    : rawEscTarget;
+                                  const escProvRes = resolveStepRuntimeProfile(
+                                    escProbeStep,
+                                    selectedProvider,
+                                    providers,
+                                  );
+                                  const escProviderObj =
+                                    (escProvRes.profile as ProviderSummary | null | undefined) ??
+                                    currentProviderObj;
+                                  const escModels = escProviderObj?.models ?? providerModels;
+                                  const escEfforts =
+                                    escProviderObj && escProviderObj.efforts.length > 0
+                                      ? escProviderObj.efforts
+                                      : providerEfforts;
+                                  return (
+                                    <>
                                 <View style={{ flex: 1 }}>
                                   <Text style={labelStyle}>Escalate Model</Text>
                                   {renderDropdown(
@@ -4145,7 +4233,7 @@ export function WorkflowBuilderCore({
                                     fe.escalate?.model ?? "",
                                     [
                                       { value: "", label: "Keep same model" },
-                                      ...providerModels.map((m) => ({ value: m, label: m })),
+                                      ...escModels.map((m) => ({ value: m, label: m })),
                                     ],
                                     (val) =>
                                       updateStep(idx, (s) => {
@@ -4154,7 +4242,7 @@ export function WorkflowBuilderCore({
                                             ? {
                                                 ...x,
                                                 escalate:
-                                                  val || x.escalate?.effort
+                                                  val || x.escalate?.effort || x.escalate?.provider
                                                     ? { ...(x.escalate ?? {}), model: val || undefined }
                                                     : undefined,
                                               }
@@ -4179,7 +4267,7 @@ export function WorkflowBuilderCore({
                                     [
                                       { value: "", label: "Keep same effort" },
                                       { value: "+1", label: "+1 level (auto step-up)" },
-                                      ...providerEfforts.map((e) => ({ value: e, label: e })),
+                                      ...escEfforts.map((e) => ({ value: e, label: e })),
                                     ],
                                     (val) =>
                                       updateStep(idx, (s) => {
@@ -4188,7 +4276,7 @@ export function WorkflowBuilderCore({
                                             ? {
                                                 ...x,
                                                 escalate:
-                                                  val || x.escalate?.model
+                                                  val || x.escalate?.model || x.escalate?.provider
                                                     ? {
                                                         ...(x.escalate ?? {}),
                                                         effort: val || undefined,
@@ -4208,6 +4296,9 @@ export function WorkflowBuilderCore({
                                     "Keep same effort",
                                   )}
                                 </View>
+                                    </>
+                                  );
+                                })()}
                               </View>
 
                               <View style={{ gap: 4 }}>

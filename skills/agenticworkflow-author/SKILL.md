@@ -37,9 +37,10 @@ steps:
       - name: input_{ticket_id}.md
         required: true
     executor:
-      agent: orchestrator # or a specific agent name
-      model: orchestrator # or a concrete model name
-      effort: medium      # none | minimal | low | medium | high | xhigh | max | orchestrator
+      provider: claude-code # Optional per-step host/provider override (omit to use active default)
+      agent: orchestrator   # or a specific agent name
+      model: orchestrator   # or a concrete model name
+      effort: medium        # none | minimal | low | medium | high | xhigh | max | orchestrator
     verification:
       - id: step_one_approval
         type: human
@@ -70,9 +71,10 @@ steps:
    - Do not include step numbers in `name` (use `Implement`, not `1. Implement`).
    - To assign human/team owners per step, define the team roster in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
    - To provide selectable candidate lists for variables in Run UIs, add `workspace.variableOptions: { env: [dev, staging, prod] }`. Shared project lists can also be auto-loaded from `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/assignees.txt|json`, or `.agenticWorkflows/variables.txt|json`.
-2. **Orchestration mode (`orchestration`)**:
+2. **Orchestration mode & per-step provider (`orchestration`, `executor.provider`)**:
    - `orchestrator` (default): Allows `agent: orchestrator`, `model: orchestrator`, `effort: orchestrator`, and `type: judge` (AI Review) gates.
    - `dashboard`: Every step MUST specify a concrete `agent`, `model`, and `effort` (no `orchestrator` values), and `type: judge` gates are disallowed.
+   - `executor.provider` (optional): Override the AI runtime/provider for an individual step (e.g., `claude-code`, `codex`, `kiro`, `antigravity`) so implementation and review steps can run on different hosts/providers in the same workflow. Omit to inherit the runner's active default provider. Also supports optional `on_fail.escalate.provider` on retry.
 3. **Inputs & Outputs (`inputs`, `outputs`)**:
    - Every file `name` MUST include a file extension (e.g. `.md`, `.json`, `.pptx`). Do not use deprecated `type: file/markdown` or `text/markdown`.
    - Pass outputs from a previous step via `from: steps.<prev_step_id>.outputs.<filename>`.

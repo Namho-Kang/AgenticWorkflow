@@ -33,6 +33,9 @@ import {
   generateInstallPlan,
   mergeMarkedSection,
   normalizeRuntimeId,
+  getStepExecutorProvider,
+  resolveStepRuntimeProfile,
+  formatStepProviderBadge,
 } from "../core/builder-core.js";
 import { RUNTIME_PROFILES } from "../core/spec-meta.js";
 import {
@@ -78,6 +81,7 @@ import {
   DEFAULT_SHELL_GATE_TIMEOUT_MS,
   DEFAULT_STEP_TIMEOUT_SEC,
   MAX_TOTAL_EXECUTIONS,
+  resolveStepProviderId,
 } from "../core/live-engine.js";
 import {
   dedupeStringList,
@@ -2725,6 +2729,147 @@ test("Stage 4: herdr-shared-ui palette & status helpers contain zero transparent
   const herdrUiSource = fs.readFileSync(path.join(ROOT, "core", "herdr-shared-ui.js"), "utf8");
   assert.equal(/transparent/i.test(herdrUiSource), false);
   assert.equal(/transparent/i.test(JSON.stringify({ defaultPal, themedPal, tones, pills })), false);
+});
+
+test("Per-step executor.provider override, alias matching, Paseo/map profile resolution, validation, and escalate.provider", async () => {
+  const stepExplicit = { id: "review", executor: { provider: "codex", effort: "high" } };
+  const stepInherit = { id: "impl", executor: { provider: "default", effort: "medium" } };
+  const stepAlias = { id: "qa", executor: { runtime: "agy", effort: "high" } };
+  const stepCustom = { id: "custom", executor: { provider: "my-private-host", effort: "medium" } };
+
+  assert.equal(getStepExecutorProvider(stepExplicit), "codex");
+  assert.equal(getStepExecutorProvider(stepInherit), "");
+  assert.equal(getStepExecutorProvider(stepAlias), "agy");
+  assert.equal(getStepExecutorProvider(stepCustom), "my-private-host");
+
+  const runtimesMap = {
+    "claude-code": { id: "claude-code", name: "Claude Code", shortName: "Claude Code", efforts: ["low", "medium", "high", "ultracode"], models: ["sonnet", "opus"] },
+    codex: { id: "codex", name: "OpenAI Codex CLI", shortName: "Codex", efforts: ["none", "minimal", "low", "medium", "high", "xhigh"], models: ["gpt-5.4"] },
+    antigravity: { id: "antigravity", name: "Antigravity", shortName: "Antigravity", efforts: ["low", "medium", "high", "xhigh"], models: [] },
+    kiro: { id: "kiro", name: "Kiro", shortName: "Kiro", efforts: ["low", "medium", "high"], models: ["claude-sonnet-4.5"] },
+  };
+  const paseoList = [
+    { id: "claude", name: "Claude Code", available: true, models: ["claude-sonnet"], efforts: ["low", "medium", "high"] },
+    { id: "codex", name: "Codex", available: true, models: ["gpt-5.4"], efforts: ["low", "medium", "high", "xhigh"] },
+  ];
+
+  // Live-engine alias & unmatched preservation
+  const res1 = resolveStepProviderId({ id: "a", executor: { provider: "claude-code" } }, "codex", paseoList);
+  assert.deepEqual(res1, { requested: "claude-code", resolvedId: "claude", explicit: true, matched: true });
+  const res2 = resolveStepProviderId({ id: "b", executor: { provider: "agy" } }, "codex", Object.values(runtimesMap));
+  assert.deepEqual(res2, { requested: "agy", resolvedId: "antigravity", explicit: true, matched: true });
+  const res3 = resolveStepProviderId({ id: "c", executor: { provider: "kiro-cli" } }, "claude-code", Object.values(runtimesMap));
+  assert.deepEqual(res3, { requested: "kiro-cli", resolvedId: "kiro", explicit: true, matched: true });
+  const res4 = resolveStepProviderId(stepCustom, "claude-code", Object.values(runtimesMap));
+  assert.deepEqual(res4, { requested: "my-private-host", resolvedId: "my-private-host", explicit: true, matched: false });
+  const res5 = resolveStepProviderId(stepInherit, "claude-code", Object.values(runtimesMap));
+  assert.deepEqual(res5, { requested: "claude-code", resolvedId: "claude-code", explicit: false, matched: true });
+
+  // Builder-core map + Paseo list profile resolution + badge formatting
+  const profCodex = resolveStepRuntimeProfile(stepExplicit, "claude-code", runtimesMap);
+  assert.equal(profCodex.runtimeId, "codex");
+  assert.equal(profCodex.profile?.shortName, "Codex");
+  assert.equal(profCodex.explicit, true);
+  assert.equal(profCodex.matched, true);
+
+  const profPaseo = resolveStepRuntimeProfile({ id: "s", executor: { provider: "claude-code" } }, "codex", paseoList);
+  assert.equal(profPaseo.runtimeId, "claude");
+  assert.equal(profPaseo.profile?.name, "Claude Code");
+
+  assert.equal(formatStepProviderBadge(stepExplicit, runtimesMap), "Codex");
+  assert.equal(formatStepProviderBadge(stepInherit, runtimesMap), "");
+  assert.equal(formatStepProviderBadge(stepCustom, runtimesMap), "my-private-host");
+
+  // Escalation carries escalate.provider
+  const escalated = resolveEscalatedExecutor(
+    { id: "impl", executor: { provider: "kiro", model: "claude-sonnet-4.5", effort: "medium" } },
+    { escalate: { provider: "claude-code", model: "opus", effort: "+1" } },
+    runtimesMap["claude-code"]
+  );
+  assert.equal(escalated.provider, "claude-code");
+  assert.equal(escalated.model, "opus");
+  assert.equal(escalated.effort, "high");
+
+  // Strict per-step effort validation against step's own executor.provider
+  const { validateWorkflowDoc: coreValidate } = await import("../core/yaml-core.js");
+  const { RUNTIME_PROFILES: PROFILES, SPEC_VERSION: SV, ALLOWED_TOP_KEYS, ALLOWED_STEP_KEYS, ALLOWED_TRIGGER_TYPES, ALLOWED_VER_TYPES, ALLOWED_MODEL_POLICIES, ALLOWED_EFFORTS, ESCALATE_EFFORTS, STEP_ID_PATTERN, TERMINAL_STATES } = await import("../core/spec-meta.js");
+  const mixedDoc = {
+    specVersion: SV,
+    kind: "AgenticWorkflow",
+    metadata: { id: "mixed-providers", name: "Mixed Providers" },
+    steps: [
+      {
+        id: "implement",
+        trigger: { type: "manual" },
+        executor: { provider: "claude-code", agent: "coder", model: "opus", effort: "ultracode" },
+        instructions: "Implement on Claude Code with ultracode.",
+        transitions: { on_pass: { goto: "review" } },
+      },
+      {
+        id: "review",
+        trigger: { type: "after_step", from: ["implement"] },
+        executor: { provider: "codex", agent: "reviewer", model: "gpt-5.4", effort: "xhigh" },
+        instructions: "Review on Codex with xhigh.",
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+  const diags = coreValidate(mixedDoc, {
+    registry: { runtimes: PROFILES },
+    runtimeId: "codex", // Global default is codex (which does NOT have ultracode), but implement overrides to claude-code!
+    allowedTopKeys: ALLOWED_TOP_KEYS,
+    allowedStepKeys: ALLOWED_STEP_KEYS,
+    allowedTriggerTypes: ALLOWED_TRIGGER_TYPES,
+    allowedVerTypes: ALLOWED_VER_TYPES,
+    allowedModelPolicies: ALLOWED_MODEL_POLICIES,
+    allowedEfforts: ALLOWED_EFFORTS,
+    escalateEfforts: ESCALATE_EFFORTS,
+    stepIdPattern: STEP_ID_PATTERN,
+    terminalStates: TERMINAL_STATES,
+  });
+  assert.equal(diags.filter((d) => d.code === "W_RUNTIME_EFFORT_FALLBACK").length, 0, `Unexpected effort fallback warning: ${JSON.stringify(diags)}`);
+  assert.equal(diags.filter((d) => d.severity === "error").length, 0, `Unexpected validation error: ${JSON.stringify(diags)}`);
+
+  // Schema validator accepts executor.provider + escalate.provider
+  const { validateWorkflowDoc: strictSchemaValidate } = await import("./validate-workflow.mjs");
+  const strictDoc = {
+    ...mixedDoc,
+    steps: [
+      mixedDoc.steps[0],
+      {
+        ...mixedDoc.steps[1],
+        transitions: {
+          on_pass: { goto: "END" },
+          on_fail: { goto: "implement", bounds: { max: 2 }, escalate: { provider: "claude-code", effort: "ultracode" }, onExhausted: { goto: "HUMAN_ESCALATION" } },
+        },
+      },
+    ],
+  };
+  const strictDiags = strictSchemaValidate(strictDoc, { strict: true });
+  const strictErrors = strictDiags.filter((d) => d.severity === "error");
+  assert.equal(strictErrors.length, 0, `Schema/strict validation errors: ${JSON.stringify(strictErrors)}`);
+
+  const emptyProvDoc = {
+    ...mixedDoc,
+    steps: [
+      { ...mixedDoc.steps[0], executor: { provider: "", effort: "medium" } },
+      mixedDoc.steps[1],
+    ],
+  };
+  const emptyProvDiags = coreValidate(emptyProvDoc, {
+    registry: { runtimes: PROFILES },
+    runtimeId: "codex",
+    allowedTopKeys: ALLOWED_TOP_KEYS,
+    allowedStepKeys: ALLOWED_STEP_KEYS,
+    allowedTriggerTypes: ALLOWED_TRIGGER_TYPES,
+    allowedVerTypes: ALLOWED_VER_TYPES,
+    allowedModelPolicies: ALLOWED_MODEL_POLICIES,
+    allowedEfforts: ALLOWED_EFFORTS,
+    escalateEfforts: ESCALATE_EFFORTS,
+    stepIdPattern: STEP_ID_PATTERN,
+    terminalStates: TERMINAL_STATES,
+  });
+  assert.ok(emptyProvDiags.some((d) => d.code === "E_EXECUTOR_PROVIDER"));
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

@@ -58,6 +58,9 @@ import {
   getWorkflowAssignees,
   getStepAssigneeOptions,
   formatStepAssigneeBadge,
+  getStepExecutorProvider,
+  resolveStepRuntimeProfile,
+  formatStepProviderBadge,
 } from "./builder-core.js";
 import { getHerdrPalette } from "./shared-ui.js";
 
@@ -1620,15 +1623,37 @@ export default class AgenticWorkflowBuilder extends View {
                   { value: "all", label: "Wait for all (join: all)" },
                   { value: "any", label: "Start on first (join: any)" },
                 ];
+                const stepRtRes = resolveStepRuntimeProfile(step, activeRuntimeId, this.runtimeProfiles);
+                const stepProfile = stepRtRes.profile || activeProfile;
+                const stepRawProvider = getStepExecutorProvider(step);
+                const stepProviderBadge = !isSubworkflow ? formatStepProviderBadge(step, this.runtimeProfiles) : "";
+                const stepDetectedAgents = stepProfile?.agents || [];
+                const stepDetectedModels = stepProfile?.models || [];
+                const stepDetectedEfforts = stepProfile?.efforts?.length ? stepProfile.efforts : baseDetectedEfforts;
+                const stepAgentsList = [...new Set([...(isDash ? BASE_DASH_AGENTS : BASE_ORCH_AGENTS), ...stepDetectedAgents])];
+                const stepModelsList = isDash ? [...stepDetectedModels] : ["orchestrator", ...stepDetectedModels];
+                const stepEffortsList = isDash ? [...stepDetectedEfforts] : ["orchestrator", ...stepDetectedEfforts];
+                const stepProviderOpts = [
+                  { value: "", label: `Default (${activeProfile?.shortName || activeRuntimeId})` },
+                  ...(this.runtimeOrder || [])
+                    .filter((id) => id !== "portable")
+                    .map((id) => {
+                      const p = this.runtimeProfiles?.[id];
+                      return { value: id, label: `${p?.shortName || id}${p?.detected ? " · host" : ""}` };
+                    }),
+                  ...(stepRawProvider && !stepRtRes.matched
+                    ? [{ value: stepRawProvider, label: `${stepRawProvider} (custom)` }]
+                    : []),
+                ];
                 const agentOpts = [
-                  ...agentsList.map((a) => ({ value: a, label: a === "orchestrator" ? "Auto (orchestrator decides)" : a })),
+                  ...stepAgentsList.map((a) => ({ value: a, label: a === "orchestrator" ? "Auto (orchestrator decides)" : a })),
                   { value: "__custom__", label: "Custom agent…" },
                 ];
                 const modelOpts = [
-                  ...modelsList.map((m) => ({ value: m, label: m === "orchestrator" ? "Auto (orchestrator decides)" : m })),
+                  ...stepModelsList.map((m) => ({ value: m, label: m === "orchestrator" ? "Auto (orchestrator decides)" : m })),
                   { value: "__custom__", label: "Custom model…" },
                 ];
-                const effortOpts = effortsList.map((e) => ({ value: e, label: e === "orchestrator" ? "Auto (orchestrator decides)" : e }));
+                const effortOpts = stepEffortsList.map((e) => ({ value: e, label: e === "orchestrator" ? "Auto (orchestrator decides)" : e }));
                 const nextStepOpts = [...forwardSteps.map((fs) => ({ value: fs.id, label: fs.name || fs.id })), { value: "END", label: "✓ Complete Workflow (END)" }];
                 const failTargetOpts = [
                   ...prevSteps.map((ps) => ({ value: ps.id, label: `${ps.name || ps.id}${ps.id === step.id ? " [self retry]" : ""}` })),
@@ -1639,8 +1664,6 @@ export default class AgenticWorkflowBuilder extends View {
                   { value: "HUMAN_ESCALATION", label: "Escalate to Human" },
                   { value: "ABORT", label: "Abort Workflow" },
                 ];
-                const escModelOpts = [{ value: "", label: "Keep same model" }, ...baseDetectedModels.map((m) => ({ value: m, label: m }))];
-                const escEffortOpts = [{ value: "", label: "Keep same effort" }, { value: "+1", label: "+1 level (auto step-up)" }, ...baseDetectedEfforts.map((e) => ({ value: e, label: e }))];
 
                 const renderPassBranchBox = (br, bIdx, showCond) => {
                   const isPar = Array.isArray(br?.parallel);
@@ -1743,7 +1766,7 @@ export default class AgenticWorkflowBuilder extends View {
                             h_flex().items_center().gap(5).flex_wrap()
                               .child(div().size(7).rounded_full().bg(status === "running" ? "#60a5fa" : status === "passed" ? "#34d399" : status === "waiting_human" ? "#fbbf24" : status === "failed" ? "#f87171" : "#4b5563"))
                               .child(div().text_size(compact ? 12 : 13).text_color("#f3f4f6").truncate().child(step.name || step.id))
-                              .child(div().px(5).py(1).rounded(5).bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child(isSubworkflow ? "Sub-workflow" : `${step.executor?.agent || "orchestrator"} · ${step.executor?.effort || "medium"}`))
+                              .child(div().px(5).py(1).rounded(5).bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child(isSubworkflow ? "Sub-workflow" : `${stepProviderBadge ? `[${stepProviderBadge}] ` : ""}${step.executor?.agent || "orchestrator"} · ${step.executor?.effort || "medium"}`))
                               .when(!compact && !isSubworkflow && step.executor?.budget?.timeoutSec > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#f59e0b22").text_size(10).text_color("#fbbf24").child(`⏱ ${step.executor.budget.timeoutSec}s`)))
                               .when(isForEach, (r) => r.child(div().px(5).py(1).rounded_full().bg("#3b82f622").text_size(9.5).text_color("#93c5fd").child("⚡ for_each")))
                               .when(!compact && parallelPeers.size > 0, (r) => r.child(div().px(6).py(1).rounded_full().bg("#3b82f622").text_size(10).text_color("#93c5fd").child("∥ Parallel")))
@@ -2129,10 +2152,20 @@ export default class AgenticWorkflowBuilder extends View {
                                 .child(
                                   h_flex().justify_between().items_center().gap(6)
                                     .child(this.sectionLabel("3. Agent, model & effort"))
-                                    .when(Boolean(activeProfile), (r) =>
-                                      r.child(
-                                        div().px(6).py(2).rounded(4).bg("#0f1116").border_1().border_color(t.border).text_size(9.5).text_color("#848c99")
-                                          .child(`${activeProfile.shortName}${activeProfile.detected ? " · host" : ""}`)
+                                    .child(
+                                      this.dropdown(
+                                        `pv-${step.id}`,
+                                        stepRawProvider ? (stepRtRes.matched ? stepRtRes.runtimeId : stepRawProvider) : "",
+                                        stepProviderOpts,
+                                        (val, cx) => {
+                                          this.mutateDoc((d) => {
+                                            d.steps[idx].executor = d.steps[idx].executor || { effort: "medium" };
+                                            if (val) d.steps[idx].executor.provider = val;
+                                            else delete d.steps[idx].executor.provider;
+                                            delete d.steps[idx].executor.runtime;
+                                          }, cx);
+                                        },
+                                        { anchor: "top_right", minW: 150 }
                                       )
                                     )
                                 )
@@ -2142,12 +2175,12 @@ export default class AgenticWorkflowBuilder extends View {
                                       v_flex().flex_1().min_w(0).gap(3)
                                         .child(this.subLabel("Agent"))
                                         .child(
-                                          this.dropdown(`ag-${step.id}`, agentsList.includes(step.executor?.agent) ? step.executor.agent : "__custom__", agentOpts, (val, cx) => {
+                                          this.dropdown(`ag-${step.id}`, stepAgentsList.includes(step.executor?.agent) ? step.executor.agent : "__custom__", agentOpts, (val, cx) => {
                                             if (val === "__custom__") this.startDetailEdit("custom_exec", step.id, 0, step.executor?.agent === "orchestrator" ? "" : step.executor?.agent || "", cx, { field: "agent" });
                                             else this.mutateDoc((d) => { d.steps[idx].executor = { ...(d.steps[idx].executor || {}), agent: val }; }, cx);
                                           }, { fullWidth: true })
                                         )
-                                        .when(!agentsList.includes(step.executor?.agent || "orchestrator") || (this.activeEdit?.kind === "custom_exec" && this.activeEdit.field === "agent" && this.activeEdit.stepId === step.id), (r) =>
+                                        .when(!stepAgentsList.includes(step.executor?.agent || "orchestrator") || (this.activeEdit?.kind === "custom_exec" && this.activeEdit.field === "agent" && this.activeEdit.stepId === step.id), (r) =>
                                           r.child(this.inlineField(`cag-${step.id}`, "custom_exec", step.id, 0, step.executor?.agent || "", "Custom agent name", { field: "agent" }))
                                         )
                                     )
@@ -2155,12 +2188,12 @@ export default class AgenticWorkflowBuilder extends View {
                                       v_flex().flex_1().min_w(0).gap(3)
                                         .child(this.subLabel("Model"))
                                         .child(
-                                          this.dropdown(`md-${step.id}`, modelsList.includes(step.executor?.model) ? step.executor.model : "__custom__", modelOpts, (val, cx) => {
+                                          this.dropdown(`md-${step.id}`, stepModelsList.includes(step.executor?.model) ? step.executor.model : "__custom__", modelOpts, (val, cx) => {
                                             if (val === "__custom__") this.startDetailEdit("custom_exec", step.id, 0, step.executor?.model === "orchestrator" ? "" : step.executor?.model || "", cx, { field: "model" });
                                             else this.mutateDoc((d) => { d.steps[idx].executor = { ...(d.steps[idx].executor || {}), model: val }; }, cx);
                                           }, { fullWidth: true })
                                         )
-                                        .when(!modelsList.includes(step.executor?.model || "orchestrator") || (this.activeEdit?.kind === "custom_exec" && this.activeEdit.field === "model" && this.activeEdit.stepId === step.id), (r) =>
+                                        .when(!stepModelsList.includes(step.executor?.model || "orchestrator") || (this.activeEdit?.kind === "custom_exec" && this.activeEdit.field === "model" && this.activeEdit.stepId === step.id), (r) =>
                                           r.child(this.inlineField(`cmd-${step.id}`, "custom_exec", step.id, 0, step.executor?.model || "", "Custom model name", { field: "model" }))
                                         )
                                     )
@@ -2459,31 +2492,41 @@ export default class AgenticWorkflowBuilder extends View {
                                               )
                                           )
                                           .child(
-                                            h_flex().gap(6).items_start().w_full()
-                                              .child(
-                                                v_flex().flex_1().min_w(0).gap(3)
-                                                  .child(this.subLabel("↑ Escalate model on retry"))
-                                                  .child(
-                                                    this.dropdown(`fesm-${step.id}-${fIdx}`, fe.escalate?.model || "", escModelOpts, (val, cx) => {
-                                                      this.mutateDoc((d) => {
-                                                        const e = getEdges(d.steps[idx].transitions.on_fail)[fIdx];
-                                                        e.escalate = { ...(e.escalate || {}), model: val || undefined };
-                                                      }, cx);
-                                                    }, { fullWidth: true })
-                                                  )
-                                              )
-                                              .child(
-                                                v_flex().flex_1().min_w(0).gap(3)
-                                                  .child(this.subLabel("↑ Escalate effort on retry"))
-                                                  .child(
-                                                    this.dropdown(`fese-${step.id}-${fIdx}`, fe.escalate?.effort || "", escEffortOpts, (val, cx) => {
-                                                      this.mutateDoc((d) => {
-                                                        const e = getEdges(d.steps[idx].transitions.on_fail)[fIdx];
-                                                        e.escalate = { ...(e.escalate || {}), effort: val || undefined };
-                                                      }, cx);
-                                                    }, { fullWidth: true })
-                                                  )
-                                              )
+                                            (() => {
+                                              const rawEscTarget = steps.find((s) => s && s.id === fe?.goto) || step;
+                                              const escProbe = fe?.escalate?.provider
+                                                ? { ...rawEscTarget, executor: { ...(rawEscTarget?.executor || {}), provider: fe.escalate.provider } }
+                                                : rawEscTarget;
+                                              const escRtRes = resolveStepRuntimeProfile(escProbe, activeRuntimeId, this.runtimeProfiles);
+                                              const escProf = escRtRes.profile || activeProfile;
+                                              const stepEscModelOpts = [{ value: "", label: "Keep same model" }, ...(escProf?.models || baseDetectedModels).map((m) => ({ value: m, label: m }))];
+                                              const stepEscEffortOpts = [{ value: "", label: "Keep same effort" }, { value: "+1", label: "+1 level (auto step-up)" }, ...(escProf?.efforts?.length ? escProf.efforts : baseDetectedEfforts).map((e) => ({ value: e, label: e }))];
+                                              return h_flex().gap(6).items_start().w_full()
+                                                .child(
+                                                  v_flex().flex_1().min_w(0).gap(3)
+                                                    .child(this.subLabel("↑ Escalate model on retry"))
+                                                    .child(
+                                                      this.dropdown(`fesm-${step.id}-${fIdx}`, fe.escalate?.model || "", stepEscModelOpts, (val, cx) => {
+                                                        this.mutateDoc((d) => {
+                                                          const e = getEdges(d.steps[idx].transitions.on_fail)[fIdx];
+                                                          e.escalate = { ...(e.escalate || {}), model: val || undefined };
+                                                        }, cx);
+                                                      }, { fullWidth: true })
+                                                    )
+                                                )
+                                                .child(
+                                                  v_flex().flex_1().min_w(0).gap(3)
+                                                    .child(this.subLabel("↑ Escalate effort on retry"))
+                                                    .child(
+                                                      this.dropdown(`fese-${step.id}-${fIdx}`, fe.escalate?.effort || "", stepEscEffortOpts, (val, cx) => {
+                                                        this.mutateDoc((d) => {
+                                                          const e = getEdges(d.steps[idx].transitions.on_fail)[fIdx];
+                                                          e.escalate = { ...(e.escalate || {}), effort: val || undefined };
+                                                        }, cx);
+                                                      }, { fullWidth: true })
+                                                    )
+                                                );
+                                            })()
                                           )
                                       )
                                       .when(failList.length > 1 || Boolean(fe.when), (r) =>

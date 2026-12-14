@@ -38,6 +38,7 @@ import {
   parseJudgeVerdict,
   resolveEscalatedExecutor,
   resolveInjectPayload,
+  resolveStepProviderId,
   resolveSubworkflowCandidates,
   runWithConcurrencyAndDeps,
   selectPassEdge,
@@ -695,25 +696,41 @@ function resolveProviderSelection(
   selectedProvider: string | null,
   providers: ProviderSummary[],
 ): ResolvedAgentSelection {
-  const availableProviders = providers.filter((p) => p.available && p.models.length > 0);
-  const fallbackProviders = availableProviders.length > 0 ? availableProviders : providers;
+  const stepProv = resolveStepProviderId(
+    step as unknown as EngineWorkflowStep,
+    selectedProvider,
+    providers,
+  );
 
-  const findProviderById = (candidate?: string | null): ProviderSummary | undefined => {
-    if (!candidate) return undefined;
-    const norm = candidate.trim().toLowerCase();
-    if (!norm || norm === "orchestrator" || norm === "auto" || norm === "default") {
-      return undefined;
+  let chosenProvider: ProviderSummary | undefined;
+  if (stepProv.explicit) {
+    chosenProvider = providers.find((p) => p.id === stepProv.resolvedId);
+    if (!chosenProvider || !chosenProvider.available || chosenProvider.models.length === 0) {
+      throw new Error(
+        `Step "${step.id}" requires provider "${stepProv.requested}", which is not available in Paseo.`,
+      );
     }
-    return fallbackProviders.find(
-      (p) => p.id.toLowerCase() === norm || p.name.toLowerCase() === norm,
-    );
-  };
+  } else {
+    const availableProviders = providers.filter((p) => p.available && p.models.length > 0);
+    const fallbackProviders = availableProviders.length > 0 ? availableProviders : providers;
 
-  const chosenProvider =
-    findProviderById(step.executor?.agent) ??
-    findProviderById(selectedProvider) ??
-    availableProviders[0] ??
-    fallbackProviders[0];
+    const findProviderById = (candidate?: string | null): ProviderSummary | undefined => {
+      if (!candidate) return undefined;
+      const norm = candidate.trim().toLowerCase();
+      if (!norm || norm === "orchestrator" || norm === "auto" || norm === "default") {
+        return undefined;
+      }
+      return fallbackProviders.find(
+        (p) => p.id.toLowerCase() === norm || p.name.toLowerCase() === norm,
+      );
+    };
+
+    chosenProvider =
+      findProviderById(step.executor?.agent) ??
+      findProviderById(selectedProvider) ??
+      availableProviders[0] ??
+      fallbackProviders[0];
+  }
 
   if (!chosenProvider) {
     throw new Error(
@@ -2117,7 +2134,16 @@ class WorkspaceRunController {
           let efforts: string[] | undefined;
           try {
             const providers = await this.ensureProviders();
-            const sel = resolveProviderSelection(targetStep, this.selectedProvider, providers);
+            const probeStep: WorkflowStep = failEdge.escalate?.provider
+              ? {
+                  ...targetStep,
+                  executor: {
+                    ...(targetStep.executor ?? { effort: "medium" }),
+                    provider: failEdge.escalate.provider,
+                  },
+                }
+              : targetStep;
+            const sel = resolveProviderSelection(probeStep, this.selectedProvider, providers);
             if (sel.efforts.length > 0) efforts = sel.efforts;
           } catch {
             // fallback to live-engine default effort ladder
