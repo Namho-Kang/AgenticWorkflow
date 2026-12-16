@@ -52,7 +52,7 @@ import {
   CANVAS_ZOOM_BOUNDS,
   RUNNING_BORDER_ANIM,
   stepCardRunActionMeta,
-} from "../shared/live-engine";
+} from "../shared/flow-layout";
 import {
   formatStepAssigneeBadge,
   formatStepProviderBadge,
@@ -184,7 +184,7 @@ function arrowGlyph(dir: FlowArrow["dir"]): string {
 
 /**
  * Clockwise perimeter border highlight beam for active (running / blocked) step cards.
- * Driven by core/live-engine.js RUNNING_BORDER_ANIM.periodMs (1800ms) using pure React Native Animated.
+ * Driven by core/flow-layout.js RUNNING_BORDER_ANIM.periodMs (1800ms) using pure React Native Animated.
  */
 function RunningPerimeterOverlay({
   active,

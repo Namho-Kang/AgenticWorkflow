@@ -93,11 +93,17 @@ apply_sparse() {
         "/spec/" \
         "/scripts/" \
         "/herdr-mods/" \
+        "/rust/" \
+        "/examples/" \
         "/skills/"
       ;;
     paseo)
       git -C "$repo" sparse-checkout set \
-        "/paseo-plugin/"
+        "/paseo-plugin/" \
+        "/rust/" \
+        "/spec/" \
+        "/examples/" \
+        "/skills/"
       ;;
     web)
       git -C "$repo" sparse-checkout set \
@@ -105,15 +111,54 @@ apply_sparse() {
         "/core/" \
         "/spec/" \
         "/scripts/" \
+        "/rust/" \
         "/skills/" \
         "/examples/"
       ;;
     skills)
       git -C "$repo" sparse-checkout set \
-        "/scripts/install-skill.mjs" \
+        "/rust/" \
+        "/spec/" \
+        "/examples/" \
         "/skills/"
       ;;
   esac
+}
+
+ensure_awf() {
+  local local_bin="$HOME/.local/bin/awf"
+  local release_bin="${INSTALL_DIR}/rust/target/release/awf"
+  if command -v awf >/dev/null 2>&1; then
+    AWF_BIN="$(command -v awf)"
+    return 0
+  fi
+  if [[ -x "$local_bin" ]]; then
+    AWF_BIN="$local_bin"
+    return 0
+  fi
+  if [[ -x "$release_bin" ]]; then
+    mkdir -p "$HOME/.local/bin"
+    cp "$release_bin" "$local_bin"
+    chmod +x "$local_bin"
+    AWF_BIN="$local_bin"
+    return 0
+  fi
+  local cargo_bin=""
+  if command -v cargo >/dev/null 2>&1; then
+    cargo_bin="$(command -v cargo)"
+  elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    cargo_bin="$HOME/.cargo/bin/cargo"
+  fi
+  if [[ -z "$cargo_bin" ]]; then
+    echo "Error: awf binary not found and Rust cargo is not installed (https://rustup.rs)." >&2
+    exit 1
+  fi
+  echo "Building awf release binary..."
+  "$cargo_bin" build --release --manifest-path "${INSTALL_DIR}/rust/Cargo.toml"
+  mkdir -p "$HOME/.local/bin"
+  cp "$release_bin" "$local_bin"
+  chmod +x "$local_bin"
+  AWF_BIN="$local_bin"
 }
 
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
@@ -135,6 +180,7 @@ fi
 # Run ONLY the setup for the chosen mode
 case "$MODE" in
   paseo)
+    ensure_awf
     if ! command -v paseo >/dev/null 2>&1; then
       echo "Paseo plugin checked out to ${INSTALL_DIR}/paseo-plugin"
       echo "Install Paseo CLI, then run: paseo plugin install \"${INSTALL_DIR}/paseo-plugin\""
@@ -147,7 +193,8 @@ case "$MODE" in
     fi
     ;;
   skills)
-    SKILL_ARGS=("${INSTALL_DIR}/scripts/install-skill.mjs")
+    ensure_awf
+    SKILL_ARGS=("install" "skill")
     if [[ "$GLOBAL_SKILLS" -eq 1 ]]; then
       SKILL_ARGS+=("--global")
     elif [[ -n "$TARGET_DIR" ]]; then
@@ -155,9 +202,10 @@ case "$MODE" in
     else
       SKILL_ARGS+=("--global")
     fi
-    node "${SKILL_ARGS[@]}"
+    "$AWF_BIN" "${SKILL_ARGS[@]}"
     ;;
   herdr|web|all)
+    ensure_awf
     SETUP_ARGS=("${INSTALL_DIR}/scripts/setup.mjs" "--only" "$MODE")
     if [[ "$GLOBAL_SKILLS" -eq 1 ]]; then
       SETUP_ARGS+=("--global")

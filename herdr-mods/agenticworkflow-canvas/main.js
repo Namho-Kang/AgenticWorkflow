@@ -18,46 +18,49 @@ import {
   checking,
   notify,
 } from "herdr";
-import { buildFlowLayout, CARD_W, CARD_H } from "./flow-layout.js";
-import { getHerdrPalette, getFlowToneColors, getFlowPillStyles, getStepStatusStyle } from "./shared-ui.js";
-import { REPO_ROOT, NODE_BIN, SHELL_BIN, SPEC_VERSION } from "./config.js";
 import {
-  substituteVars,
-  joinPath,
-  buildStepPrompt,
-  evaluateCondition,
-  loadStepOutputsContext,
-  selectPassEdge,
-  selectFailEdge,
-  resolveEscalatedExecutor,
-  resolveInjectPayload,
-  parseForEachItems,
-  runWithConcurrencyAndDeps,
-  buildJudgePrompt,
-  parseJudgeVerdict,
-  checkStepArtifacts,
-  formatMinuteBucket,
-  matchesCron,
-  executeWorkflowGraph,
-  globToRegExp,
-  parseGitLogCommits,
-  resolveSubworkflowCandidates,
-  buildProviderInvocation,
-  normalizeCheckpoint,
-  createCheckpointPayload,
-  DRY_RUN_MIN_STEP_MS,
-  DRY_RUN_MIN_SUBSTEP_MS,
+  buildFlowLayout,
+  CARD_W,
+  CARD_H,
   RUNNING_BORDER_ANIM,
   CANVAS_ZOOM_BOUNDS,
-  waitMinimumDuration,
   stepCardRunActionMeta,
-  buildRerunSeedState,
-  getStepExecutorProvider,
-  resolveStepProviderId,
-} from "./live-engine.js";
+} from "./flow-layout.js";
+import { getHerdrPalette, getFlowToneColors, getFlowPillStyles, getStepStatusStyle } from "./shared-ui.js";
+import { REPO_ROOT, AWF_BIN, SHELL_BIN, SPEC_VERSION } from "./config.js";
 
 const STATE_KEY = "agenticworkflow.state";
-const MAX_SUBWORKFLOW_DEPTH = 6;
+
+function joinPosix(base, rel) {
+  const r = String(rel || "").trim();
+  if (!r) return String(base || ".");
+  if (r.startsWith("/")) return r;
+  const b = String(base || ".").replace(/\/+$/, "");
+  const parts = [];
+  if (b && b !== ".") parts.push(...b.split("/").filter(Boolean));
+  for (const seg of r.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return (b.startsWith("/") ? "/" : "") + parts.join("/");
+}
+
+function getStepProviderBadgeLabel(step, runtimeProfiles) {
+  const raw = String(step?.executor?.provider || step?.executor?.runtime || "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  const matched = Object.values(runtimeProfiles || {}).find((p) => {
+    const id = String(p?.id || "").toLowerCase();
+    const name = String(p?.name || "").toLowerCase();
+    const sn = String(p?.shortName || "").toLowerCase();
+    return id === low || name === low || sn === low;
+  });
+  return matched?.shortName || matched?.name || matched?.id || raw;
+}
 
 async function safeReadFile(absPath) {
   if (!absPath) return null;
@@ -202,8 +205,8 @@ export default class AgenticWorkflowCanvas extends View {
     this.syncingInputs = false;
     this.rejectInput = InputState.new({ value: "", placeholder: "Reject comment (optional)…" });
     this.resumableCheckpoint = null;
-    this.checkpointChain = Promise.resolve();
-    this.activeRunCheckpoint = null;
+    this.activeDetachedRun = null;
+    this.runSeq = 0;
     this.autoScheduleEnabled = false;
     this.scheduleLoopSeq = 0;
     this.lastCronFireKey = "";
@@ -296,7 +299,7 @@ export default class AgenticWorkflowCanvas extends View {
       } catch (_) {}
     });
 
-    // Auto-discover workflow YAML using lossless yaml-json.mjs parser
+    // Auto-discover workflow YAML using awf yaml scan
     cx.spawn(async (cx) => {
       const st = getOrInitSharedState();
       if (st.filePath) {
@@ -328,7 +331,7 @@ export default class AgenticWorkflowCanvas extends View {
       ].filter(Boolean);
       for (const fp of candidates) {
         try {
-          const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse", fp]);
+          const res = await exec(AWF_BIN, ["yaml", "parse", fp]);
           if (res.code === 0 && res.stdout) {
             const parsed = JSON.parse(res.stdout);
             if (parsed?.steps?.length) {
@@ -354,7 +357,7 @@ export default class AgenticWorkflowCanvas extends View {
 
   async scanFolder(folderPath) {
     try {
-      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "scan", folderPath]);
+      const res = await exec(AWF_BIN, ["yaml", "scan", folderPath]);
       if (res.code === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         return { folder: parsed.folder || folderPath, files: Array.isArray(parsed.files) ? parsed.files : [] };
@@ -365,7 +368,7 @@ export default class AgenticWorkflowCanvas extends View {
 
   async openWorkflowByPath(fp, cx, folderOverride = null) {
     if (!fp) return;
-    const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse", fp]);
+    const res = await exec(AWF_BIN, ["yaml", "parse", fp]);
     if (res.code !== 0 || !res.stdout) {
       notify({ title: "AgenticWorkflow", body: res.stderr || "Could not parse workflow YAML." });
       return;
@@ -411,7 +414,7 @@ export default class AgenticWorkflowCanvas extends View {
     const seq = (this.listScanSeq = (this.listScanSeq || 0) + 1);
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/detect-env.mjs`, "--agents-only", "--project", dir]);
+        const res = await exec(AWF_BIN, ["env", "--agents-only", "--project", dir]);
         if (seq !== this.listScanSeq || res.code !== 0 || !res.stdout) return;
         const parsed = JSON.parse(res.stdout);
         if (parsed?.workspaceLists && typeof parsed.workspaceLists === "object") {
@@ -498,100 +501,28 @@ export default class AgenticWorkflowCanvas extends View {
     return changed;
   }
 
-  makeListMatches(cwd) {
-    return async (dir, pattern) => {
-      const pat = String(pattern || "");
-      if (!pat || !pat.includes("*")) return [];
-      const targetDir = dir ? joinPath(cwd || ".", dir) : cwd || ".";
-      const rxSource = globToRegExp(pat).source;
-      const script =
-        "const fs=require('fs'),path=require('path');" +
-        "const d=process.argv[1],rx=new RegExp(process.argv[2]);" +
-        "try{const out=fs.readdirSync(d).filter(f=>rx.test(f)).sort().map(f=>path.join(d,f));process.stdout.write(JSON.stringify(out));}catch(_){process.stdout.write('[]');}";
-      try {
-        const res = await exec(NODE_BIN, ["-e", script, targetDir, rxSource]);
-        if (res.code === 0 && res.stdout) {
-          const arr = JSON.parse(res.stdout);
-          return Array.isArray(arr) ? arr : [];
-        }
-      } catch (_) {}
-      return [];
-    };
-  }
-
-  async getGitHead(cwd) {
-    if (!cwd || checking()) return "";
-    try {
-      const res = await exec("git", ["rev-parse", "HEAD"], { cwd });
-      if (res.code === 0 && res.stdout) return res.stdout.trim();
-    } catch (_) {}
-    return "";
-  }
-
-  async getGitCommitsSince(cwd, beforeSha) {
-    if (!cwd || !beforeSha || checking()) return [];
-    try {
-      const res = await exec("git", ["log", "--format=%H\t%s", `${beforeSha}..HEAD`], { cwd });
-      if (res.code === 0 && res.stdout) return parseGitLogCommits(res.stdout);
-    } catch (_) {}
-    return [];
-  }
-
-  async getGitCommitsFallback(cwd) {
-    if (!cwd || checking()) return [];
-    try {
-      const up = await exec("git", ["log", "--format=%H\t%s", "@{u}..HEAD"], { cwd });
-      if (up.code === 0 && up.stdout && up.stdout.trim()) {
-        return parseGitLogCommits(up.stdout);
-      }
-    } catch (_) {}
-    try {
-      const head = await exec("git", ["log", "-n", "1", "--format=%H\t%s", "HEAD"], { cwd });
-      if (head.code === 0 && head.stdout && head.stdout.trim()) {
-        return parseGitLogCommits(head.stdout);
-      }
-    } catch (_) {}
-    return [];
-  }
-
-  saveCheckpoint(cwd, payload) {
-    if (!cwd || checking()) return Promise.resolve();
-    const targetPath = joinPath(cwd, ".agenticWorkflows/.runs/latest.json");
-    const jsonStr = JSON.stringify(createCheckpointPayload({ ...payload, updatedAt: new Date().toISOString() }), null, 2);
-    const script =
-      "const fs=require('fs'),path=require('path');" +
-      "const dest=process.argv[1],data=process.argv[2];" +
-      "const dir=path.dirname(dest);" +
-      "fs.mkdirSync(dir,{recursive:true});" +
-      "const tmp=dest+'.'+process.pid+'.'+Date.now()+'.tmp';" +
-      "fs.writeFileSync(tmp,data,'utf8');" +
-      "fs.renameSync(tmp,dest);";
-    this.checkpointChain = (this.checkpointChain || Promise.resolve())
-      .then(() => exec(NODE_BIN, ["-e", script, targetPath, jsonStr]))
-      .catch(() => {});
-    return this.checkpointChain;
-  }
-
   async checkResumableCheckpoint(doc, filePath, cwd, cx = null) {
     if (!doc || !Array.isArray(doc.steps) || doc.steps.length === 0 || !cwd || checking()) {
       this.resumableCheckpoint = null;
       return null;
     }
-    const cpPath = joinPath(cwd, ".agenticWorkflows/.runs/latest.json");
-    const raw = await safeReadFile(cpPath);
-    if (!raw) {
-      this.resumableCheckpoint = null;
-      if (cx) cx.notify();
-      return null;
-    }
     try {
-      const cp = normalizeCheckpoint(JSON.parse(raw));
+      const wfId = doc?.metadata?.id || "";
+      const res = await exec(AWF_BIN, [
+        "checkpoint",
+        "get",
+        "--cwd",
+        cwd,
+        ...(wfId ? ["--workflow", wfId] : []),
+        "--json",
+      ]);
+      const parsed = res.code === 0 && res.stdout ? JSON.parse(res.stdout) : null;
+      const cp = parsed?.checkpoint || null;
       if (!cp) {
         this.resumableCheckpoint = null;
         if (cx) cx.notify();
         return null;
       }
-      const wfId = doc?.metadata?.id || "";
       const matchesFile = Boolean(filePath && cp.filePath && cp.filePath === filePath);
       const matchesId = Boolean(wfId && cp.workflowId && cp.workflowId === wfId);
       const matchesWorkflow = matchesFile || (matchesId && (!filePath || !cp.filePath));
@@ -604,24 +535,6 @@ export default class AgenticWorkflowCanvas extends View {
     }
     if (cx) cx.notify();
     return this.resumableCheckpoint;
-  }
-
-  async findFreePort(preferredPort = 9090) {
-    const script =
-      "const net=require('net');" +
-      "const start=Number(process.argv[1])||9090;" +
-      "function tryPort(p,left){" +
-      "const s=net.createServer();" +
-      "s.once('error',()=>{if(left>0)tryPort(p+1,left-1);else{const s2=net.createServer();s2.listen(0,'127.0.0.1',()=>{const port=s2.address().port;s2.close(()=>{process.stdout.write(String(port));});});}});" +
-      "s.listen(p,'127.0.0.1',()=>{const port=s.address().port;s.close(()=>{process.stdout.write(String(port));});});" +
-      "}" +
-      "tryPort(start,20);";
-    try {
-      const res = await exec(NODE_BIN, ["-e", script, String(preferredPort)]);
-      const port = parseInt(String(res.stdout || "").trim(), 10);
-      if (Number.isFinite(port) && port > 0) return port;
-    } catch (_) {}
-    return null;
   }
 
   centerOnStep(stepId) {
@@ -648,9 +561,9 @@ export default class AgenticWorkflowCanvas extends View {
     const wsDir = (doc?.workspace?.dir || "").trim();
     if (wsDir && wsDir !== ".") {
       if (wsDir.startsWith("/")) return wsDir;
-      if (wsDir.startsWith("~/")) return joinPath(home(), wsDir.slice(2));
+      if (wsDir.startsWith("~/")) return joinPosix(home(), wsDir.slice(2));
       const base = this.resolveWorkingDir({ ...st, doc: { ...doc, workspace: { ...(doc?.workspace || {}), dir: "" } } }, null, filePathOverride);
-      return joinPath(base, wsDir);
+      return joinPosix(base, wsDir);
     }
     const fp = filePathOverride || st.filePath || "";
     const loaded = (st.loadedFolder || (fp && fp.includes("/") ? fp.slice(0, fp.lastIndexOf("/")) : "")).replace(/\/+$/, "");
@@ -666,23 +579,13 @@ export default class AgenticWorkflowCanvas extends View {
     return home();
   }
 
-  resolveActiveRuntime(st, step = null) {
-    const fallbackId = st.selectedRuntime && st.selectedRuntime !== "portable" ? st.selectedRuntime : null;
-    const stepProv = resolveStepProviderId(step, fallbackId, Object.values(this.runtimeProfiles || {}));
-    if (stepProv.explicit) {
-      const selectedRt = stepProv.resolvedId;
-      const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || null;
-      const profile = (selectedRt && this.runtimeProfiles?.[selectedRt]) || { id: selectedRt, efforts: [] };
-      return { selectedRt, binary, profile, explicit: true, requested: stepProv.requested };
-    }
+  resolveRuntimeId(st) {
     let selectedRt = st.selectedRuntime;
     if (!selectedRt || selectedRt === "portable" || !this.runtimeBinaries?.[selectedRt]) {
       const firstDetected = (this.runtimeOrder || []).find((id) => id !== "portable" && this.runtimeBinaries?.[id]);
       if (firstDetected) selectedRt = firstDetected;
     }
-    const binary = (selectedRt && this.runtimeBinaries?.[selectedRt]) || this.liveCliBinary;
-    const profile = (selectedRt && this.runtimeProfiles?.[selectedRt]) || {};
-    return { selectedRt, binary, profile, explicit: false, requested: selectedRt || "" };
+    return selectedRt && selectedRt !== "portable" ? selectedRt : null;
   }
 
   focusStepSession(stepId) {
@@ -721,58 +624,42 @@ export default class AgenticWorkflowCanvas extends View {
     run("agent.focus", { terminal: target.address });
   }
 
-  addLiveResolver(stepId, entry) {
-    const id = ++this.liveResolverSeq;
-    const rec =
-      typeof entry === "function"
-        ? { id, tabTitle: "", termAddr: "", resolve: entry }
-        : {
-            id,
-            tabTitle: entry?.tabTitle || "",
-            termAddr: entry?.termAddr || "",
-            resolve: entry?.resolve,
-          };
-    let list = this.liveResolvers.get(stepId);
-    if (!list) {
-      list = [];
-      this.liveResolvers.set(stepId, list);
-    }
-    list.push(rec);
-    return () => {
-      const arr = this.liveResolvers.get(stepId);
-      if (!arr) return;
-      const idx = arr.findIndex((r) => r.id === id);
-      if (idx >= 0) arr.splice(idx, 1);
-      if (arr.length === 0) this.liveResolvers.delete(stepId);
-    };
-  }
-
   resolveLiveStep(stepId, outcome, cx) {
-    const list = this.liveResolvers.get(stepId);
-    if (list && list.length > 0) {
-      let targetIdx = 0; // FIFO: oldest active item by default
-      if (list.length > 1) {
-        const focusedPane = panes().find((p) => p.focused);
-        if (focusedPane?.terminal) {
-          const matchIdx = list.findIndex((r) => r.termAddr && r.termAddr === focusedPane.terminal);
-          if (matchIdx >= 0) targetIdx = matchIdx;
-        }
-      }
-      const [entry] = list.splice(targetIdx, 1);
-      if (list.length === 0) this.liveResolvers.delete(stepId);
-      if (entry && typeof entry.resolve === "function") {
-        entry.resolve(outcome);
-      }
-    }
-    cx.notify();
+    const det = this.activeDetachedRun;
+    if (!det?.runId) return;
+    const cur = getOrInitSharedState();
+    const info = cur.stepTerminals?.[stepId];
+    const focusedPane = panes().find((p) => p.focused);
+    const tabs = Array.isArray(info?.tabs) ? info.tabs : [];
+    const matchedTab = focusedPane?.terminal
+      ? tabs.find((t) => t.address === focusedPane.terminal)
+      : null;
+    const termAddr = matchedTab?.address || info?.address || "";
+    const args = [
+      "run",
+      "resolve-terminal",
+      det.runId,
+      "--step",
+      stepId,
+      ...(termAddr ? ["--terminal", termAddr] : []),
+      "--outcome",
+      outcome || "passed",
+      "--cwd",
+      det.cwd,
+    ];
+    appendLog(stepId, `[Live] Sending manual "${outcome || "passed"}" for "${stepId}"…`, "info");
+    if (cx) cx.notify();
+    void exec(AWF_BIN, args).catch(() => {});
   }
 
   abortActiveRun() {
     this.runSeq = (this.runSeq || 0) + 1;
     this.abortRequested = true;
-    for (const resolve of this.pendingHumans.values()) resolve({ outcome: "abort", decision: "abort", comment: "" });
-    this.pendingHumans.clear();
-    this.clearAllLiveResolvers("abort");
+    const det = this.activeDetachedRun;
+    this.activeDetachedRun = null;
+    if (det?.runId) {
+      void exec(AWF_BIN, ["run", "abort", det.runId, "--cwd", det.cwd]).catch(() => {});
+    }
     this.clearRejectInput();
   }
 
@@ -787,1358 +674,6 @@ export default class AgenticWorkflowCanvas extends View {
         }
       }
     });
-  }
-
-  makeListCommits(stepOutputs, cwd) {
-    return async (producerId) => {
-      if (producerId && stepOutputs && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
-        const recorded = stepOutputs[producerId]?.commits;
-        if (Array.isArray(recorded)) return recorded;
-      }
-      return this.getGitCommitsFallback(cwd);
-    };
-  }
-
-  clearAllLiveResolvers(outcome = "abort") {
-    for (const list of this.liveResolvers.values()) {
-      for (const entry of list) {
-        if (entry && typeof entry.resolve === "function") entry.resolve(outcome);
-      }
-    }
-    this.liveResolvers.clear();
-  }
-
-  async launchAndWatchLiveTab({
-    cardStepId,
-    logStepId,
-    stepId,
-    tabTitle,
-    termPrefix,
-    wfId,
-    cwd,
-    selectedRt,
-    binary,
-    executorStep,
-    prompt,
-    timeoutSec = 0,
-    cx,
-    registerAsStepTab = true,
-    allowManualDone = true,
-    updateCardStatus = true,
-  }) {
-    const { argv, postLaunchPrompt, warnings, model, effort } = buildProviderInvocation(
-      selectedRt,
-      binary,
-      executorStep,
-      prompt,
-      this.runtimeProfiles?.[selectedRt] || {},
-      { headlessDirect: false },
-    );
-    for (const w of warnings) appendLog(logStepId, `[Live] ${w}`, "warn");
-
-    const rtLabel = this.runtimeProfiles?.[selectedRt]?.shortName || selectedRt || binary;
-    const specTag = [rtLabel, model, effort].filter(Boolean).join(" · ");
-    const safePrefix = String(termPrefix || stepId || "step").replace(/[^a-z0-9_-]/gi, "_").slice(0, 22).toLowerCase();
-    const termName = `${safePrefix}_${String(Date.now()).slice(-4)}_${Math.floor(Math.random() * 90 + 10)}`;
-
-    appendLog(logStepId, `[Live] Opening new tab for "${tabTitle}" (${specTag}, cwd: ${cwd})…`, "info");
-    cx.notify();
-
-    const runRes = await hc([
-      "run",
-      "--bg",
-      "--json",
-      "--no-parent",
-      "--outlive-parent",
-      "--name",
-      termName,
-      "--cwd",
-      cwd,
-      "--label",
-      `awf_step=${stepId}`,
-      "--label",
-      `awf_wf=${wfId}`,
-      "--",
-      ...argv,
-    ]);
-    if (runRes.code !== 0) {
-      const detail = (runRes.stderr || runRes.stdout || `exit ${runRes.code}`).trim().replace(/\s+/g, " ");
-      appendLog(logStepId, `[Live] Failed to launch ${rtLabel}: ${detail}`, "error");
-      return { ok: false, aborted: false, failReason: detail, termAddr: "", termName };
-    }
-
-    let launched = {};
-    try {
-      launched = JSON.parse(runRes.stdout || "{}");
-    } catch (_) {}
-    const termAddr = launched.address || termName;
-    const initialTurn = Number(launched.turn) || 0;
-
-    if (registerAsStepTab && cardStepId) {
-      const curAfterLaunch = getOrInitSharedState();
-      const prevEntry = curAfterLaunch.stepTerminals?.[cardStepId];
-      const prevTabs = Array.isArray(prevEntry?.tabs)
-        ? prevEntry.tabs
-        : prevEntry?.address
-        ? [{ address: prevEntry.address, name: prevEntry.name, runtime: prevEntry.runtime, label: prevEntry.label }]
-        : [];
-      const tabRec = { address: termAddr, name: termName, runtime: selectedRt, label: tabTitle };
-      updateSharedState({
-        stepTerminals: {
-          ...(curAfterLaunch.stepTerminals || {}),
-          [cardStepId]: { ...tabRec, tabs: [...prevTabs, tabRec] },
-        },
-      });
-    }
-
-    // Open the live session as a real new Herdr tab (kept open after completion)
-    run("terminal.keep", { terminal: termAddr, place: "tab" });
-    appendLog(logStepId, `[Live] Session "${tabTitle}" opened in new tab (${termAddr}).`, "info");
-    cx.notify();
-
-    if (postLaunchPrompt) {
-      await hc(["wait", termAddr, "--timeout", "15"]);
-      if (!this.abortRequested) {
-        await hc(["send", termAddr, postLaunchPrompt]);
-      }
-    }
-
-    // Rename the new tab once Herdr finishes attaching the pane asynchronously
-    this.renameTabWhenReady(termAddr, tabTitle, cx);
-
-    let manualResult = null;
-    let removeResolver = () => {};
-    if (allowManualDone && cardStepId) {
-      removeResolver = this.addLiveResolver(cardStepId, {
-        tabTitle,
-        termAddr,
-        resolve: (res) => {
-          manualResult = res;
-        },
-      });
-      cx.notify();
-    }
-
-    let sawWorking = false;
-    let blockedLogged = false;
-    let noReportHintLogged = false;
-    const startedAt = Date.now();
-    const budgetMs = Number(timeoutSec) > 0 ? Number(timeoutSec) * 1000 : 0;
-    let turnOk = false;
-    let failReason = "";
-
-    try {
-      while (!this.abortRequested && !manualResult) {
-        await cx.sleep(450);
-        if (this.abortRequested || manualResult) break;
-
-        if (budgetMs > 0 && Date.now() - startedAt > budgetMs) {
-          turnOk = false;
-          failReason = `Step timed out after ${timeoutSec}s (executor.budget.timeoutSec).`;
-          appendLog(logStepId, `[Budget] ⏱ "${tabTitle}" exceeded timeout (${timeoutSec}s).`, "error");
-          cx.notify();
-          break;
-        }
-
-        let term = terminals().find((x) => x.address === termAddr || x.name === termName);
-        if (!term) {
-          try {
-            const gRes = await hc(["get", termAddr, "--json"]);
-            if (gRes.code === 0 && gRes.stdout) term = JSON.parse(gRes.stdout);
-          } catch (_) {}
-        }
-        if (!term) {
-          failReason = `Session ${termAddr} disappeared before reporting completion.`;
-          turnOk = false;
-          break;
-        }
-
-        const tStatus = term.status || null;
-        const tTurn = Number(term.turn) || 0;
-        const tReported = Boolean(term.reported) || Boolean(tStatus);
-
-        if (term.state === "finished") {
-          if (term.exit_code === 0 || (sawWorking && tTurn > initialTurn)) {
-            turnOk = true;
-          } else {
-            turnOk = false;
-            failReason = term.reason
-              ? `Session ended (${term.reason}${term.exit_code != null ? `, exit ${term.exit_code}` : ""})`
-              : `Session exited with code ${term.exit_code}`;
-          }
-          break;
-        }
-
-        if (tStatus === "working") {
-          sawWorking = true;
-          if (blockedLogged) {
-            blockedLogged = false;
-            if (updateCardStatus && cardStepId) {
-              const cur = getOrInitSharedState();
-              updateSharedState({ stepStatus: { ...cur.stepStatus, [cardStepId]: "running" } });
-            }
-            appendLog(logStepId, `[Live] "${tabTitle}" resumed working…`, "info");
-            cx.notify();
-          }
-          continue;
-        }
-
-        if (tStatus === "blocked") {
-          sawWorking = true;
-          if (!blockedLogged) {
-            blockedLogged = true;
-            if (updateCardStatus && cardStepId) {
-              const cur = getOrInitSharedState();
-              updateSharedState({ stepStatus: { ...cur.stepStatus, [cardStepId]: "blocked" } });
-            }
-            appendLog(logStepId, `[Live] "${tabTitle}" is waiting for your input/approval in tab (${termAddr}).`, "warn");
-            notify({
-              title: `AgenticWorkflow: ${tabTitle}`,
-              body: "Session is waiting for input/approval.",
-              level: "warning",
-              action: { name: "pane.focus", args: { terminal: termAddr } },
-            });
-            cx.notify();
-          }
-          continue;
-        }
-
-        if (tStatus === "error") {
-          turnOk = false;
-          failReason = "Agent session reported an error.";
-          break;
-        }
-
-        if ((sawWorking || tTurn > initialTurn) && (tStatus === "done" || tStatus === "idle")) {
-          // Brief settle check so multi-tool pauses don't prematurely advance
-          await cx.sleep(900);
-          if (this.abortRequested || manualResult) break;
-          const recheck = terminals().find((x) => x.address === termAddr || x.name === termName);
-          if (recheck && recheck.state === "live" && recheck.status === "working") {
-            continue;
-          }
-          turnOk = true;
-          break;
-        }
-
-        if (!tReported && !noReportHintLogged && Date.now() - startedAt > 4500) {
-          noReportHintLogged = true;
-          appendLog(
-            logStepId,
-            `[Live] Session open in tab (${termAddr}). Auto-advances on exit/turn end, or click "✓ Done" when ready.`,
-            "info"
-          );
-          cx.notify();
-        }
-      }
-    } finally {
-      removeResolver();
-      cx.notify();
-    }
-
-    if (this.abortRequested || manualResult === "abort") {
-      return { ok: false, aborted: true, manualResult, failReason: "Aborted", termAddr, termName };
-    }
-
-    if (manualResult === "passed") {
-      turnOk = true;
-      appendLog(logStepId, `[Live] "${tabTitle}" marked done by user (tab kept open).`, "ok");
-    } else if (manualResult === "failed") {
-      turnOk = false;
-      failReason = "Marked failed by user.";
-    } else if (turnOk) {
-      appendLog(logStepId, `[Live] "${tabTitle}" turn finished (tab ${termAddr} kept open).`, "ok");
-    } else {
-      appendLog(logStepId, `[Live] "${tabTitle}" failed: ${failReason || "unknown error"}`, "error");
-    }
-
-    return { ok: turnOk, aborted: false, manualResult, failReason, termAddr, termName };
-  }
-
-  async loadSubWorkflow(usesExpr, currentFilePath, cwd, varValues, extraCtx) {
-    const raw = substituteVars(String(usesExpr || ""), varValues, extraCtx).trim();
-    if (!raw) return { error: "Empty uses path" };
-    const curDir =
-      currentFilePath && currentFilePath.includes("/")
-        ? currentFilePath.slice(0, currentFilePath.lastIndexOf("/"))
-        : "";
-    const candidates = resolveSubworkflowCandidates(raw, { baseDir: curDir, cwd, repoRoot: REPO_ROOT });
-    let lastErr = "";
-    for (const fp of candidates) {
-      try {
-        const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse", fp]);
-        if (res.code === 0 && res.stdout) {
-          const parsed = JSON.parse(res.stdout);
-          if (parsed && Array.isArray(parsed.steps) && parsed.steps.length > 0) {
-            return { doc: parsed, filePath: fp };
-          }
-        } else if (res.stderr) {
-          lastErr = res.stderr.trim();
-        }
-      } catch (err) {
-        lastErr = String(err);
-      }
-    }
-    return { error: lastErr || `Sub-workflow "${raw}" not found.` };
-  }
-
-  async runStep(
-    stepId,
-    cx,
-    {
-      fromWorkflow = false,
-      retryContext = null,
-      docOverride = null,
-      varValuesOverride = null,
-      filePathOverride = null,
-      cwdOverride = null,
-      modeOverride = null,
-      depth = 0,
-      parentStepId = null,
-      runId = null,
-      stepOutputs = null,
-      triggerPayload = null,
-    } = {}
-  ) {
-    if (!fromWorkflow) this.abortRequested = false;
-    const st = getOrInitSharedState();
-    const doc = docOverride || st.doc;
-    const mode = modeOverride || st.mode;
-    const varValues = varValuesOverride || st.varValues || {};
-    const filePath = filePathOverride != null ? filePathOverride : st.filePath || "";
-    const isSub = depth > 0;
-    const cardStepId = isSub ? parentStepId : stepId;
-    const logStepId = isSub && parentStepId ? `${parentStepId}/${stepId}` : stepId;
-
-    const step = (doc?.steps || []).find((s) => s.id === stepId);
-    if (!step) return { outcome: "failed", reason: "Step not found", outCtx: null, verificationResults: {} };
-
-    const activeRunId = runId || makeRunId();
-    const cwd = cwdOverride || this.resolveWorkingDir(st, doc, filePath);
-    const listMatches = this.makeListMatches(cwd);
-    const listCommits = this.makeListCommits(stepOutputs, cwd);
-    const extraCtx = {
-      run: { id: activeRunId },
-      workspace: doc?.workspace || {},
-      doc,
-      steps: stepOutputs || {},
-      trigger: { payload: triggerPayload || {} },
-      listMatches,
-      listCommits,
-    };
-
-    if (!isSub) {
-      this.centerOnStep(stepId);
-      this.lastCenteredStepId = stepId;
-      const curSt = getOrInitSharedState();
-      const nextEsc = { ...(curSt.stepEscalation || {}) };
-      delete nextEsc[stepId];
-      updateSharedState({
-        selectedStepId: stepId,
-        focusSource: "run",
-        runStatus: fromWorkflow ? curSt.runStatus : "running",
-        stepStatus: { ...curSt.stepStatus, [stepId]: "running" },
-        stepEscalation: nextEsc,
-      });
-    }
-    appendLog(logStepId, `Starting "${step.name || stepId}" (${mode})…`, "info");
-    cx.notify();
-
-    // Reusable Sub-Workflow (`uses` / `with`)
-    if (step.uses) {
-      if (depth >= MAX_SUBWORKFLOW_DEPTH) {
-        const reason = `Sub-workflow recursion depth limit (${MAX_SUBWORKFLOW_DEPTH}) exceeded for "${step.uses}".`;
-        appendLog(logStepId, `[Sub-workflow] ✕ ${reason}`, "error");
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: fromWorkflow ? "running" : "done",
-            stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
-          });
-        }
-        cx.notify();
-        return { outcome: "failed", reason, outCtx: null, verificationResults: {} };
-      }
-
-      const loaded = await this.loadSubWorkflow(step.uses, filePath, cwd, varValues, extraCtx);
-      if (loaded.error || !loaded.doc) {
-        const reason = `Sub-workflow "${step.uses}" failed to load: ${loaded.error || "not found"}`;
-        appendLog(logStepId, `[Sub-workflow] ✕ ${reason}`, "error");
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: fromWorkflow ? "running" : "done",
-            stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
-          });
-        }
-        cx.notify();
-        return { outcome: "failed", reason, outCtx: null, verificationResults: {} };
-      }
-
-      const mergedVars = { ...varValues };
-      if (step.with && typeof step.with === "object") {
-        for (const [k, v] of Object.entries(step.with)) {
-          mergedVars[k] = substituteVars(String(v ?? ""), varValues, extraCtx);
-        }
-      }
-
-      appendLog(
-        logStepId,
-        `[Sub-workflow] Invoking "${loaded.doc.metadata?.name || step.uses}" (depth ${depth + 1}/${MAX_SUBWORKFLOW_DEPTH})…`,
-        "info"
-      );
-      cx.notify();
-
-      const subRes = await this.executeWorkflowDoc(loaded.doc, {
-        cx,
-        varValues: mergedVars,
-        filePath: loaded.filePath,
-        cwd: this.resolveWorkingDir(st, loaded.doc, loaded.filePath),
-        mode,
-        depth: depth + 1,
-        parentStepId: cardStepId,
-        runId: activeRunId,
-        triggerPayload,
-      });
-
-      if (this.abortRequested || subRes.aborted) {
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-          cx.notify();
-        }
-        return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
-      }
-
-      const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, extraCtx);
-      const hasHuman = (step.verification || []).some((v) => v.type === "human");
-      const nextStatus = !subRes.ok ? "failed" : hasHuman ? "waiting_human" : "passed";
-      if (!isSub) {
-        const cur = getOrInitSharedState();
-        updateSharedState({
-          runStatus: fromWorkflow
-            ? nextStatus === "waiting_human"
-              ? "paused"
-              : "running"
-            : nextStatus === "waiting_human"
-            ? "paused"
-            : "done",
-          stepStatus: { ...cur.stepStatus, [stepId]: nextStatus },
-        });
-      }
-      appendLog(
-        logStepId,
-        nextStatus === "waiting_human"
-          ? `⏸ Sub-workflow finished; waiting for Human Approval…`
-          : subRes.ok
-          ? `[Sub-workflow] ✓ "${loaded.doc.metadata?.name || step.uses}" completed.`
-          : `[Sub-workflow] ✕ "${loaded.doc.metadata?.name || step.uses}" failed.`,
-        nextStatus === "waiting_human" ? "warn" : subRes.ok ? "ok" : "error"
-      );
-      cx.notify();
-      return {
-        outcome: nextStatus,
-        reason: subRes.ok ? "" : subRes.reason || "Sub-workflow failed",
-        outCtx,
-        verificationResults: {},
-      };
-    }
-
-    if (mode === "live") {
-      const effectiveStep = retryContext?.executorOverride ? { ...step, executor: retryContext.executorOverride } : step;
-      const { selectedRt, binary, explicit: rtExplicit, requested: rtRequested } = this.resolveActiveRuntime(st, effectiveStep);
-      if (!binary) {
-        const reason = rtExplicit
-          ? `Step "${stepId}" requires provider "${rtRequested || selectedRt}", whose CLI binary was not detected.`
-          : "No CLI runtime binary detected in env-profile.json.";
-        appendLog(logStepId, `[Live] ${reason}`, "error");
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: fromWorkflow ? "running" : "done",
-            stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
-          });
-        }
-        cx.notify();
-        return { outcome: "failed", reason, outCtx: null, verificationResults: {} };
-      }
-
-      // Check required inputs before running the live step
-      try {
-        const preCheck = await checkStepArtifacts(step, cwd, varValues, safeReadFile, extraCtx);
-        if (preCheck.missingInputs.length > 0) {
-          appendLog(
-            logStepId,
-            `[Artifacts] ⚠ Missing required input(s): ${preCheck.missingInputs.map((i) => i.path).join(", ")}`,
-            "warn"
-          );
-          cx.notify();
-        }
-      } catch (_) {}
-
-      const stepLabel = step.name || stepId;
-      const wfId = (doc?.metadata?.id || "workflow").replace(/[^a-z0-9_-]/gi, "_").slice(0, 20);
-      const timeoutSec = Number(effectiveStep.executor?.budget?.timeoutSec) || 0;
-      const verificationResults = {};
-      const beforeSha = await this.getGitHead(cwd);
-
-      try {
-        let turnOk = false;
-        let failReason = "";
-
-        // execution.mode: for_each parallel fan-out with dependency_field & max_concurrency
-        let ranForEach = false;
-        if (step.execution?.mode === "for_each") {
-          const items = await parseForEachItems(step, doc, cwd, varValues, safeReadFile, extraCtx);
-          if (!items || items.length === 0) {
-            appendLog(
-              logStepId,
-              `[for_each] ⚠ Items source "${step.execution.items || ""}" not found or yielded 0 items; falling back to single live session.`,
-              "warn"
-            );
-            cx.notify();
-          } else {
-            ranForEach = true;
-            const maxConc = Number(step.execution.max_concurrency) || 3;
-            appendLog(
-              logStepId,
-              `[for_each] Fanning out ${items.length} item(s) (max_concurrency: ${maxConc}${step.execution.dependency_field ? `, deps: ${step.execution.dependency_field}` : ""})…`,
-              "info"
-            );
-            cx.notify();
-
-            const fanoutRes = await runWithConcurrencyAndDeps(items, {
-              maxConcurrency: maxConc,
-              isAborted: () => this.abortRequested,
-              runItem: async (item, i, total) => {
-                const itemTitle = `${stepLabel} [${i + 1}/${total}]`;
-                const itemPrompt = buildStepPrompt(effectiveStep, doc, varValues, {
-                  cwd,
-                  retryContext,
-                  injectedFiles: retryContext?.injectedFiles || [],
-                  extraCtx,
-                  forEachItem: { ...item, i: i + 1, total },
-                });
-                const itemRes = await this.launchAndWatchLiveTab({
-                  cardStepId,
-                  logStepId,
-                  stepId: step.id,
-                  tabTitle: itemTitle,
-                  termPrefix: `${step.id}_i${i + 1}`,
-                  wfId,
-                  cwd,
-                  selectedRt,
-                  binary,
-                  executorStep: effectiveStep,
-                  prompt: itemPrompt,
-                  timeoutSec,
-                  cx,
-                  registerAsStepTab: true,
-                  allowManualDone: true,
-                  updateCardStatus: !isSub,
-                });
-                if (itemRes.aborted) {
-                  return { ok: false, outcome: "abort", reason: "Aborted" };
-                }
-                appendLog(
-                  logStepId,
-                  `[for_each] [${i + 1}/${total}] "${item.label}" ${itemRes.ok ? "✓" : `✕ (${itemRes.failReason || "failed"})`}`,
-                  itemRes.ok ? "ok" : "error"
-                );
-                cx.notify();
-                return {
-                  ok: itemRes.ok,
-                  outcome: itemRes.ok ? "passed" : "failed",
-                  reason: itemRes.failReason,
-                };
-              },
-            });
-
-            if (this.abortRequested) {
-              if (!isSub) {
-                const cur = getOrInitSharedState();
-                updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-                cx.notify();
-              }
-              return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults };
-            }
-
-            turnOk = fanoutRes.allPassed;
-            if (!turnOk) {
-              failReason = `for_each failed (${fanoutRes.failedItems.length}/${items.length}): ${fanoutRes.failedItems
-                .map((f) => `${f.label}: ${f.reason || "failed"}`)
-                .join("; ")}`;
-            }
-            appendLog(
-              logStepId,
-              `[for_each] Finished ${items.length - fanoutRes.failedItems.length}/${items.length} item(s).`,
-              turnOk ? "ok" : "error"
-            );
-            cx.notify();
-          }
-        }
-
-        // Standard single live session (or fallback from empty for_each)
-        if (!ranForEach) {
-          const prompt = buildStepPrompt(effectiveStep, doc, varValues, {
-            cwd,
-            retryContext,
-            injectedFiles: retryContext?.injectedFiles || [],
-            extraCtx,
-          });
-          const tabRes = await this.launchAndWatchLiveTab({
-            cardStepId,
-            logStepId,
-            stepId: step.id,
-            tabTitle: stepLabel,
-            termPrefix: step.id,
-            wfId,
-            cwd,
-            selectedRt,
-            binary,
-            executorStep: effectiveStep,
-            prompt,
-            timeoutSec,
-            cx,
-            registerAsStepTab: true,
-            allowManualDone: true,
-            updateCardStatus: !isSub,
-          });
-          if (tabRes.aborted) {
-            if (!isSub) {
-              const cur = getOrInitSharedState();
-              updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-              cx.notify();
-            }
-            return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults };
-          }
-          turnOk = tabRes.ok;
-          failReason = tabRes.failReason;
-        }
-
-        // Post-turn artifact check + load outputs context for judge & conditional branching
-        try {
-          const postCheck = await checkStepArtifacts(step, cwd, varValues, safeReadFile, extraCtx);
-          if (postCheck.presentOutputs.length > 0) {
-            appendLog(
-              logStepId,
-              `[Artifacts] ✓ Output(s) created: ${postCheck.presentOutputs.map((o) => o.name).join(", ")}`,
-              "ok"
-            );
-          }
-          if (postCheck.missingOutputs.length > 0) {
-            appendLog(
-              logStepId,
-              `[Artifacts] ⚠ Expected output(s) missing: ${postCheck.missingOutputs.map((o) => o.path).join(", ")}`,
-              "warn"
-            );
-          }
-        } catch (_) {}
-
-        const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, extraCtx);
-        const stepCommits = beforeSha ? await this.getGitCommitsSince(cwd, beforeSha) : [];
-        if (stepOutputs) {
-          stepOutputs[step.id] = { outputs: outCtx, commits: stepCommits };
-        }
-        if (stepCommits.length > 0) {
-          appendLog(
-            logStepId,
-            `[Git] Captured ${stepCommits.length} commit(s) (${beforeSha.slice(0, 7)}..HEAD).`,
-            "info"
-          );
-        }
-
-        // Run deterministic verification commands (honoring expectExitCode)
-        if (turnOk) {
-          const detChecks = (step.verification || []).filter((v) => v?.type === "deterministic" && v.command);
-          for (const v of detChecks) {
-            const cmd = substituteVars(v.command, varValues, extraCtx);
-            const expectedCode = v.expectExitCode ?? 0;
-            const gateId = v.id || "deterministic";
-            appendLog(logStepId, `[Verify] Running: ${cmd} (expect exit ${expectedCode})`, "info");
-            cx.notify();
-            const vRes = await exec(SHELL_BIN || "/bin/sh", ["-lc", cmd], { cwd, timeout: 120000 });
-            const matched = vRes.code === expectedCode;
-            verificationResults[gateId] = {
-              exitCode: vRes.code,
-              expectExitCode: expectedCode,
-              outcome: matched ? "pass" : "fail",
-              stdout: vRes.stdout || "",
-              stderr: vRes.stderr || "",
-            };
-            if (!matched) {
-              const snippet = (vRes.stderr || vRes.stdout || `exit ${vRes.code}`).trim().replace(/\s+/g, " ").slice(0, 180);
-              appendLog(logStepId, `[Verify] ✕ Failed (exit ${vRes.code}, expected ${expectedCode}): ${snippet}`, "error");
-              turnOk = false;
-              failReason = `Verification failed (${cmd}, exit ${vRes.code} != ${expectedCode}): ${snippet}`;
-              break;
-            }
-            appendLog(logStepId, `[Verify] ✓ Passed (exit ${vRes.code}): ${cmd}`, "ok");
-          }
-        }
-
-        // Run AI Review Gate (`verification[].type === "judge"`)
-        if (turnOk) {
-          const judgeChecks = (step.verification || []).filter((v) => v?.type === "judge");
-          if (judgeChecks.length > 0) {
-            const judgeEvalCtx = {
-              outputs: outCtx,
-              steps: { ...(stepOutputs || {}), [step.id]: { outputs: outCtx, commits: stepCommits } },
-              verification: verificationResults,
-              vars: varValues,
-              decision: {},
-            };
-            const outputsSummary = summarizeOutputsContext(outCtx);
-
-            for (const v of judgeChecks) {
-              const gateId = v.id || "judge";
-              let decided = false;
-              if (v.rule && String(v.rule).trim()) {
-                const ruleOutcome = await evaluateCondition(v.rule, judgeEvalCtx);
-                if (typeof ruleOutcome === "boolean") {
-                  decided = true;
-                  verificationResults[gateId] = {
-                    outcome: ruleOutcome ? "pass" : "fail",
-                    verdict: ruleOutcome ? "PASS" : "FAIL",
-                    rule: v.rule,
-                  };
-                  appendLog(
-                    logStepId,
-                    `[Judge] Rule "${v.rule}" -> ${ruleOutcome ? "PASS" : "FAIL"}`,
-                    ruleOutcome ? "ok" : "error"
-                  );
-                  cx.notify();
-                  if (!ruleOutcome) {
-                    turnOk = false;
-                    failReason = `Judge rule "${v.rule}" evaluated to FAIL.`;
-                    break;
-                  }
-                }
-              }
-
-              if (!decided) {
-                appendLog(logStepId, `[Judge] Spawning live AI review session for "${gateId}"…`, "info");
-                cx.notify();
-                const judgePrompt = buildJudgePrompt(v, step, cwd, varValues, outputsSummary);
-                const judgeTabRes = await this.launchAndWatchLiveTab({
-                  cardStepId,
-                  logStepId,
-                  stepId: step.id,
-                  tabTitle: `Judge: ${stepLabel}`,
-                  termPrefix: `judge_${step.id}`,
-                  wfId,
-                  cwd,
-                  selectedRt,
-                  binary,
-                  executorStep: { executor: effectiveStep.executor || {} },
-                  prompt: judgePrompt,
-                  timeoutSec,
-                  cx,
-                  registerAsStepTab: true,
-                  allowManualDone: true,
-                  updateCardStatus: !isSub,
-                });
-                if (judgeTabRes.aborted) {
-                  if (!isSub) {
-                    const cur = getOrInitSharedState();
-                    updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-                    cx.notify();
-                  }
-                  return { outcome: "abort", reason: "Aborted", outCtx, verificationResults };
-                }
-
-                let rawOutput = "";
-                if (judgeTabRes.termAddr) {
-                  try {
-                    const readRes = await hc(["read", "--lines", "120", judgeTabRes.termAddr]);
-                    if (readRes.code === 0 && readRes.stdout) rawOutput = readRes.stdout;
-                  } catch (_) {}
-                }
-                const verdict = parseJudgeVerdict(rawOutput);
-                verificationResults[gateId] = {
-                  outcome: verdict.passed ? "pass" : "fail",
-                  verdict: verdict.verdict,
-                  reason: verdict.reason,
-                  stdout: rawOutput,
-                };
-                appendLog(
-                  logStepId,
-                  `[Judge] ${verdict.passed ? "✓" : "✕"} ${gateId}: VERDICT ${verdict.verdict}${verdict.reason ? ` — ${verdict.reason}` : ""}`,
-                  verdict.passed ? "ok" : "error"
-                );
-                cx.notify();
-                if (!verdict.passed) {
-                  turnOk = false;
-                  failReason = `Judge gate "${gateId}" ${verdict.verdict}: ${verdict.reason || "did not pass"}`;
-                  break;
-                }
-              }
-            }
-          }
-        }
-
-        const hasHuman = (step.verification || []).some((v) => v.type === "human");
-        const nextStatus = !turnOk ? "failed" : hasHuman ? "waiting_human" : "passed";
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: fromWorkflow
-              ? nextStatus === "waiting_human"
-                ? "paused"
-                : "running"
-              : nextStatus === "waiting_human"
-              ? "paused"
-              : "done",
-            stepStatus: { ...cur.stepStatus, [stepId]: nextStatus },
-          });
-        } else if (nextStatus === "waiting_human" && cardStepId) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: "paused",
-            stepStatus: { ...cur.stepStatus, [cardStepId]: "waiting_human" },
-          });
-        }
-        if (nextStatus === "waiting_human") {
-          appendLog(logStepId, `⏸ Waiting for Human Approval…`, "warn");
-        }
-        cx.notify();
-        return { outcome: nextStatus, reason: failReason, outCtx, verificationResults, commits: stepCommits };
-      } catch (err) {
-        appendLog(logStepId, `[Live] Error: ${String(err)}`, "error");
-        if (!isSub) {
-          const cur = getOrInitSharedState();
-          updateSharedState({
-            runStatus: fromWorkflow ? "running" : "done",
-            stepStatus: { ...cur.stepStatus, [stepId]: "failed" },
-          });
-        }
-        cx.notify();
-        return { outcome: "failed", reason: String(err), outCtx: null, verificationResults, commits: [] };
-      }
-    }
-
-    // Dry Run: shared minimum duration from core/live-engine.js (3s top-level, 1s sub-workflow)
-    const dryMinMs = isSub ? DRY_RUN_MIN_SUBSTEP_MS : DRY_RUN_MIN_STEP_MS;
-    const dryStartedAt = Date.now();
-    const capturedRunSeq = this.runSeq || 0;
-    this.ensureBorderTicker(cx);
-    const wasAborted = await waitMinimumDuration(dryStartedAt, dryMinMs, {
-      isAborted: () => Boolean(this.abortRequested) || (this.runSeq || 0) !== capturedRunSeq,
-      sleepFn: (ms) => cx.sleep(ms),
-    });
-    if (wasAborted) {
-      if (!isSub && (this.runSeq || 0) === capturedRunSeq) {
-        const cur = getOrInitSharedState();
-        updateSharedState({ stepStatus: { ...cur.stepStatus, [stepId]: "idle" } });
-        cx.notify();
-      }
-      return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
-    }
-    if ((this.runSeq || 0) !== capturedRunSeq) {
-      return { outcome: "abort", reason: "Aborted", outCtx: null, verificationResults: {} };
-    }
-
-    const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, extraCtx);
-    const hasHuman = (step.verification || []).some((v) => v.type === "human");
-    const nextStatus = hasHuman ? "waiting_human" : "passed";
-    if (!isSub) {
-      const cur = getOrInitSharedState();
-      updateSharedState({
-        runStatus: fromWorkflow ? (hasHuman ? "paused" : "running") : hasHuman ? "paused" : "done",
-        stepStatus: { ...cur.stepStatus, [stepId]: nextStatus },
-      });
-    } else if (hasHuman && cardStepId) {
-      const cur = getOrInitSharedState();
-      updateSharedState({
-        runStatus: "paused",
-        stepStatus: { ...cur.stepStatus, [cardStepId]: "waiting_human" },
-      });
-    }
-    appendLog(
-      logStepId,
-      hasHuman ? `⏸ Waiting for Human Approval…` : `✓ Passed (dry-run ${(dryMinMs / 1000).toFixed(1)}s)`,
-      hasHuman ? "warn" : "ok"
-    );
-    cx.notify();
-    return { outcome: nextStatus, reason: "", outCtx, verificationResults: {} };
-  }
-
-  resolveHuman(stepId, decision, cx) {
-    const passed = decision === "approve";
-    const cur = getOrInitSharedState();
-    const steps = cur.doc?.steps || [];
-    const waitingIds = steps.filter((s) => cur.stepStatus?.[s.id] === "waiting_human").map((s) => s.id);
-    const primaryWaitingId = waitingIds.includes(cur.selectedStepId) ? cur.selectedStepId : waitingIds[0] || stepId;
-    const comment =
-      this.rejectInput && stepId === primaryWaitingId ? String(this.rejectInput.value() || "").trim() : "";
-    if (stepId === primaryWaitingId) {
-      this.clearRejectInput();
-    }
-    const isEsc = Boolean(cur.stepEscalation?.[stepId]);
-    const nextEsc = { ...(cur.stepEscalation || {}) };
-    delete nextEsc[stepId];
-    const resolver = this.pendingHumans.get(stepId);
-    if (resolver) this.pendingHumans.delete(stepId);
-    updateSharedState({
-      stepStatus: { ...cur.stepStatus, [stepId]: passed ? "passed" : "failed" },
-      stepEscalation: nextEsc,
-      runStatus: resolver || this.pendingHumans.size > 0 ? "running" : "done",
-    });
-    appendLog(
-      stepId,
-      passed
-        ? isEsc
-          ? "✓ Human Escalation Approved"
-          : "✓ Human Approved"
-        : `${isEsc ? "✕ Human Escalation Aborted" : "✕ Human Rejected"}${comment ? ` — "${comment}"` : ""}`,
-      passed ? "ok" : "error"
-    );
-    if (resolver) resolver({ outcome: passed ? "passed" : "failed", decision, comment });
-    cx.notify();
-  }
-
-  async waitForHumanEscalation(cardStepId, logStepId, reasonMsg, cx) {
-    const cur = getOrInitSharedState();
-    updateSharedState({
-      runStatus: "paused",
-      stepStatus: { ...cur.stepStatus, [cardStepId]: "waiting_human" },
-      stepEscalation: { ...(cur.stepEscalation || {}), [cardStepId]: reasonMsg || "Retries exhausted" },
-    });
-    appendLog(
-      logStepId,
-      `⏸ HUMAN_ESCALATION: ${reasonMsg || "Retries exhausted"} — click "✓ Continue" to proceed or "✕ Abort" to stop.`,
-      "warn"
-    );
-    notify({
-      title: `AgenticWorkflow: Human Escalation`,
-      body: `${cardStepId}: ${reasonMsg || "Retries exhausted — continue or abort required."}`,
-      level: "warning",
-    });
-    cx.notify();
-    const raw = await new Promise((resolve) => {
-      this.pendingHumans.set(cardStepId, resolve);
-    });
-    if (typeof raw === "string") return { outcome: raw, decision: raw, comment: "" };
-    return raw || { outcome: "failed", decision: "reject", comment: "" };
-  }
-
-  async executeWorkflowDoc(
-    doc,
-    {
-      cx,
-      varValues = {},
-      filePath = "",
-      cwd = ".",
-      mode = "dry-run",
-      depth = 0,
-      parentStepId = null,
-      runId = null,
-      triggerPayload = null,
-      resumeCheckpoint = null,
-      startStepId = null,
-      initialCompletedSteps = null,
-      runSeq = null,
-    } = {}
-  ) {
-    const steps = doc?.steps || [];
-    if (steps.length === 0) return { ok: true, aborted: false, reason: "" };
-
-    const isSub = depth > 0;
-    const activeRunSeq = runSeq !== null ? runSeq : this.runSeq || 0;
-    const isSuperseded = () => (this.runSeq || 0) !== activeRunSeq;
-    const logStep = (sid) => (isSub && parentStepId ? `${parentStepId}/${sid}` : sid);
-    const cardStep = (sid) => (isSub && parentStepId ? parentStepId : sid);
-    const activeRunId = runId || resumeCheckpoint?.runId || makeRunId();
-    const workflowId = doc?.metadata?.id || "";
-
-    const stepMap = new Map(steps.map((s) => [s.id, s]));
-    const resolvedStartId = startStepId && stepMap.has(startStepId) ? startStepId : steps[0].id;
-
-    const completedSteps = new Set(
-      Array.isArray(resumeCheckpoint?.completedSteps)
-        ? resumeCheckpoint.completedSteps.filter((id) => stepMap.has(id))
-        : Array.isArray(initialCompletedSteps)
-          ? initialCompletedSteps.filter((id) => stepMap.has(id) && id !== resolvedStartId)
-          : []
-    );
-    const retryCounts = new Map(
-      resumeCheckpoint?.retryCounts && typeof resumeCheckpoint.retryCounts === "object"
-        ? Object.entries(resumeCheckpoint.retryCounts).map(([k, v]) => [k, Number(v) || 0])
-        : []
-    );
-    const stepRunCounts = new Map(
-      resumeCheckpoint?.stepRunCounts && typeof resumeCheckpoint.stepRunCounts === "object"
-        ? Object.entries(resumeCheckpoint.stepRunCounts).map(([k, v]) => [k, Number(v) || 0])
-        : []
-    );
-    const stepOutputs = {};
-    const listMatches = this.makeListMatches(cwd);
-    const listCommits = async (producerId) => {
-      if (producerId && Object.prototype.hasOwnProperty.call(stepOutputs, producerId)) {
-        const recorded = stepOutputs[producerId]?.commits;
-        if (Array.isArray(recorded)) return recorded;
-      }
-      return this.getGitCommitsFallback(cwd);
-    };
-    let lastError = "";
-
-    const buildExtraCtx = () => ({
-      run: { id: activeRunId },
-      workspace: doc?.workspace || {},
-      doc,
-      steps: stepOutputs,
-      trigger: { payload: triggerPayload || {} },
-      listMatches,
-      listCommits,
-    });
-
-    const buildCheckpointPayload = (status) =>
-      createCheckpointPayload({
-        workflowId,
-        filePath: filePath || "",
-        runId: activeRunId,
-        mode,
-        status,
-        completedSteps,
-        stepStatus: { ...(getOrInitSharedState().stepStatus || {}) },
-        retryCounts,
-        stepRunCounts,
-        varValues: { ...(varValues || {}) },
-      });
-
-    const persistCheckpoint = (status) => {
-      if (isSub || isSuperseded()) return;
-      this.saveCheckpoint(cwd, buildCheckpointPayload(status));
-    };
-
-    // Preload outputs of preserved upstream/sibling completed steps so downstream `when:` expressions work
-    if (completedSteps.size > 0) {
-      for (const completedId of completedSteps) {
-        if (completedId === resolvedStartId) continue;
-        const prevStep = stepMap.get(completedId);
-        if (!prevStep) continue;
-        try {
-          const outCtx = await loadStepOutputsContext(prevStep, cwd, varValues, safeReadFile, buildExtraCtx());
-          stepOutputs[completedId] = { outputs: outCtx, commits: [] };
-        } catch (_) {}
-      }
-    }
-
-    if (!isSub) {
-      this.activeRunCheckpoint = { cwd, build: buildCheckpointPayload };
-      persistCheckpoint("running");
-    }
-
-    const graphRes = await executeWorkflowGraph(doc, {
-      startStepId: resolvedStartId,
-      initialCompletedSteps: completedSteps,
-      initialRetryCounts: retryCounts,
-      initialStepRunCounts: stepRunCounts,
-      isAborted: () => Boolean(this.abortRequested) || isSuperseded(),
-
-      onResumeSkip: async (step) => {
-        const outCtx = await loadStepOutputsContext(step, cwd, varValues, safeReadFile, buildExtraCtx());
-        stepOutputs[step.id] = { outputs: outCtx, commits: stepOutputs[step.id]?.commits || [] };
-        const resumeEvalCtx = {
-          outputs: outCtx,
-          steps: stepOutputs,
-          verification: {},
-          vars: varValues,
-          decision: {},
-        };
-        const nextPass = await selectPassEdge(step, resumeEvalCtx);
-        return { nextPass };
-      },
-
-      onBoundsExceeded: async ({ step, max }) => {
-        const msg = `Step "${step.name || step.id}" reached bounds.max (${max}).`;
-        appendLog(logStep(step.id), `[Bounds] ✕ ${msg}`, "error");
-        persistCheckpoint("paused");
-        cx.notify();
-        const escRes = await this.waitForHumanEscalation(cardStep(step.id), logStep(step.id), msg, cx);
-        if (this.abortRequested || escRes.outcome === "abort") return "abort";
-        if (escRes.outcome !== "passed") {
-          lastError = msg;
-          persistCheckpoint("failed");
-          return "abort";
-        }
-        return "continue";
-      },
-
-      runStep: async (step, { retryContext }) => {
-        const curId = step.id;
-        stepRunCounts.set(curId, (stepRunCounts.get(curId) || 0) + 1);
-        persistCheckpoint("running");
-
-        const res = await this.runStep(curId, cx, {
-          fromWorkflow: true,
-          retryContext,
-          docOverride: doc,
-          varValuesOverride: varValues,
-          filePathOverride: filePath,
-          cwdOverride: cwd,
-          modeOverride: mode,
-          depth,
-          parentStepId,
-          runId: activeRunId,
-          stepOutputs,
-          triggerPayload,
-        });
-
-        let outcome = typeof res === "string" ? res : res?.outcome || "failed";
-        let failReason = typeof res === "object" ? res?.reason || "" : "";
-        const outCtx = (typeof res === "object" && res?.outCtx) || { byName: {}, byStem: {}, missingRequired: [] };
-        const stepCommits = typeof res === "object" && Array.isArray(res?.commits) ? res.commits : [];
-        const verificationResults = { ...((typeof res === "object" && res?.verificationResults) || {}) };
-        stepOutputs[curId] = { outputs: outCtx, commits: stepCommits };
-
-        if (this.abortRequested || outcome === "abort") {
-          return { outcome: "abort", reason: "Aborted", outCtx, verificationResults };
-        }
-
-        let humanComment = "";
-        let humanDecision = {};
-        if (outcome === "waiting_human") {
-          persistCheckpoint("paused");
-          const waitKey = cardStep(curId);
-          const rawHuman = await new Promise((resolve) => {
-            this.pendingHumans.set(waitKey, resolve);
-          });
-          const hObj =
-            typeof rawHuman === "string"
-              ? { outcome: rawHuman, decision: rawHuman, comment: "" }
-              : rawHuman || { outcome: "failed", decision: "reject", comment: "" };
-          outcome = hObj.outcome;
-          humanComment = hObj.comment || "";
-          humanDecision = {
-            decision: hObj.decision,
-            outcome: outcome === "passed" ? "pass" : "fail",
-            input: { comment: humanComment },
-          };
-          const humanGate = (step.verification || []).find((v) => v?.type === "human");
-          const hGateId = humanGate?.id || "human";
-          verificationResults[hGateId] = {
-            outcome: outcome === "passed" ? "pass" : "fail",
-            input: { comment: humanComment },
-          };
-          if (outcome !== "passed" && humanComment && !failReason) {
-            failReason = `Human rejected: ${humanComment}`;
-          }
-          if (this.abortRequested || outcome === "abort") {
-            return { outcome: "abort", reason: "Aborted", outCtx, verificationResults, humanComment };
-          }
-        }
-
-        const evalCtx = {
-          outputs: outCtx,
-          steps: stepOutputs,
-          verification: verificationResults,
-          vars: varValues,
-          decision: humanDecision,
-        };
-
-        if (outcome === "passed") {
-          completedSteps.add(curId);
-          for (const fe of getEdges(step.transitions?.on_fail)) {
-            if (fe?.bounds?.scope === "per_attempt") {
-              retryCounts.delete(fe.id || `${curId}->${fe.goto || ""}`);
-            }
-          }
-          persistCheckpoint("running");
-        }
-
-        return {
-          outcome: outcome === "passed" ? "passed" : "failed",
-          evalCtx,
-          reason: failReason,
-          verificationResults,
-          humanComment,
-          outCtx,
-        };
-      },
-
-      onPassSelect: async (step, evalCtx) => {
-        const sel = await selectPassEdge(step, evalCtx);
-        const passEdge = sel?.edge || null;
-        if (passEdge) {
-          if (Array.isArray(passEdge.parallel) && passEdge.parallel.length >= 2) {
-            if (sel.matchedBy === "when") {
-              appendLog(logStep(step.id), `↳ Condition matched (${passEdge.when}) → parallel [${passEdge.parallel.join(", ")}]`, "info");
-            }
-          } else if (sel.matchedBy === "when") {
-            appendLog(logStep(step.id), `↳ Condition matched (${passEdge.when}) → ${passEdge.goto}`, "info");
-          } else if (sel.matchedBy === "default" && getEdges(step.transitions?.on_pass).length > 1) {
-            appendLog(logStep(step.id), `↳ Default branch → ${passEdge.goto}`, "info");
-          }
-        }
-        return sel;
-      },
-
-      onFailSelect: async (step, evalCtx) => {
-        const sel = await selectFailEdge(step, evalCtx);
-        if (sel?.edge && sel.matchedBy === "when") {
-          appendLog(logStep(step.id), `↳ Fail condition matched (${sel.edge.when}) → ${sel.edge.goto}`, "warn");
-        }
-        return sel;
-      },
-
-      onFork: (fromStep, targets) => {
-        appendLog(logStep(fromStep.id), `∥ Forking parallel: ${targets.join(", ")}`, "info");
-        cx.notify();
-      },
-
-      onJoinWait: (joinStep, waitingParents) => {
-        const names = waitingParents.map((id) => stepMap.get(id)?.name || id).join(", ");
-        appendLog(logStep(joinStep.id), `⏳ Waiting for join (${joinStep.trigger?.join || "all"}): ${names}`, "info");
-        cx.notify();
-      },
-
-      onJoinReady: (joinStep, joinMode, arrivedParents) => {
-        const names = arrivedParents.map((id) => stepMap.get(id)?.name || id).join(", ");
-        appendLog(logStep(joinStep.id), `⑂ Join (${joinMode}) ready from: ${names}`, "info");
-        cx.notify();
-      },
-
-      onResetDownstream: (targetId, downstream) => {
-        for (const id of downstream) {
-          completedSteps.delete(id);
-        }
-        completedSteps.delete(targetId);
-        if (!isSub) {
-          const curSt = getOrInitSharedState();
-          const nextStatus = { ...(curSt.stepStatus || {}) };
-          for (const id of downstream) {
-            if (nextStatus[id] === "passed" || nextStatus[id] === "failed") {
-              delete nextStatus[id];
-            }
-          }
-          updateSharedState({ stepStatus: nextStatus });
-        }
-        persistCheckpoint("running");
-        cx.notify();
-      },
-
-      onRetry: async ({ fromStep, failEdge, targetStep, attempt, max, reason, humanComment, verificationResults }) => {
-        const loopKey = failEdge?.id || `${fromStep.id}->${failEdge?.goto || ""}`;
-        retryCounts.set(loopKey, attempt);
-
-        const injectRes = await resolveInjectPayload(failEdge, {
-          step: fromStep,
-          cwd,
-          varValues,
-          readFile: safeReadFile,
-          verificationResults: verificationResults || {},
-          humanComment: humanComment || "",
-          extraCtx: buildExtraCtx(),
-        });
-
-        const curSt = getOrInitSharedState();
-        const escProbeStep =
-          targetStep && failEdge?.escalate?.provider
-            ? { ...targetStep, executor: { ...(targetStep.executor || {}), provider: failEdge.escalate.provider } }
-            : targetStep || fromStep;
-        const { profile: activeProfile } = this.resolveActiveRuntime(curSt, escProbeStep);
-        const escalatedExecutor = failEdge?.escalate
-          ? resolveEscalatedExecutor(targetStep || fromStep, failEdge, activeProfile)
-          : null;
-
-        appendLog(logStep(fromStep.id), `↺ Retry ${attempt}${max ? `/${max}` : ""} → ${failEdge.goto}`, "warn");
-        if (escalatedExecutor) {
-          appendLog(
-            logStep(fromStep.id),
-            `↑ Escalated executor for ${failEdge.goto}: model=${escalatedExecutor.model || "default"}, effort=${escalatedExecutor.effort || "default"}`,
-            "warn"
-          );
-        }
-        if (injectRes.lines.length > 0) {
-          appendLog(logStep(fromStep.id), `📎 ${injectRes.lines.join(" | ").slice(0, 220)}`, "info");
-        }
-        cx.notify();
-
-        return {
-          attempt,
-          max: max ?? undefined,
-          inject: injectRes.lines,
-          injectedFiles: injectRes.injectedFiles,
-          humanComment: humanComment || "",
-          reason: reason || "",
-          fromStep: fromStep.name || fromStep.id,
-          executorOverride: escalatedExecutor,
-        };
-      },
-
-      onExhausted: async ({ fromStep, failEdge, target, max, reason }) => {
-        const exhaustedTarget =
-          target || (failEdge?.goto === "HUMAN_ESCALATION" ? "HUMAN_ESCALATION" : "ABORT");
-        const exhaustedMsg =
-          max != null && max > 0
-            ? `Retry limit (${max}) exhausted → ${exhaustedTarget}`
-            : reason || `Step failed → ${exhaustedTarget}`;
-
-        if (exhaustedTarget === "HUMAN_ESCALATION") {
-          persistCheckpoint("paused");
-          const escRes = await this.waitForHumanEscalation(cardStep(fromStep.id), logStep(fromStep.id), exhaustedMsg, cx);
-          if (this.abortRequested || escRes.outcome === "abort") return "abort";
-          if (escRes.outcome === "passed") {
-            completedSteps.add(fromStep.id);
-            persistCheckpoint("running");
-            return "continue";
-          }
-          lastError = escRes.comment ? `Human escalation aborted: ${escRes.comment}` : exhaustedMsg;
-          persistCheckpoint("failed");
-          return "abort";
-        }
-
-        if (exhaustedTarget === "END") {
-          appendLog(logStep(fromStep.id), `↪ ${exhaustedMsg} (ending branch)`, "warn");
-          cx.notify();
-          return { goto: "END" };
-        }
-
-        if (exhaustedTarget && exhaustedTarget !== "ABORT" && stepMap.has(exhaustedTarget)) {
-          appendLog(logStep(fromStep.id), `↪ ${exhaustedMsg} (transitioning to ${exhaustedTarget})`, "warn");
-          cx.notify();
-          return { goto: exhaustedTarget };
-        }
-
-        appendLog(logStep(fromStep.id), `✕ ${exhaustedMsg}.`, "error");
-        lastError = exhaustedMsg;
-        persistCheckpoint("failed");
-        return "abort";
-      },
-    });
-
-    completedSteps.clear();
-    for (const id of graphRes.completedSteps || []) completedSteps.add(id);
-    retryCounts.clear();
-    if (graphRes.retryCounts instanceof Map) {
-      for (const [k, v] of graphRes.retryCounts.entries()) retryCounts.set(k, v);
-    }
-    stepRunCounts.clear();
-    if (graphRes.stepRunCounts instanceof Map) {
-      for (const [k, v] of graphRes.stepRunCounts.entries()) stepRunCounts.set(k, v);
-    }
-
-    const aborted = Boolean(this.abortRequested || graphRes.aborted);
-    const ok = Boolean(graphRes.ok) && !aborted;
-    const finalReason = lastError || graphRes.reason || "";
-    if (!ok && !aborted && !lastError && graphRes.reason) {
-      appendLog("", `✕ ${graphRes.reason}`, "error");
-    }
-
-    if (!isSub && !isSuperseded()) {
-      if (aborted) {
-        const pausedSnap = buildCheckpointPayload("paused");
-        this.saveCheckpoint(cwd, pausedSnap);
-        const doneSet = new Set(pausedSnap.completedSteps);
-        this.resumableCheckpoint = steps.some((s) => !doneSet.has(s.id)) ? pausedSnap : null;
-      } else {
-        this.saveCheckpoint(cwd, buildCheckpointPayload(ok ? "completed" : "failed"));
-        this.resumableCheckpoint = null;
-      }
-      this.activeRunCheckpoint = null;
-    }
-    return { ok, aborted, reason: finalReason };
   }
 
   ensureBorderTicker(cx) {
@@ -2160,10 +695,160 @@ export default class AgenticWorkflowCanvas extends View {
     });
   }
 
+  applyDetachedSnapshot(snap, det, cx) {
+    if (!snap || typeof snap !== "object") return false;
+    const cur = getOrInitSharedState();
+
+    const rawTerminals = snap.stepTerminals && typeof snap.stepTerminals === "object" ? snap.stepTerminals : {};
+    for (const [sid, entry] of Object.entries(rawTerminals)) {
+      if (!entry || typeof entry !== "object") continue;
+      const list = Array.isArray(entry.tabs) ? entry.tabs : entry.address ? [entry] : [];
+      for (const tab of list) {
+        const addr = String(tab?.address || "").trim();
+        if (addr && !det.seenTerminals.has(addr)) {
+          det.seenTerminals.add(addr);
+          run("terminal.keep", { terminal: addr, place: "tab" });
+          if (tab?.tabTitle) this.renameTabWhenReady(addr, tab.tabTitle, cx);
+        }
+      }
+    }
+
+    const escMap = snap.stepEscalation && typeof snap.stepEscalation === "object" ? snap.stepEscalation : {};
+    for (const [sid, msg] of Object.entries(escMap)) {
+      if (!det.notifiedEscSteps.has(sid)) {
+        det.notifiedEscSteps.add(sid);
+        notify({
+          title: "AgenticWorkflow: Human Escalation",
+          body: `${sid}: ${msg || "Retries exhausted — continue or abort required."}`,
+          level: "warning",
+        });
+      }
+    }
+
+    const rawLogs = Array.isArray(snap.logs) ? snap.logs : [];
+    const logs = rawLogs.slice(-40).map((l) => {
+      const tsRaw = String(l?.ts || "");
+      const ts = tsRaw.length >= 19 ? tsRaw.slice(11, 19) : new Date().toTimeString().slice(0, 8);
+      return {
+        ts,
+        stepId: String(l?.stepId || ""),
+        msg: String(l?.message || l?.msg || ""),
+        level: String(l?.level || "info"),
+      };
+    });
+
+    const isDone = snap.status === "completed" || snap.status === "failed" || snap.status === "aborted";
+    const isPaused = snap.status === "waiting_human" || Object.keys(snap.humanPrompts || {}).length > 0 || Object.keys(escMap).length > 0;
+    const uiStatus = isDone ? "done" : isPaused ? "paused" : "running";
+
+    const mergedStepStatus = { ...(det.seedStepStatus || {}), ...(snap.stepStatus || {}) };
+    if (isPaused) {
+      for (const sid of Object.keys(escMap)) mergedStepStatus[sid] = "waiting_human";
+    }
+    const mergedTerminals = { ...(det.seedTerminals || {}), ...rawTerminals };
+
+    updateSharedState({
+      runStatus: uiStatus,
+      stepStatus: mergedStepStatus,
+      stepTerminals: mergedTerminals,
+      stepEscalation: escMap,
+      logs: logs.length > 0 ? logs : cur.logs,
+    });
+
+    const curStep = snap.currentStepId;
+    if (curStep && curStep !== this.lastCenteredStepId) {
+      this.centerOnStep(curStep);
+      this.lastCenteredStepId = curStep;
+    }
+    if (Object.values(mergedStepStatus).some((s) => s === "running" || s === "blocked")) {
+      this.ensureBorderTicker(cx);
+    }
+    cx.notify();
+    return isDone;
+  }
+
+  pollDetachedRun(seq, det, cx) {
+    cx.spawn(async (cx) => {
+      let missCount = 0;
+      while (!this.abortRequested && this.runSeq === seq && this.activeDetachedRun?.runId === det.runId) {
+        const raw = await safeReadFile(det.stateFile);
+        if (raw) {
+          missCount = 0;
+          try {
+            const snap = JSON.parse(raw);
+            const finished = this.applyDetachedSnapshot(snap, det, cx);
+            if (finished) {
+              if (this.activeDetachedRun?.runId === det.runId) {
+                this.activeDetachedRun = null;
+              }
+              const st = getOrInitSharedState();
+              await this.checkResumableCheckpoint(st.doc, st.filePath || "", det.cwd, cx);
+              if (snap.status !== "completed" && snap.reason) {
+                appendLog("", `=== Workflow ended (${snap.status}): ${snap.reason} ===`, "error");
+              } else {
+                appendLog("", snap.status === "completed" ? "=== Workflow completed ===" : `=== Workflow ${snap.status} ===`, snap.status === "completed" ? "ok" : "warn");
+              }
+              cx.notify();
+              return;
+            }
+          } catch (_) {}
+        } else {
+          missCount += 1;
+          if (missCount > 50) {
+            appendLog("", "[awf] Lost detached state file; stopping poller.", "error");
+            if (this.activeDetachedRun?.runId === det.runId) {
+              this.activeDetachedRun = null;
+              updateSharedState({ runStatus: "done" });
+            }
+            cx.notify();
+            return;
+          }
+        }
+        await cx.sleep(200);
+      }
+    });
+  }
+
+  resolveHuman(stepId, decision, cx) {
+    const det = this.activeDetachedRun;
+    const passed = decision === "approve";
+    const cur = getOrInitSharedState();
+    const steps = cur.doc?.steps || [];
+    const waitingIds = steps.filter((s) => cur.stepStatus?.[s.id] === "waiting_human").map((s) => s.id);
+    const primaryWaitingId = waitingIds.includes(cur.selectedStepId) ? cur.selectedStepId : waitingIds[0] || stepId;
+    const comment =
+      this.rejectInput && stepId === primaryWaitingId ? String(this.rejectInput.value() || "").trim() : "";
+    if (stepId === primaryWaitingId) this.clearRejectInput();
+
+    const isEsc = Boolean(cur.stepEscalation?.[stepId]);
+    const nextEsc = { ...(cur.stepEscalation || {}) };
+    delete nextEsc[stepId];
+    updateSharedState({
+      stepStatus: { ...cur.stepStatus, [stepId]: passed ? "running" : isEsc ? "failed" : "running" },
+      stepEscalation: nextEsc,
+      runStatus: "running",
+    });
+    appendLog(
+      stepId,
+      passed
+        ? isEsc
+          ? "✓ Human Escalation Continue sent"
+          : "✓ Human Approved"
+        : `${isEsc ? "✕ Human Escalation Abort" : "✕ Human Rejected"}${comment ? ` — "${comment}"` : ""}`,
+      passed ? "ok" : "error"
+    );
+    if (det?.runId) {
+      const args = isEsc
+        ? ["run", "escalate", det.runId, "--step", stepId, "--action", passed ? "continue" : "abort", "--comment", comment, "--cwd", det.cwd]
+        : ["run", "decision", det.runId, "--step", stepId, "--decision", decision, "--comment", comment, "--cwd", det.cwd];
+      void exec(AWF_BIN, args).catch(() => {});
+    }
+    cx.notify();
+  }
+
   resetWorkflowRun(cx) {
     this.abortActiveRun();
     this.resumableCheckpoint = null;
-    this.activeRunCheckpoint = null;
     this.panX = 0;
     this.panY = 0;
     updateSharedState({ runStatus: "idle", stepStatus: {}, stepTerminals: {}, stepEscalation: {}, logs: [] });
@@ -2174,7 +859,7 @@ export default class AgenticWorkflowCanvas extends View {
     try {
       const st = getOrInitSharedState();
       const scanDir = st.loadedFolder || this.resolveWorkingDir(st);
-      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/workflow-runner.mjs`, "--list-triggers", "--json", "--dir", scanDir]);
+      const res = await exec(AWF_BIN, ["triggers", "list", "--json", "--dir", scanDir]);
       if (res.code === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         this.discoveredTriggers = {
@@ -2186,24 +871,80 @@ export default class AgenticWorkflowCanvas extends View {
     } catch (_) {}
   }
 
+  async startDetachedWorkflow(cx, { doc, filePath, cwd, mode, varValues, startStepId = null, resume = false, triggerPayload = null } = {}) {
+    const myRunSeq = (this.runSeq || 0) + 1;
+    this.runSeq = myRunSeq;
+    this.abortRequested = false;
+    this.resumableCheckpoint = null;
+
+    const st = getOrInitSharedState();
+    const runtimeId = this.resolveRuntimeId(st);
+    const args = [
+      "run",
+      ...(filePath ? ["--workflow", filePath] : ["--doc-json", JSON.stringify(doc)]),
+      "--mode",
+      mode || "dry-run",
+      ...(mode === "live" ? ["--herdr"] : []),
+      "--detach",
+      "--json",
+      "--cwd",
+      cwd,
+      ...(runtimeId ? ["--runtime", runtimeId] : []),
+      ...(startStepId ? ["--start-step", startStepId] : []),
+      ...(resume ? ["--resume"] : []),
+      ...(triggerPayload ? ["--trigger-payload", JSON.stringify(triggerPayload)] : []),
+    ];
+    for (const [k, v] of Object.entries(varValues || {})) {
+      if (k && v !== undefined && v !== null) {
+        args.push("--var", `${k}=${String(v)}`);
+      }
+    }
+
+    const res = await exec(AWF_BIN, args);
+    if (this.runSeq !== myRunSeq) return;
+    if (res.code !== 0 || !res.stdout) {
+      const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim();
+      appendLog("", `[awf] Failed starting detached run: ${detail}`, "error");
+      updateSharedState({ runStatus: "done" });
+      cx.notify();
+      return;
+    }
+
+    let launch = {};
+    try {
+      launch = JSON.parse(res.stdout);
+    } catch (_) {}
+    if (!launch.ok || !launch.runId || !launch.stateFile) {
+      appendLog("", `[awf] Invalid detached launch payload: ${res.stdout}`, "error");
+      updateSharedState({ runStatus: "done" });
+      cx.notify();
+      return;
+    }
+
+    const det = {
+      seq: myRunSeq,
+      runId: launch.runId,
+      stateFile: launch.stateFile,
+      cwd,
+      seenTerminals: new Set(),
+      notifiedEscSteps: new Set(),
+      seedStepStatus: {},
+      seedTerminals: {},
+    };
+    this.activeDetachedRun = det;
+    this.ensureBorderTicker(cx);
+    this.pollDetachedRun(myRunSeq, det, cx);
+  }
+
   async runFullWorkflow(cx, { triggerPayload = null, startStepId = null } = {}) {
     const st = getOrInitSharedState();
-    const prevStepStatus = { ...(st.stepStatus || {}) };
-    const prevStepTerminals = { ...(st.stepTerminals || {}) };
-    const prevStepEscalation = { ...(st.stepEscalation || {}) };
-
     if (st.runStatus === "running" || st.runStatus === "paused") {
       this.abortActiveRun();
       if (!startStepId) {
-        if (this.activeRunCheckpoint) {
-          const snap = this.activeRunCheckpoint.build("paused");
-          this.saveCheckpoint(this.activeRunCheckpoint.cwd, snap);
-          const doneSet = new Set(snap.completedSteps || []);
-          const hasIncomplete = (st.doc?.steps || []).some((s) => !doneSet.has(s.id));
-          this.resumableCheckpoint = hasIncomplete ? snap : null;
-        }
         updateSharedState({ runStatus: "idle", stepEscalation: {} });
         appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
+        const cwd = this.resolveWorkingDir(st);
+        await this.checkResumableCheckpoint(st.doc, st.filePath || "", cwd, cx);
         cx.notify();
         return;
       }
@@ -2211,55 +952,26 @@ export default class AgenticWorkflowCanvas extends View {
 
     const steps = st.doc?.steps || [];
     if (steps.length === 0) return;
-
-    const myRunSeq = (this.runSeq || 0) + 1;
-    this.runSeq = myRunSeq;
-    this.abortRequested = false;
-    this.pendingHumans.clear();
-    this.clearAllLiveResolvers("abort");
-    this.clearRejectInput();
-    this.resumableCheckpoint = null;
-    const runId = makeRunId();
-
-    const seed = startStepId
-      ? buildRerunSeedState(st.doc, startStepId, {
-          stepStatus: prevStepStatus,
-          stepTerminals: prevStepTerminals,
-          stepEscalation: prevStepEscalation,
-        })
-      : null;
+    const cwd = this.resolveWorkingDir(st);
 
     updateSharedState({
       runStatus: "running",
-      stepStatus: seed?.isPartialRerun ? seed.stepStatus : {},
-      stepTerminals: seed?.isPartialRerun ? seed.stepAgents : {},
-      stepEscalation: seed?.isPartialRerun ? seed.stepEscalation : {},
-      logs: [],
+      ...(startStepId ? {} : { stepStatus: {}, stepTerminals: {} }),
+      stepEscalation: {},
+      logs: [{ ts: new Date().toTimeString().slice(0, 8), stepId: "", msg: `=== Starting "${st.doc?.metadata?.name || "Workflow"}"${startStepId ? ` from "${startStepId}"` : ""} (${st.mode}) ===`, level: "info" }],
     });
-    appendLog("", `=== Starting "${st.doc?.metadata?.name || "Workflow"}"${startStepId ? ` from "${startStepId}"` : ""} (${st.mode}, ${runId}) ===`, "info");
-    this.ensureBorderTicker(cx);
     cx.notify();
 
-    const res = await this.executeWorkflowDoc(st.doc, {
-      cx,
-      varValues: { ...(st.varValues || {}) },
+    await this.startDetachedWorkflow(cx, {
+      doc: st.doc,
       filePath: st.filePath || "",
-      cwd: this.resolveWorkingDir(st),
-      mode: st.mode,
-      depth: 0,
-      parentStepId: null,
-      runId,
-      triggerPayload,
+      cwd,
+      mode: st.mode || "dry-run",
+      varValues: { ...(st.varValues || {}) },
       startStepId,
-      initialCompletedSteps: seed?.isPartialRerun ? seed.completedSteps : null,
-      runSeq: myRunSeq,
+      resume: false,
+      triggerPayload,
     });
-
-    if (this.runSeq === myRunSeq && !this.abortRequested) {
-      updateSharedState({ runStatus: "done" });
-      appendLog("", res.ok ? "=== Workflow completed ===" : "=== Workflow ended with failure ===", res.ok ? "ok" : "error");
-      cx.notify();
-    }
   }
 
   async resumeWorkflow(cx) {
@@ -2274,25 +986,13 @@ export default class AgenticWorkflowCanvas extends View {
       return;
     }
 
-    const myRunSeq = (this.runSeq || 0) + 1;
-    this.runSeq = myRunSeq;
-    this.abortRequested = false;
-    this.pendingHumans.clear();
-    this.clearAllLiveResolvers("abort");
-    this.clearRejectInput();
-    this.resumableCheckpoint = null;
-
     const restoredVars = { ...(st.varValues || {}), ...(cp.varValues || {}) };
     const doneSet = new Set(Array.isArray(cp.completedSteps) ? cp.completedSteps : []);
     const restoredStepStatus = {};
     for (const [sid, status] of Object.entries(cp.stepStatus || {})) {
-      if (doneSet.has(sid) || status === "passed") {
-        restoredStepStatus[sid] = "passed";
-      } else if (status === "failed") {
-        restoredStepStatus[sid] = "failed";
-      }
+      if (doneSet.has(sid) || status === "passed") restoredStepStatus[sid] = "passed";
+      else if (status === "failed") restoredStepStatus[sid] = "failed";
     }
-    const runId = cp.runId || makeRunId();
     const resumeMode = st.mode || cp.mode || "dry-run";
     updateSharedState({
       runStatus: "running",
@@ -2300,35 +1000,19 @@ export default class AgenticWorkflowCanvas extends View {
       stepTerminals: {},
       stepEscalation: {},
       varValues: restoredVars,
-      logs: [],
+      logs: [{ ts: new Date().toTimeString().slice(0, 8), stepId: "", msg: `=== Resuming "${st.doc?.metadata?.name || "Workflow"}" (${resumeMode}, ${doneSet.size}/${steps.length} done) ===`, level: "info" }],
     });
     this.syncVarInputs(st.doc, restoredVars, cx, { syncValues: true });
-    appendLog(
-      "",
-      `=== Resuming "${st.doc?.metadata?.name || "Workflow"}" (${resumeMode}, ${runId}, ${doneSet.size}/${steps.length} done) ===`,
-      "info"
-    );
-    this.ensureBorderTicker(cx);
     cx.notify();
 
-    const res = await this.executeWorkflowDoc(st.doc, {
-      cx,
-      varValues: restoredVars,
+    await this.startDetachedWorkflow(cx, {
+      doc: st.doc,
       filePath: st.filePath || "",
       cwd,
       mode: resumeMode,
-      depth: 0,
-      parentStepId: null,
-      runId,
-      resumeCheckpoint: cp,
-      runSeq: myRunSeq,
+      varValues: restoredVars,
+      resume: true,
     });
-
-    if (this.runSeq === myRunSeq && !this.abortRequested) {
-      updateSharedState({ runStatus: "done" });
-      appendLog("", res.ok ? "=== Workflow completed ===" : "=== Workflow ended with failure ===", res.ok ? "ok" : "error");
-      cx.notify();
-    }
   }
 
   toggleAutoSchedule(cx) {
@@ -2348,25 +1032,25 @@ export default class AgenticWorkflowCanvas extends View {
           const cur = getOrInitSharedState();
           const entryTrig = cur.doc?.steps?.[0]?.trigger;
           if (entryTrig?.type === "schedule" && entryTrig.cron) {
-            const now = new Date();
-            const tz = entryTrig.timezone || null;
-            if (matchesCron(entryTrig.cron, now, tz)) {
-              const wfId = cur.doc?.metadata?.id || "workflow";
-              const bucket =
-                formatMinuteBucket(now, tz) ||
-                `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${now.getMinutes()}`;
-              const minuteKey = `${wfId}@${bucket}`;
-              if (this.lastCronFireKey !== minuteKey && cur.runStatus !== "running" && cur.runStatus !== "paused") {
-                this.lastCronFireKey = minuteKey;
-                appendLog("", `[Schedule] ⏱ Cron "${entryTrig.cron}" matched — launching workflow…`, "ok");
-                cx.notify();
-                cx.spawn((cx) =>
-                  this.runFullWorkflow(cx, {
-                    triggerPayload: { trigger: "schedule", cron: entryTrig.cron, firedAt: now.toISOString() },
-                  })
-                );
+            try {
+              const args = ["triggers", "check-cron", "--cron", entryTrig.cron, ...(entryTrig.timezone ? ["--tz", entryTrig.timezone] : []), "--json"];
+              const res = await exec(AWF_BIN, args);
+              if (res.code === 0 && res.stdout) {
+                const parsed = JSON.parse(res.stdout);
+                const wfId = cur.doc?.metadata?.id || "workflow";
+                const minuteKey = `${wfId}@${parsed.bucket || ""}`;
+                if (parsed.matches && parsed.bucket && this.lastCronFireKey !== minuteKey && cur.runStatus !== "running" && cur.runStatus !== "paused") {
+                  this.lastCronFireKey = minuteKey;
+                  appendLog("", `[Schedule] ⏱ Cron "${entryTrig.cron}" matched — launching workflow…`, "ok");
+                  cx.notify();
+                  cx.spawn((cx) =>
+                    this.runFullWorkflow(cx, {
+                      triggerPayload: { trigger: "schedule", cron: entryTrig.cron, firedAt: new Date().toISOString() },
+                    })
+                  );
+                }
               }
-            }
+            } catch (_) {}
           }
           await cx.sleep(20000);
         }
@@ -2383,17 +1067,11 @@ export default class AgenticWorkflowCanvas extends View {
     const isWebhook = kind === "webhook";
     const tabName = isWebhook ? "AWF Webhook Server" : "AWF Trigger Daemon";
     const termName = `${isWebhook ? "awf_serve" : "awf_daemon"}_${String(Date.now()).slice(-4)}`;
-    let chosenPort = null;
-    if (isWebhook) {
-      chosenPort = await this.findFreePort(9090);
-    }
     const argv = isWebhook
-      ? chosenPort
-        ? [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`, "--port", String(chosenPort)]
-        : [NODE_BIN, `${REPO_ROOT}/scripts/serve.mjs`]
-      : [NODE_BIN, `${REPO_ROOT}/scripts/workflow-runner.mjs`, "--daemon", "--herdr", "--mode", st.mode || "live"];
+      ? [AWF_BIN, "serve", "--auto-port", "--port", "9090"]
+      : [AWF_BIN, "daemon", "--herdr", "--mode", st.mode || "live"];
 
-    appendLog("", `[Trigger] Launching ${tabName}${chosenPort ? ` on port ${chosenPort}` : ""} in new tab…`, "info");
+    appendLog("", `[Trigger] Launching ${tabName} in new tab…`, "info");
     cx.notify();
     try {
       const res = await hc([
@@ -2504,16 +1182,7 @@ export default class AgenticWorkflowCanvas extends View {
     });
 
     const preview = String(step.instructions || "Executes step instructions.").replace(/\s+/g, " ").slice(0, 78);
-    const rawProv = getStepExecutorProvider(step);
-    const matchedProv = rawProv
-      ? resolveStepProviderId(step, null, Object.values(this.runtimeProfiles || {}))
-      : null;
-    const provBadge = rawProv
-      ? this.runtimeProfiles?.[matchedProv?.resolvedId]?.shortName ||
-        this.runtimeProfiles?.[matchedProv?.resolvedId]?.name ||
-        matchedProv?.resolvedId ||
-        rawProv
-      : "";
+    const provBadge = getStepProviderBadgeLabel(step, this.runtimeProfiles);
     const agent = step.uses ? step.uses : step.executor?.agent || "orchestrator";
     const model = step.uses ? "sub-workflow" : step.executor?.model || step.executor?.effort || "medium";
     const failList = getEdges(step.transitions?.on_fail);
@@ -2545,7 +1214,7 @@ export default class AgenticWorkflowCanvas extends View {
           )
         );
     } else if ((status === "running" || status === "blocked") && stepTerm) {
-      const activeLiveCount = (this.liveResolvers.get(step.id) || []).length;
+      const activeLiveCount = Array.isArray(stepTerm.tabs) ? stepTerm.tabs.length : (stepTerm.address ? 1 : 0);
       const doneBtnLabel = activeLiveCount > 1 ? `✓ Done (1/${activeLiveCount})` : "✓ Done";
       footer = h_flex().gap(6).w_full()
         .child(
@@ -2686,7 +1355,7 @@ export default class AgenticWorkflowCanvas extends View {
       )
       .child(footer);
 
-    // Clockwise perimeter border runner synced to core/live-engine.js RUNNING_BORDER_ANIM (1.8s loop)
+    // Clockwise perimeter border runner synced to core/flow-layout.js RUNNING_BORDER_ANIM (1.8s loop)
     let framedCard = cardBody;
     if (status === "running" || status === "blocked") {
       this.ensureBorderTicker(cx);

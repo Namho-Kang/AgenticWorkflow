@@ -9,6 +9,7 @@ Thumbs.db
 .wf/
 .agenticWorkflows/.runs/
 .taste-skill/
+/rust/target/
 
 # Environment / local overrides
 .env

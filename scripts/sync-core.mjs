@@ -6,13 +6,14 @@
  *   - spec/{workflow.schema.json,runtime-profiles.json,events.schema.json} -> core/spec-meta.js (+ .d.ts)
  *   - core/yaml-core.js    (+ core/yaml-core.d.ts)
  *   - core/builder-core.js (+ core/builder-core.d.ts)
- *   - core/live-engine.js  (+ core/live-engine.d.ts)
+ *   - core/flow-layout.js  (+ core/flow-layout.d.ts)
+ *   - core/herdr-shared-ui.js
  *
  * Sync targets:
- *   - herdr-mods/agenticworkflow-builder/{spec-meta,yaml-core,builder-core}.js
- *   - herdr-mods/agenticworkflow-canvas/{spec-meta,live-engine}.js
- *   - paseo-plugin/shared/{spec-meta,yaml-core,builder-core,live-engine}.{js,d.ts}
- *   - index.html (inline `AWF_SPEC_META`, `AWF_YAML_CORE`, `AWF_BUILDER_CORE`, `AWF_LIVE_ENGINE` blocks)
+ *   - herdr-mods/agenticworkflow-builder/{spec-meta,yaml-core,builder-core,shared-ui}.js
+ *   - herdr-mods/agenticworkflow-canvas/{spec-meta,flow-layout,shared-ui}.js
+ *   - paseo-plugin/shared/{spec-meta,yaml-core,builder-core,flow-layout}.{js,d.ts}
+ *   - index.html (inline `AWF_SPEC_META`, `AWF_YAML_CORE`, `AWF_FLOW_LAYOUT`, `AWF_BUILDER_CORE` blocks)
  *
  * Usage:
  *   node scripts/sync-core.mjs          # sync all targets from spec/ + core/
@@ -245,18 +246,11 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
   const flowLayoutSrc = fs.existsSync(coreFlowPath) ? fs.readFileSync(coreFlowPath, "utf8") : null;
   const flowLayoutDts = fs.existsSync(coreFlowDtsPath) ? fs.readFileSync(coreFlowDtsPath, "utf8") : null;
 
-  const coreEnvPath = path.join(ROOT, "core/env-parsers.js");
-  const coreEnvDtsPath = path.join(ROOT, "core/env-parsers.d.ts");
-  const envParsersSrc = fs.existsSync(coreEnvPath) ? fs.readFileSync(coreEnvPath, "utf8") : null;
-  const envParsersDts = fs.existsSync(coreEnvDtsPath) ? fs.readFileSync(coreEnvDtsPath, "utf8") : null;
-
   const coreHerdrUiPath = path.join(ROOT, "core/herdr-shared-ui.js");
   const herdrSharedUiSrc = fs.existsSync(coreHerdrUiPath) ? fs.readFileSync(coreHerdrUiPath, "utf8") : null;
 
   const builderCoreSrc = fs.readFileSync(coreBuilderPath, "utf8");
   const builderCoreDts = fs.readFileSync(path.join(ROOT, "core/builder-core.d.ts"), "utf8");
-  const liveEngineSrc = fs.readFileSync(path.join(ROOT, "core/live-engine.js"), "utf8");
-  const liveEngineDts = fs.readFileSync(path.join(ROOT, "core/live-engine.d.ts"), "utf8");
 
   const fileTargets = [
     ...(specMetaSrc && specMetaDts
@@ -310,11 +304,6 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
       content: GENERATED_BANNER + builderCoreSrc,
     },
     {
-      platformDir: "herdr-mods",
-      rel: "herdr-mods/agenticworkflow-canvas/live-engine.js",
-      content: GENERATED_BANNER + liveEngineSrc,
-    },
-    {
       platformDir: "paseo-plugin",
       rel: "paseo-plugin/shared/builder-core.js",
       content: GENERATED_BANNER + builderCoreSrc,
@@ -325,16 +314,6 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
       content:
         GENERATED_BANNER +
         builderCoreDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
-    },
-    {
-      platformDir: "paseo-plugin",
-      rel: "paseo-plugin/shared/live-engine.js",
-      content: GENERATED_BANNER + liveEngineSrc,
-    },
-    {
-      platformDir: "paseo-plugin",
-      rel: "paseo-plugin/shared/live-engine.d.ts",
-      content: GENERATED_BANNER + liveEngineDts,
     },
     ...(flowLayoutSrc && flowLayoutDts
       ? [
@@ -354,20 +333,6 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
             content:
               GENERATED_BANNER +
               flowLayoutDts.replace("../paseo-plugin/shared/contracts", "./contracts"),
-          },
-        ]
-      : []),
-    ...(envParsersSrc && envParsersDts
-      ? [
-          {
-            platformDir: "paseo-plugin",
-            rel: "paseo-plugin/shared/env-parsers.js",
-            content: GENERATED_BANNER + envParsersSrc,
-          },
-          {
-            platformDir: "paseo-plugin",
-            rel: "paseo-plugin/shared/env-parsers.d.ts",
-            content: GENERATED_BANNER + envParsersDts,
           },
         ]
       : []),
@@ -420,7 +385,6 @@ export function syncCore({ checkOnly = false, quiet = false } = {}) {
         ? [{ fileName: "flow-layout.js", globalName: "AWF_FLOW_LAYOUT", src: flowLayoutSrc }]
         : []),
       { fileName: "builder-core.js", globalName: "AWF_BUILDER_CORE", src: builderCoreSrc },
-      { fileName: "live-engine.js", globalName: "AWF_LIVE_ENGINE", src: liveEngineSrc },
     ];
     for (const spec of inlineSpecs) {
       const beginTag = `    // === BEGIN CORE: ${spec.fileName} ===`;

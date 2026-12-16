@@ -121,7 +121,7 @@ steps:
 
 ## 3. Pre-save validation checklist
 
-Before finishing, verify all of the following (and run `node scripts/validate-workflow.mjs <file> --strict` if inside the AgenticWorkflow repo):
+Before finishing, verify all of the following (and run `awf validate <file> --strict` if `awf` is installed):
 
 - [ ] `specVersion` (matching `spec/workflow.schema.json`) and `kind: AgenticWorkflow` are set.
 - [ ] Every step has a unique `id`, non-empty `instructions` (unless `uses`), and valid `transitions.on_pass` (`goto`, `parallel`, or conditional list).

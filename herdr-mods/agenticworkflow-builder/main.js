@@ -14,7 +14,7 @@ import {
   checking,
 } from "herdr";
 
-import { REPO_ROOT, NODE_BIN, SPEC_VERSION } from "./config.js";
+import { REPO_ROOT, AWF_BIN, SPEC_VERSION } from "./config.js";
 import {
   ALLOWED_EFFORTS,
   ALLOWED_MODEL_POLICIES,
@@ -371,7 +371,7 @@ export default class AgenticWorkflowBuilder extends View {
     const seq = (this.agentScanSeq = (this.agentScanSeq || 0) + 1);
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/detect-env.mjs`, "--agents-only", "--project", dir]);
+        const res = await exec(AWF_BIN, ["env", "--agents-only", "--project", dir]);
         if (seq !== this.agentScanSeq || res.code !== 0 || !res.stdout) return;
         const parsed = JSON.parse(res.stdout);
         const rtMap = parsed?.runtimes || {};
@@ -450,7 +450,7 @@ export default class AgenticWorkflowBuilder extends View {
 
   async scanFolderIntoState(folderPath) {
     try {
-      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "scan", folderPath]);
+      const res = await exec(AWF_BIN, ["yaml", "scan", folderPath]);
       if (res.code === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         return { folder: parsed.folder || folderPath, files: Array.isArray(parsed.files) ? parsed.files : [] };
@@ -461,7 +461,7 @@ export default class AgenticWorkflowBuilder extends View {
 
   async openWorkflowByPath(fp, cx, folderOverride = null) {
     if (!fp) return;
-    const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse", fp]);
+    const res = await exec(AWF_BIN, ["yaml", "parse", fp]);
     if (res.code !== 0 || !res.stdout) {
       notify({ title: "Open failed", body: res.stderr || "Could not parse YAML." });
       return;
@@ -776,7 +776,7 @@ export default class AgenticWorkflowBuilder extends View {
     if (checking() || !this.yamlEditor) return true;
     const rawText = this.yamlEditor.value();
     try {
-      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "parse-text", rawText]);
+      const res = await exec(AWF_BIN, ["yaml", "parse-text", "--", rawText]);
       if (res.code !== 0) {
         this.yamlError = (res.stderr || "Invalid YAML syntax.").trim();
         cx.notify();
@@ -834,7 +834,7 @@ export default class AgenticWorkflowBuilder extends View {
     }
     try {
       const yamlText = serializeYaml(doc);
-      const res = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "write", targetPath, yamlText]);
+      const res = await exec(AWF_BIN, ["yaml", "write", targetPath, `--text=${yamlText}`]);
       if (res.code !== 0) {
         notify({ title: "Save failed", body: res.stderr || "Could not write YAML file." });
         return;
@@ -2868,14 +2868,15 @@ export default class AgenticWorkflowBuilder extends View {
     const wfId = slugify(doc?.metadata?.id || "workflow").replace(/_/g, "-");
     const yamlText = serializeYaml(doc);
     const wfPath = `${targetDir}/.agenticWorkflows/${wfId}.yaml`;
-    const wr = await exec(NODE_BIN, [`${REPO_ROOT}/scripts/yaml-json.mjs`, "write", wfPath, yamlText]);
+    const wr = await exec(AWF_BIN, ["yaml", "write", wfPath, `--text=${yamlText}`]);
     if (wr.code !== 0) {
       notify({ title: "AgenticWorkflow", body: `Failed to write ${wfPath}: ${wr.stderr || wr.stdout}` });
       return;
     }
     const rt = runtimeId && runtimeId !== "portable" ? runtimeId : "claude-code";
-    const inst = await exec(NODE_BIN, [
-      `${REPO_ROOT}/scripts/install-workflow.mjs`,
+    const inst = await exec(AWF_BIN, [
+      "install",
+      "workflow",
       "--runtime", rt,
       "--workflow", wfPath,
       "--target", targetDir,
@@ -2886,7 +2887,7 @@ export default class AgenticWorkflowBuilder extends View {
       return;
     }
     if (["claude-code", "codex", "antigravity", "opencode", "hermes", "kiro"].includes(rt)) {
-      await exec(NODE_BIN, [`${REPO_ROOT}/scripts/install-skill.mjs`, "--provider", rt, "--target", targetDir]);
+      await exec(AWF_BIN, ["install", "skill", "--provider", rt, "--target", targetDir]);
     }
     notify({ title: "AgenticWorkflow", body: `Installed "${doc?.metadata?.name || wfId}" + per-step commands for ${rt} into ${targetDir}` });
     this.exportModalOpen = false;

@@ -115,3 +115,27 @@ export declare function buildFlowLayout(
   direction?: FlowDirection,
   options?: FlowLayoutOptions,
 ): FlowLayout;
+
+export declare const RUNNING_BORDER_ANIM: {
+  periodMs: number;
+  tickMs: number;
+  accent: string;
+  highlight: string;
+  primary: string;
+  blocked: string;
+};
+
+export declare const CANVAS_ZOOM_BOUNDS: {
+  min: number;
+  max: number;
+  step: number;
+  defaultZoom: number;
+};
+
+export declare function stepCardRunActionMeta(
+  status: string | null | undefined,
+): {
+  label: string;
+  kind: string;
+  clickable: boolean;
+};

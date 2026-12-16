@@ -1,6 +1,3 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   WorkflowDocSchema,
@@ -21,62 +18,63 @@ import {
   workflowStringifyRpc,
   workflowTriggerActionRpc,
   workflowTriggersRpc,
+  type FsEntrySchema,
+  type ResumableRun,
+  type RunSnapshot,
+  type ScheduleTriggerInfo,
+  type WebhookTriggerInfo,
+  type WorkflowDiagnostic,
   type WorkflowDoc,
+  type WorkflowSummary,
 } from "./shared/contracts";
+import { SPEC_VERSION } from "./shared/spec-meta";
 import {
-  WorkflowRunnerManager,
+  AwfBridgeManager,
+  buildProviderCatalogPayload,
   deriveWorkspaceKey,
-  listProviders,
   resolveWorkspaceCwd,
-  scanWorkspaceLists,
-} from "./server/runner";
-import {
-  generateInstallPlan,
-  mergeMarkedSection,
-  normalizeRuntimeId,
-  type InstallRuntimeProfile,
-} from "./shared/builder-core";
-import { RUNTIME_PROFILES } from "./shared/spec-meta";
-import {
-  discoverTriggers,
-  discoverWorkflows,
-  getDefaultSpecVersion,
-  loadResumableRun,
-  loadWorkflowFile,
-  parseYaml,
-  saveWorkflowAtomic,
-  stringifyYaml,
-  validateWorkflowDoc,
-} from "./server/yaml";
+} from "./server/bridge";
+import type { z } from "zod";
+
+type FsEntry = z.infer<typeof FsEntrySchema>;
 
 export default function contribute(server: PluginServerContext) {
-  const runner = new WorkflowRunnerManager();
-  runner.startCronScheduler(20_000);
-  runner.startWebhookServer();
+  const bridge = new AwfBridgeManager();
 
   server.handle(workflowListRpc, async (input, ctx) => {
     const cwd = await resolveWorkspaceCwd(ctx.paseo, input);
     const workspaceKey = deriveWorkspaceKey({ workspaceId: input.workspaceId, cwd });
-    runner.trackWorkspace(workspaceKey, cwd, input.workspaceId, ctx.paseo);
+    bridge.trackPaseo(workspaceKey, ctx.paseo);
 
-    const discovered = discoverWorkflows(cwd);
-    const resumable = loadResumableRun(cwd);
-
-    return {
-      cwd: discovered.cwd,
-      folder: discovered.folder,
-      files: discovered.files,
-      resumable,
-    };
+    return bridge.call<{
+      cwd: string;
+      folder: string;
+      files: WorkflowSummary[];
+      resumable?: ResumableRun | null;
+    }>("workflow.list", {
+      workspaceKey,
+      workspaceId: input.workspaceId,
+      cwd,
+    });
   });
 
   server.handle(workflowLoadRpc, async (input) => {
-    return loadWorkflowFile(input.filePath);
+    return bridge.call<{
+      filePath: string;
+      yaml: string;
+      doc: WorkflowDoc;
+      diagnostics: WorkflowDiagnostic[];
+    }>("workflow.load", { filePath: input.filePath });
   });
 
   server.handle(workflowSaveRpc, async (input, ctx) => {
     const cwd = await resolveWorkspaceCwd(ctx.paseo, { cwd: input.cwd });
-    return saveWorkflowAtomic({
+    return bridge.call<{
+      filePath: string;
+      yaml: string;
+      doc: WorkflowDoc;
+      diagnostics: WorkflowDiagnostic[];
+    }>("workflow.save", {
       filePath: input.filePath,
       cwd,
       doc: input.doc,
@@ -86,16 +84,21 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(workflowParseRpc, async (input) => {
     try {
-      const parsed = parseYaml(input.yaml);
-      const diagnostics = validateWorkflowDoc(parsed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const res = await bridge.call<{
+        doc: Record<string, unknown> | null;
+        error?: string;
+        diagnostics: WorkflowDiagnostic[];
+      }>("workflow.parse", { yaml: input.yaml });
+
+      if (!res?.doc || typeof res.doc !== "object" || Array.isArray(res.doc)) {
         return {
           doc: null,
-          error: "YAML root must be a mapping object.",
-          diagnostics,
+          error: res?.error || "YAML root must be a mapping object.",
+          diagnostics: res?.diagnostics || [],
         };
       }
-      const rec = parsed as Record<string, unknown>;
+
+      const rec = res.doc;
       const meta =
         rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
           ? (rec.metadata as Record<string, unknown>)
@@ -105,7 +108,7 @@ export default function contribute(server: PluginServerContext) {
         specVersion:
           typeof rec.specVersion === "string" && rec.specVersion.trim()
             ? rec.specVersion.trim()
-            : getDefaultSpecVersion(),
+            : SPEC_VERSION,
         kind:
           typeof rec.kind === "string" && rec.kind.trim()
             ? rec.kind.trim()
@@ -121,12 +124,12 @@ export default function contribute(server: PluginServerContext) {
         return {
           doc: null,
           error: checked.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
-          diagnostics,
+          diagnostics: res.diagnostics || [],
         };
       }
       return {
         doc: checked.data as WorkflowDoc,
-        diagnostics,
+        diagnostics: res.diagnostics || [],
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -139,7 +142,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(workflowStringifyRpc, async (input) => {
-    return { yaml: stringifyYaml(input.doc) };
+    return bridge.call<{ yaml: string }>("workflow.stringify", { doc: input.doc });
   });
 
   server.handle(workflowProvidersRpc, async (input, ctx) => {
@@ -150,9 +153,10 @@ export default function contribute(server: PluginServerContext) {
             cwd: input.cwd,
           })
         : undefined;
-    const providers = await listProviders(ctx.paseo, cwd);
-    const workspaceLists = scanWorkspaceLists(cwd);
-    return { providers, workspaceLists };
+    if (cwd) {
+      bridge.trackPaseo(deriveWorkspaceKey({ workspaceId: input?.workspaceId, cwd }), ctx.paseo);
+    }
+    return bridge.getProvidersAndLists(ctx.paseo, cwd);
   });
 
   server.handle(workflowRunRpc, async (input, ctx) => {
@@ -164,7 +168,7 @@ export default function contribute(server: PluginServerContext) {
       workspaceId: input.workspaceId,
       cwd,
     });
-    return runner.startRun({
+    return bridge.startRun({
       paseo: ctx.paseo,
       workspaceKey,
       workspaceId: input.workspaceId,
@@ -180,12 +184,16 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(workflowStopRpc, async (input) => {
-    return { ok: runner.stopRun(input.workspaceKey, input.runId) };
+    return bridge.call<{ ok: boolean }>("run.stop", {
+      workspaceKey: input.workspaceKey,
+      runId: input.runId,
+    });
   });
 
   server.handle(workflowResetRunRpc, async (input) => {
-    const snapshot = runner.resetRun(input.workspaceKey);
-    return { ok: true, snapshot };
+    return bridge.call<{ ok: boolean; snapshot: RunSnapshot | null }>("run.reset", {
+      workspaceKey: input.workspaceKey,
+    });
   });
 
   server.handle(workflowFsListRpc, async (input, ctx) => {
@@ -193,70 +201,42 @@ export default function contribute(server: PluginServerContext) {
       workspaceId: input.workspaceId,
       cwd: input.cwd,
     });
-    const home = os.homedir();
-    const rawPath = String(input.path || "").trim();
-    const expanded =
-      rawPath === "~"
-        ? home
-        : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
-          ? path.join(home, rawPath.slice(2))
-          : rawPath;
-    let targetDir = expanded ? path.resolve(expanded) : cwd;
-    try {
-      while (!fs.existsSync(targetDir)) {
-        const up = path.dirname(targetDir);
-        if (up === targetDir) break;
-        targetDir = up;
-      }
-      if (fs.existsSync(targetDir) && !fs.statSync(targetDir).isDirectory()) {
-        targetDir = path.dirname(targetDir);
-      }
-      const dirents = fs.readdirSync(targetDir, { withFileTypes: true });
-      const entries = dirents
-        .filter((d) => !d.name.startsWith(".") || d.name === ".agenticWorkflows")
-        .map((d) => ({
-          name: d.name,
-          path: path.join(targetDir, d.name),
-          type: d.isDirectory() ? ("dir" as const) : ("file" as const),
-        }))
-        .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
-      const parent = path.dirname(targetDir);
-      return {
-        path: targetDir,
-        parent: parent !== targetDir ? parent : null,
-        home,
-        cwd,
-        entries,
-      };
-    } catch (err) {
-      return {
-        path: targetDir,
-        parent: null,
-        home,
-        cwd,
-        entries: [],
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return bridge.call<{
+      path: string;
+      parent: string | null;
+      home: string;
+      cwd: string;
+      entries: FsEntry[];
+      error?: string;
+    }>("fs.list", {
+      cwd,
+      path: input.path,
+    });
   });
 
   server.handle(workflowMarkStepDoneRpc, async (input) => {
-    return { ok: runner.markStepDone(input.workspaceKey, input.stepId, input.outcome) };
+    return bridge.call<{ ok: boolean }>("run.mark_step_done", {
+      workspaceKey: input.workspaceKey,
+      stepId: input.stepId,
+      outcome: input.outcome,
+    });
   });
 
   server.handle(workflowHumanDecisionRpc, async (input) => {
-    return {
-      ok: runner.submitHumanDecision(
-        input.workspaceKey,
-        input.stepId,
-        input.decision,
-        input.comment,
-      ),
-    };
+    return bridge.call<{ ok: boolean }>("run.human_decision", {
+      workspaceKey: input.workspaceKey,
+      stepId: input.stepId,
+      decision: input.decision,
+      comment: input.comment,
+    });
   });
 
   server.handle(workflowRunStateRpc, async (input) => {
-    return { snapshot: runner.getSnapshot(input.workspaceKey) };
+    const cached = bridge.getSnapshot(input.workspaceKey);
+    if (cached) return { snapshot: cached };
+    return bridge.call<{ snapshot: RunSnapshot | null }>("run.state", {
+      workspaceKey: input.workspaceKey,
+    });
   });
 
   server.handle(workflowTriggersRpc, async (input, ctx) => {
@@ -266,13 +246,16 @@ export default function contribute(server: PluginServerContext) {
     });
     const workspaceKey =
       input.workspaceKey || deriveWorkspaceKey({ workspaceId: input.workspaceId, cwd });
-    runner.trackWorkspace(workspaceKey, cwd, input.workspaceId, ctx.paseo);
-    const discovered = discoverTriggers(cwd);
-    return {
-      ...discovered,
-      autoScheduleEnabled: runner.isAutoScheduleEnabled(workspaceKey, cwd),
-      webhookBaseUrl: runner.getWebhookBaseUrl(),
-    };
+    bridge.trackPaseo(workspaceKey, ctx.paseo);
+    return bridge.call<{
+      schedules: ScheduleTriggerInfo[];
+      webhooks: WebhookTriggerInfo[];
+      autoScheduleEnabled?: boolean;
+      webhookBaseUrl?: string | null;
+    }>("triggers.list", {
+      workspaceKey,
+      cwd,
+    });
   });
 
   server.handle(workflowTriggerActionRpc, async (input, ctx) => {
@@ -282,88 +265,74 @@ export default function contribute(server: PluginServerContext) {
     });
     const workspaceKey =
       input.workspaceKey || deriveWorkspaceKey({ workspaceId: input.workspaceId, cwd });
-    runner.trackWorkspace(workspaceKey, cwd, input.workspaceId, ctx.paseo);
+    bridge.trackPaseo(workspaceKey, ctx.paseo);
 
     if (input.action === "toggle-schedule") {
-      const autoScheduleEnabled = runner.toggleAutoSchedule(
+      return bridge.call<{
+        ok: boolean;
+        autoScheduleEnabled: boolean;
+        message?: string;
+      }>("triggers.toggle_schedule", {
         workspaceKey,
-        input.enabled,
         cwd,
-      );
-      return {
-        ok: true,
-        autoScheduleEnabled,
-        message: autoScheduleEnabled
-          ? "Auto-schedule enabled for this workspace."
-          : "Auto-schedule paused for this workspace.",
-      };
+        enabled: input.enabled,
+      });
     }
 
-    return runner.testTrigger({
-      paseo: ctx.paseo,
+    let providersCatalog: Record<string, unknown> | undefined;
+    if (input.mode === "live") {
+      const { providers } = await bridge.getProvidersAndLists(ctx.paseo, cwd);
+      providersCatalog = buildProviderCatalogPayload(providers);
+    }
+    return bridge.call<{
+      ok: boolean;
+      autoScheduleEnabled: boolean;
+      runId?: string;
+      message?: string;
+    }>("triggers.test", {
       workspaceKey,
       workspaceId: input.workspaceId,
-      cwd,
+      workspaceCwd: cwd,
       filePath: input.filePath,
       doc: input.doc,
       mode: input.mode,
       provider: input.provider,
+      providersCatalog,
     });
   });
 
   server.handle(workflowInstallRpc, async (input, ctx) => {
-    try {
-      const rawCwd = await resolveWorkspaceCwd(ctx.paseo, {
-        workspaceId: input.workspaceId,
-        cwd: input.cwd,
-      });
-      let targetDir = rawCwd;
-      const base = path.basename(targetDir);
-      if (base === ".agenticWorkflows" || base === "local-workflows") {
-        targetDir = path.dirname(targetDir);
-      }
-      const runtimeId = normalizeRuntimeId(input.runtimeId);
-      const profiles = RUNTIME_PROFILES as unknown as Record<string, InstallRuntimeProfile>;
-      const profile = profiles[runtimeId] || profiles["claude-code"];
-
-      const doc = input.doc;
-      const yamlText = (input.yaml && input.yaml.trim() ? input.yaml : stringifyYaml(doc)).trimEnd() + "\n";
-      const plan = generateInstallPlan(doc, yamlText, profile, { runtimes: profiles });
-
-      const filesWritten: string[] = [];
-      for (const file of plan.files) {
-        const dest = path.join(targetDir, file.path);
-        const content =
-          file.mode === "merge-section" && file.markerId
-            ? mergeMarkedSection(
-                fs.existsSync(dest) ? fs.readFileSync(dest, "utf8") : "",
-                file.markerId,
-                file.content,
-              )
-            : file.content;
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, content, "utf8");
-        filesWritten.push(file.path);
-      }
-
-      return { ok: true, runtimeId, targetDir, filesWritten };
-    } catch (err) {
-      return {
-        ok: false,
-        runtimeId: input.runtimeId || "claude-code",
-        targetDir: "",
-        filesWritten: [],
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    return bridge.call<{
+      ok: boolean;
+      runtimeId: string;
+      targetDir: string;
+      filesWritten: string[];
+      error?: string;
+    }>("workflow.install", {
+      cwd,
+      runtimeId: input.runtimeId,
+      doc: input.doc,
+      yaml: input.yaml,
+    });
   });
 
   // Non-async handler returning void keeps the subscription open until ctx.signal aborts.
   server.handle(workflowEventsSub, (input, ctx) => {
-    runner.subscribe(input.workspaceKey, (snapshot) => ctx.push(snapshot), ctx.signal);
+    bridge.trackPaseo(input.workspaceKey, ctx.paseo);
+    bridge.subscribe(
+      input.workspaceKey,
+      (snapshot) => {
+        void ctx.push(snapshot);
+      },
+      ctx.signal,
+    );
   });
 
   return async () => {
-    await runner.dispose();
+    await bridge.dispose();
   };
 }

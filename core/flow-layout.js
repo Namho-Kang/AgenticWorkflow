@@ -951,3 +951,37 @@ export function buildFlowLayout(doc, direction = "TD", options = {}) {
 
   return { totalWidth, totalHeight, nodes: stepNodes, primitives };
 }
+
+export const RUNNING_BORDER_ANIM = {
+  periodMs: 1800,
+  tickMs: 60,
+  accent: "#38bdf8",
+  highlight: "#f8fafc",
+  primary: "#3b82f6",
+  blocked: "#f59e0b",
+};
+
+export const CANVAS_ZOOM_BOUNDS = {
+  min: 0.5,
+  max: 1.6,
+  step: 0.15,
+  defaultZoom: 1.0,
+};
+
+/**
+ * Canonical step card action button label & state across Web, Herdr, and Paseo.
+ */
+export function stepCardRunActionMeta(status) {
+  switch (status) {
+    case "running":
+      return { label: "Running…", kind: "running", clickable: false };
+    case "blocked":
+      return { label: "⚠ Input · Waiting", kind: "blocked", clickable: false };
+    case "passed":
+      return { label: "✓ Passed · Re-run ▷", kind: "passed", clickable: true };
+    case "failed":
+      return { label: "✕ Failed · Retry ▷", kind: "failed", clickable: true };
+    default:
+      return { label: "Run step ▷", kind: "idle", clickable: true };
+  }
+}

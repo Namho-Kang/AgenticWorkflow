@@ -31,11 +31,39 @@ function Apply-Sparse([string]$RepoPath) {
   }
   git -C $RepoPath sparse-checkout init --no-cone
   switch ($Mode) {
-    "herdr"  { git -C $RepoPath sparse-checkout set "/core/" "/spec/" "/scripts/" "/herdr-mods/" "/skills/" }
-    "paseo"  { git -C $RepoPath sparse-checkout set "/paseo-plugin/" }
-    "web"    { git -C $RepoPath sparse-checkout set "/index.html" "/core/" "/spec/" "/scripts/" "/skills/" "/examples/" }
-    "skills" { git -C $RepoPath sparse-checkout set "/scripts/install-skill.mjs" "/skills/" }
+    "herdr"  { git -C $RepoPath sparse-checkout set "/core/" "/spec/" "/scripts/" "/herdr-mods/" "/rust/" "/examples/" "/skills/" }
+    "paseo"  { git -C $RepoPath sparse-checkout set "/paseo-plugin/" "/rust/" "/spec/" "/examples/" "/skills/" }
+    "web"    { git -C $RepoPath sparse-checkout set "/index.html" "/core/" "/spec/" "/scripts/" "/rust/" "/skills/" "/examples/" }
+    "skills" { git -C $RepoPath sparse-checkout set "/rust/" "/spec/" "/examples/" "/skills/" }
   }
+}
+
+function Ensure-Awf([string]$RepoPath) {
+  $localBinDir = Join-Path $env:USERPROFILE ".local\bin"
+  $localBin = Join-Path $localBinDir "awf.exe"
+  $releaseBin = Join-Path $RepoPath "rust\target\release\awf.exe"
+  $cmd = Get-Command awf -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  if (Test-Path $localBin) { return $localBin }
+  if (Test-Path $releaseBin) {
+    New-Item -ItemType Directory -Force -Path $localBinDir | Out-Null
+    Copy-Item $releaseBin $localBin -Force
+    return $localBin
+  }
+  $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+  if (-not $cargo) {
+    $fallbackCargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    if (Test-Path $fallbackCargo) { $cargo = @{ Source = $fallbackCargo } }
+  }
+  if (-not $cargo) {
+    throw "awf binary not found and Rust cargo is not installed (https://rustup.rs)."
+  }
+  Write-Host "Building awf release binary..."
+  & $cargo.Source build --release --manifest-path (Join-Path $RepoPath "rust\Cargo.toml")
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build awf binary." }
+  New-Item -ItemType Directory -Force -Path $localBinDir | Out-Null
+  Copy-Item $releaseBin $localBin -Force
+  return $localBin
 }
 
 Write-Host "`nAgenticWorkflow Installer (mode=$Mode)"
@@ -57,6 +85,7 @@ if (Test-Path (Join-Path $Dir ".git")) {
 
 switch ($Mode) {
   "paseo" {
+    $null = Ensure-Awf $Dir
     if (Get-Command paseo -ErrorAction SilentlyContinue) {
       paseo plugin reload agenticworkflow 2>$null
       if ($LASTEXITCODE -ne 0) {
@@ -67,12 +96,14 @@ switch ($Mode) {
     }
   }
   "skills" {
-    $argsList = @((Join-Path $Dir "scripts\install-skill.mjs"))
+    $awfBin = Ensure-Awf $Dir
+    $argsList = @("install", "skill")
     if ($Global -or (-not $Target)) { $argsList += "--global" }
     elseif ($Target) { $argsList += @("--target", $Target) }
-    node @argsList
+    & $awfBin @argsList
   }
   default {
+    $null = Ensure-Awf $Dir
     $argsList = @((Join-Path $Dir "scripts\setup.mjs"), "--only", $Mode)
     if ($Global) { $argsList += "--global" }
     elseif ($Target) { $argsList += @("--target", $Target) }

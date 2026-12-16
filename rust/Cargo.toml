@@ -1,0 +1,29 @@
+[package]
+name = "awf"
+version = "0.4.0"
+edition = "2021"
+description = "Unified Rust server, CLI/daemon runner, and DAG execution engine for AgenticWorkflow."
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.7", features = ["json", "query", "tokio", "http1"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "time", "sync", "signal", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

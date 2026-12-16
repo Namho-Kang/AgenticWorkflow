@@ -2,43 +2,63 @@ name: Validate AgenticWorkflow
 
 on:
   push:
-    branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "20"
 
-      - name: Validate JSON schemas and runtime profiles
-        run: |
-          node -e "JSON.parse(require('fs').readFileSync('spec/workflow.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/events.schema.json', 'utf8')); JSON.parse(require('fs').readFileSync('spec/runtime-profiles.json', 'utf8')); console.log('JSON valid');"
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Validate sample workflow (strict)
-        run: node scripts/validate-workflow.mjs examples/workflow.yaml --strict
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
-      - name: Verify Studio inline JS syntax
-        run: |
-          node -e "
-          const fs = require('fs');
-          const vm = require('vm');
-          const html = fs.readFileSync('index.html', 'utf8');
-          const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-          scripts.forEach((src, i) => new vm.Script(src, { filename: 'index.html#script-' + i }));
-          console.log('Studio inline scripts valid:', scripts.length);
-          "
+      - name: Run Rust unit & integration tests
+        run: cargo test --manifest-path rust/Cargo.toml
 
-      - name: Dry-run installer across all runtimes
+      - name: Build release awf binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Strict workflow validation (examples/workflow.yaml)
+        run: ./rust/target/release/awf validate examples/workflow.yaml --strict
+
+      - name: Dry-run workflow installer across all runtimes
         run: |
           for r in portable claude-code codex antigravity opencode hermes kiro openbot grokbot; do
-            node scripts/install-workflow.mjs --runtime "$r" --workflow examples/workflow.yaml --dry-run > /dev/null
+            echo "Checking runtime: $r"
+            ./rust/target/release/awf install workflow --runtime "$r" --workflow examples/workflow.yaml --dry-run > /dev/null
           done
-          echo "All 9 runtimes dry-run passed!"
+
+      - name: Verify core single source of truth is synced
+        run: node scripts/sync-core.mjs --check
+
+      - name: Run JS UI & schema test suite
+        run: node scripts/test-live-engine.mjs
+
+      - name: Verify index.html inline scripts parse cleanly
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const vm = require("node:vm");
+          const html = fs.readFileSync("index.html", "utf8");
+          const matches = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)];
+          let checked = 0;
+          for (const m of matches) {
+            if (!m[1].trim()) continue;
+            new vm.Script(m[1], { filename: "index.html" });
+            checked++;
+          }
+          if (checked === 0) throw new Error("No inline scripts found");
+          console.log(`Verified ${checked} inline script(s) in index.html`);
+          '

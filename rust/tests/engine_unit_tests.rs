@@ -1,0 +1,1194 @@
+use async_trait::async_trait;
+use awf::engine::checkpoint::{
+    build_rerun_seed_state, create_checkpoint_payload, normalize_checkpoint,
+    resolve_resume_start_step,
+};
+use awf::engine::cron::{format_minute_bucket, matches_cron};
+use awf::engine::edges::{
+    build_provider_invocation, check_step_artifacts, load_step_outputs_context,
+    merge_runtime_catalog, resolve_escalated_executor, resolve_inject_payload,
+    resolve_provider_runtime, resolve_subworkflow_candidates, select_fail_edge, select_pass_edge,
+};
+use awf::engine::expr::{
+    build_effective_ctx, evaluate_condition, get_step_executor_provider, glob_to_regex, join_path,
+    parse_git_log_commits, resolve_artifact_path, resolve_step_provider_id, strip_ansi,
+    substitute_vars, ProviderCandidate, DEFAULT_SHELL_GATE_TIMEOUT_MS, DEFAULT_STEP_TIMEOUT_SEC,
+};
+use awf::engine::foreach::{parse_for_each_items, run_with_concurrency_and_deps, ItemRunOutput};
+use awf::engine::graph::{
+    collect_downstream_steps, execute_workflow_graph, GraphHooks, GraphStepOutcome,
+};
+use awf::engine::prompt::{
+    build_judge_prompt, build_step_prompt, parse_judge_verdict, InjectedFileEntry, RetryContext,
+};
+use awf::env_detect::{
+    clean_workspace_var_name, parse_agent_file_meta, parse_frontmatter,
+    parse_kiro_list_models_output, parse_workspace_list_file, scan_all_runtime_agents,
+    scan_workspace_lists, WorkspaceListAcc,
+};
+use awf::installer::{
+    compile_openui_library_spec, compile_workflow_to_a2ui_envelopes,
+    compile_workflow_to_openui_lang, generate_install_plan, merge_marked_section,
+};
+use awf::spec::{load_runtime_registry, spec_meta};
+use awf::yaml_doc::{parse_yaml_to_json, stringify_yaml, validate_workflow_doc};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn load_example_workflow() -> Value {
+    let raw = std::fs::read_to_string(repo_root().join("examples/workflow.yaml")).unwrap();
+    parse_yaml_to_json(&raw).unwrap()
+}
+
+fn empty_read(_: &str) -> Option<String> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Expression, Paths, Prompts & Condition Evaluator
+// ---------------------------------------------------------------------------
+
+#[test]
+fn substitute_vars_and_nested_expressions() {
+    let mut vars = Map::new();
+    vars.insert("ticket_id".into(), json!("42"));
+    vars.insert("branch".into(), json!("feat/x"));
+    vars.insert("extra".into(), json!("world"));
+    let extra_ctx = json!({
+        "workspace": { "artifactRoot": ".wf/artifacts/${{ run.id }}" },
+        "run": { "id": "run-2026" },
+        "trigger": { "payload": { "requirement": "Add OAuth2 login", "repo": "acme/app" } },
+        "outputs": { "review_doc": { "status": "FAIL" } },
+        "forEach": { "item": { "id": "UC-2" } },
+        "steps": { "design": { "outputs": { "design_meta": { "code_impact": "minor" } } } }
+    });
+
+    assert_eq!(
+        substitute_vars(
+            "docs/Design_{ticket_id}.md -> ${{ outputs.review_doc.status }}",
+            &vars,
+            Some(&extra_ctx),
+        ),
+        "docs/Design_42.md -> FAIL"
+    );
+    assert_eq!(
+        substitute_vars(
+            "Item ${{ forEach.item.id }} on {branch}",
+            &vars,
+            Some(&extra_ctx),
+        ),
+        "Item UC-2 on feat/x"
+    );
+    assert_eq!(
+        substitute_vars(
+            "Nested ${{ workspace.artifactRoot }}/design.md",
+            &vars,
+            Some(&extra_ctx),
+        ),
+        "Nested .wf/artifacts/run-2026/design.md"
+    );
+    assert_eq!(
+        substitute_vars("{unknown_var} and ${{ missing.expr }}", &vars, Some(&extra_ctx)),
+        "{unknown_var} and ${{ missing.expr }}"
+    );
+    assert_eq!(
+        substitute_vars("Impact=${{ steps.design.outputs.design_meta.code_impact }}", &vars, Some(&extra_ctx)),
+        "Impact=minor"
+    );
+}
+
+#[test]
+fn join_path_handles_posix_overrides_and_dotdot() {
+    assert_eq!(join_path("/repo", "design.md"), "/repo/design.md");
+    assert_eq!(join_path("/repo/", "./docs/design.md"), "/repo/docs/design.md");
+    assert_eq!(join_path("/repo/sub", "../design.md"), "/repo/design.md");
+    assert_eq!(join_path("/repo", "/abs/path.md"), "/abs/path.md");
+    assert_eq!(join_path(".", "./a/b.md"), "a/b.md");
+    assert_eq!(join_path("/repo/", ""), "/repo");
+    assert_eq!(join_path("/", "a"), "/a");
+    assert_eq!(join_path("/", ""), "/");
+}
+
+#[test]
+fn resolve_artifact_path_supports_all_forms() {
+    let mut vars = Map::new();
+    vars.insert("ticket_id".into(), json!("77"));
+    vars.insert("run_id".into(), json!("r1"));
+
+    assert_eq!(
+        resolve_artifact_path(&json!("notes/{ticket_id}.md"), "/repo", &vars, None),
+        "/repo/notes/77.md"
+    );
+    assert_eq!(
+        resolve_artifact_path(&json!({ "dir": "docs", "name": "Design_{ticket_id}.md" }), "/repo", &vars, None),
+        "/repo/docs/Design_77.md"
+    );
+    assert_eq!(
+        resolve_artifact_path(&json!({ "name": "summary_{ticket_id}.md" }), "/repo", &vars, None),
+        "/repo/summary_77.md"
+    );
+    assert_eq!(
+        resolve_artifact_path(&json!({ "path": "custom/out.json" }), "/repo", &vars, None),
+        "/repo/custom/out.json"
+    );
+    assert_eq!(
+        resolve_artifact_path(&json!({ "dir": "sub", "path": "ignored_name", "name": "Fallback.md" }), "/repo", &vars, None),
+        "/repo/ignored_name"
+    );
+    let item_ctx = json!({ "forEach": { "item": { "id": "UC-9" } } });
+    assert_eq!(
+        resolve_artifact_path(&json!({ "dir": "docs/${{ forEach.item.id }}", "name": "Test.md" }), "/repo", &vars, Some(&item_ctx)),
+        "/repo/docs/UC-9/Test.md"
+    );
+}
+
+#[test]
+fn build_step_prompt_renders_all_sections_and_omits_retry_instruction_when_fresh() {
+    let doc = json!({
+        "metadata": { "id": "feat", "name": "Feature Delivery" },
+        "workspace": { "base_dir": "/work", "custom_instructions": "Follow strict TypeScript rules for T-{ticket_id}." }
+    });
+    let step = json!({
+        "id": "implement",
+        "name": "Implement Feature",
+        "instructions": "Implement ticket T-{ticket_id} cleanly.",
+        "custom_instructions": "Follow strict TypeScript rules for T-{ticket_id}.",
+        "retry_instruction": "Focus strictly on fixing the failing tests for T-{ticket_id}.",
+        "inputs": [
+            { "name": "Spec_{ticket_id}.md", "dir": "docs", "required": true },
+            { "name": "hints.md", "required": false }
+        ],
+        "outputs": [
+            { "name": "Plan_{ticket_id}.md", "dir": "docs", "mode": "update" },
+            { "path": ".wf/artifacts/${{ run.id }}/changes.patch" }
+        ],
+        "verification": [
+            { "id": "unit", "type": "deterministic", "command": "npm test -- T-{ticket_id}", "expectExitCode": 0 },
+            { "id": "lint", "type": "deterministic", "command": "npm run lint-check", "expectExitCode": 2 },
+            { "id": "review", "type": "judge", "rule": "outputs.review.status == 'PASS'", "rubric": "Zero regressions" }
+        ]
+    });
+    let mut vars = Map::new();
+    vars.insert("ticket_id".into(), json!("12"));
+    let extra_ctx = json!({ "run": { "id": "r5" } });
+    let fe_item = json!({ "index": 1, "total": 3, "label": "UC-2: Billing", "raw": "Handle Stripe webhook" });
+    let retry = RetryContext {
+        attempt: Some(2),
+        max: Some(3),
+        from_step: Some("review".into()),
+        reason: Some("Missing edge-case test".into()),
+        human_comment: Some("Add null check on payload".into()),
+        inject: None,
+        injected_files: vec![InjectedFileEntry {
+            slot: "review_doc.md".into(),
+            path: Some("/work/.wf/artifacts/r5/review.md".into()),
+            snippet: "status: FAIL".into(),
+        }],
+        escalated_executor: None,
+    };
+
+    let prompt = build_step_prompt(
+        &step,
+        Some(&doc),
+        &vars,
+        "/work",
+        Some(&retry),
+        &retry.injected_files,
+        Some(&extra_ctx),
+        Some(&fe_item),
+    );
+
+    assert!(prompt.contains("[AgenticWorkflow: Feature Delivery | Step: Implement Feature (implement)]"), "{prompt}");
+    assert!(prompt.contains("[Item 2/3: UC-2: Billing]"), "{prompt}");
+    assert!(prompt.contains("Handle Stripe webhook"), "{prompt}");
+    assert!(prompt.contains("Retry Attempt 2/3 (triggered from review)"), "{prompt}");
+    assert!(prompt.contains("Failure detail: Missing edge-case test"), "{prompt}");
+    assert!(prompt.contains("Reviewer comment: Add null check on payload"), "{prompt}");
+    assert!(prompt.contains("review_doc.md (/work/.wf/artifacts/r5/review.md)"), "{prompt}");
+    assert!(prompt.contains("status: FAIL"), "{prompt}");
+    assert!(prompt.contains("Implement ticket T-12 cleanly."), "{prompt}");
+    assert!(prompt.contains("Follow strict TypeScript rules for T-12."), "{prompt}");
+    assert!(prompt.contains("/work/docs/Spec_12.md (required)"), "{prompt}");
+    assert!(prompt.contains("/work/hints.md (optional"), "{prompt}");
+    assert!(prompt.contains("/work/docs/Plan_12.md (mode: update"), "{prompt}");
+    assert!(prompt.contains("/work/.wf/artifacts/r5/changes.patch"), "{prompt}");
+    assert!(prompt.contains("npm test -- T-12 (expectExitCode: 0)"), "{prompt}");
+    assert!(prompt.contains("npm run lint-check (expectExitCode: 2)"), "{prompt}");
+    assert!(prompt.contains("rule: outputs.review.status == 'PASS'"), "{prompt}");
+    assert!(prompt.contains("rubric: Zero regressions"), "{prompt}");
+    assert!(prompt.contains("Retry Instruction:\nFocus strictly on fixing the failing tests for T-12."), "{prompt}");
+
+    let fresh_prompt = build_step_prompt(&step, Some(&doc), &vars, "/work", None, &[], Some(&extra_ctx), None);
+    assert!(!fresh_prompt.contains("Focus strictly on fixing"));
+}
+
+#[test]
+fn evaluate_condition_handles_precedence_and_text_fields() {
+    let ctx = json!({
+        "outputs": {
+            "design_meta": { "code_impact": "none", "confidence": 92 },
+            "review_doc": { "status": "FAIL", "failure_type": "impl_bug" }
+        },
+        "verification": {
+            "deterministic_0": { "exitCode": 1 }
+        },
+        "steps": {
+            "design": { "outputs": { "design_meta": { "code_impact": "minor" } } }
+        }
+    });
+
+    assert_eq!(evaluate_condition("outputs.design_meta.code_impact == 'none'", &ctx), Some(true));
+    assert_eq!(evaluate_condition("outputs.design_meta.confidence >= 90 && verification.deterministic_0.exitCode == 1", &ctx), Some(true));
+    assert_eq!(evaluate_condition("outputs.review_doc.status == 'PASS' || (outputs.review_doc.status == 'FAIL' && outputs.review_doc.failure_type == 'impl_bug')", &ctx), Some(true));
+    assert_eq!(evaluate_condition("!(outputs.review_doc.status == 'PASS')", &ctx), Some(true));
+    assert_eq!(evaluate_condition("steps.design.outputs.design_meta.code_impact == 'minor'", &ctx), Some(true));
+    assert_eq!(evaluate_condition("", &ctx), Some(false));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Outputs, Artifacts, Edges, Escalation & Inject Payload
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_step_outputs_and_check_artifacts_with_wildcards() {
+    let step = json!({
+        "id": "analyze",
+        "inputs": [
+            { "name": "req.md", "required": true },
+            { "name": "opt.md", "required": false }
+        ],
+        "outputs": [
+            { "name": "review_doc.md", "required": true },
+            { "name": "meta.json", "required": true },
+            { "name": "Feature_Ticket_*.md", "dir": "docs", "required": true },
+            { "name": "missing_report.json", "required": true }
+        ]
+    });
+    let vars = Map::new();
+    let files: HashMap<&str, &str> = HashMap::from([
+        ("/repo/req.md", "# Req"),
+        ("/repo/review_doc.md", "# Review\nstatus: PASS\nClean architecture\n"),
+        ("/repo/meta.json", r#"{"score": 95, "ok": true}"#),
+        ("/repo/docs/Feature_Ticket_99.md", "# Ticket 99\nstatus: READY\n"),
+    ]);
+    let read_fn = |p: &str| files.get(p).map(|s| s.to_string());
+    let list_fn = |dir: &str, pat: &str| -> Vec<String> {
+        let rx = glob_to_regex(pat);
+        files
+            .keys()
+            .filter(|p| {
+                let d = p.rsplit_once('/').map(|x| x.0).unwrap_or(".");
+                let b = p.rsplit_once('/').map(|x| x.1).unwrap_or(p);
+                d == dir && rx.is_match(b)
+            })
+            .map(|p| (*p).to_string())
+            .collect()
+    };
+
+    let art = check_step_artifacts(&step, "/repo", &vars, &read_fn, Some(&list_fn), None);
+    assert!(art.missing_inputs.is_empty());
+    assert_eq!(art.present_inputs.len(), 1);
+    assert_eq!(art.present_outputs.len(), 3);
+    assert_eq!(art.missing_outputs.len(), 1);
+    assert_eq!(art.missing_outputs[0].name, "missing_report.json");
+
+    let out_ctx = load_step_outputs_context(&step, "/repo", &vars, &read_fn, Some(&list_fn), None);
+    assert_eq!(out_ctx.by_stem.get("review_doc").and_then(|v| v.get("status")).and_then(|v| v.as_str()), Some("PASS"));
+    assert_eq!(out_ctx.by_stem.get("meta").and_then(|v| v.get("score")).and_then(|v| v.as_i64()), Some(95));
+    assert_eq!(out_ctx.by_stem.get("Feature_Ticket_*").and_then(|v| v.get("status")).and_then(|v| v.as_str()), Some("READY"));
+    assert_eq!(out_ctx.missing_required.len(), 1);
+    assert_eq!(out_ctx.missing_required[0].name, "missing_report.json");
+}
+
+#[test]
+fn select_pass_and_fail_edges_on_example_workflow() {
+    let doc = load_example_workflow();
+    let steps = doc["steps"].as_array().unwrap();
+    let design = steps.iter().find(|s| s["id"] == "design").unwrap();
+    let review = steps.iter().find(|s| s["id"] == "review").unwrap();
+    let tester = steps.iter().find(|s| s["id"] == "tester").unwrap();
+
+    let ctx_none = json!({ "outputs": { "design_meta": { "code_impact": "none" } } });
+    let pass_none = select_pass_edge(design, &ctx_none);
+    assert_eq!(pass_none.edge.as_ref().and_then(|e| e["goto"].as_str()), Some("tester"));
+    assert_eq!(pass_none.matched_by, "when");
+
+    let ctx_req = json!({ "outputs": { "design_meta": { "code_impact": "major" } } });
+    let pass_req = select_pass_edge(design, &ctx_req);
+    assert_eq!(pass_req.edge.as_ref().and_then(|e| e["goto"].as_str()), Some("implement"));
+    assert_eq!(pass_req.matched_by, "default");
+
+    let review_fail = select_fail_edge(review, &json!({}));
+    assert_eq!(review_fail.edge.as_ref().and_then(|e| e["goto"].as_str()), Some("implement"));
+    assert_eq!(review_fail.matched_by, "unconditional");
+
+    let impl_bug = select_fail_edge(tester, &json!({ "outputs": { "test_report": { "root_cause": "implementation_bug" } } }));
+    assert_eq!(impl_bug.edge.as_ref().and_then(|e| e["goto"].as_str()), Some("implement"));
+    assert_eq!(impl_bug.edge.as_ref().and_then(|e| e["id"].as_str()), Some("test_impl_bug_loop"));
+    assert_eq!(impl_bug.matched_by, "when");
+
+    let design_flaw = select_fail_edge(tester, &json!({ "outputs": { "test_report": { "root_cause": "design_flaw" } } }));
+    assert_eq!(design_flaw.edge.as_ref().and_then(|e| e["goto"].as_str()), Some("design"));
+    assert_eq!(design_flaw.edge.as_ref().and_then(|e| e["id"].as_str()), Some("test_design_flaw_loop"));
+
+    let unknown = select_fail_edge(tester, &json!({ "outputs": { "test_report": { "root_cause": "other" } } }));
+    assert!(unknown.edge.is_none());
+    assert_eq!(unknown.matched_by, "none");
+
+    let fork_step = json!({
+        "id": "plan",
+        "transitions": { "on_pass": [{ "parallel": ["backend", "frontend"], "default": true }] }
+    });
+    let fork_res = select_pass_edge(&fork_step, &json!({}));
+    assert_eq!(fork_res.matched_by, "default");
+    assert_eq!(fork_res.edge.unwrap()["parallel"], json!(["backend", "frontend"]));
+}
+
+#[test]
+fn resolve_escalated_executor_bumps_clamps_and_does_not_mutate() {
+    let step = json!({
+        "id": "impl",
+        "executor": { "model": "claude-sonnet", "effort": "medium" }
+    });
+    let bumped = resolve_escalated_executor(
+        &step,
+        &json!({ "escalate": { "effort": "+1" } }),
+        Some(&json!({ "efforts": ["low", "medium", "high", "xhigh"] })),
+    );
+    assert_eq!(bumped["effort"], "high");
+    assert_eq!(bumped["model"], "claude-sonnet");
+    assert_eq!(step["executor"]["effort"], "medium");
+
+    let bumped_default = resolve_escalated_executor(
+        &step,
+        &json!({ "escalate": { "effort": "+1", "model": "claude-opus" } }),
+        Some(&json!({ "efforts": ["low", "medium", "high", "xhigh"] })),
+    );
+    assert_eq!(bumped_default["model"], "claude-opus");
+
+    let high_step = json!({ "executor": { "effort": "max" } });
+    let clamped = resolve_escalated_executor(
+        &high_step,
+        &json!({ "escalate": { "effort": "+1" } }),
+        None,
+    );
+    assert_eq!(clamped["effort"], "max");
+
+    let explicit = resolve_escalated_executor(
+        &step,
+        &json!({ "escalate": { "effort": "ultracode", "model": "opus", "provider": "claude-code" } }),
+        None,
+    );
+    assert_eq!(explicit["effort"], "ultracode");
+    assert_eq!(explicit["model"], "opus");
+    assert_eq!(explicit["provider"], "claude-code");
+}
+
+#[test]
+fn resolve_inject_payload_reads_outputs_stderr_and_human_comment() {
+    let fail_edge = json!({
+        "inject": {
+            "review_doc.md": "outputs.review_doc",
+            "build_error.log": "verification.deterministic_0.stderr",
+            "human_feedback.md": "verification.human.input.comment"
+        }
+    });
+    let step = json!({
+        "id": "review",
+        "outputs": [{ "name": "review_doc.md", "path": ".wf/artifacts/${{ run.id }}/review.md" }]
+    });
+    let read_fn = |p: &str| -> Option<String> {
+        if p == "/repo/.wf/artifacts/r1/review.md" {
+            Some("SQL injection risk on line 14.".into())
+        } else {
+            None
+        }
+    };
+    let mut ver_res = Map::new();
+    ver_res.insert("deterministic_0".into(), json!({ "stderr": "Error: Cannot find module './auth'" }));
+    let (lines, files) = resolve_inject_payload(
+        &fail_edge,
+        Some(&step),
+        "/repo",
+        &Map::new(),
+        &read_fn,
+        &ver_res,
+        "Please decouple auth from billing.",
+        Some(&json!({ "run": { "id": "r1" } })),
+    );
+    assert_eq!(files.len(), 3);
+    assert_eq!(lines.len(), 3);
+    let rev = files.iter().find(|f| f.slot == "review_doc.md").unwrap();
+    assert_eq!(rev.path.as_deref(), Some("/repo/.wf/artifacts/r1/review.md"));
+    assert!(rev.snippet.contains("SQL injection risk"));
+    let build = files.iter().find(|f| f.slot == "build_error.log").unwrap();
+    assert!(build.path.is_none());
+    assert!(build.snippet.contains("Cannot find module"));
+    let hum = files.iter().find(|f| f.slot == "human_feedback.md").unwrap();
+    assert_eq!(hum.snippet, "Please decouple auth from billing.");
+}
+
+// ---------------------------------------------------------------------------
+// 3. for_each, Concurrency + Deps, Judge Verdict, Cron, Downstream Reset
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_for_each_items_json_markdown_and_git_commits() {
+    let md = "\
+### UC-1: Auth Login
+Details 1
+Depends on: none
+
+### UC-2: Billing
+Details 2
+Depends on: UC-1
+
+### UC-3: Dashboard
+Details 3
+Depends on: UC-1, UC-2
+";
+    let step_md = json!({
+        "execution": { "mode": "for_each", "items": "specs.md", "dependency_field": "depends_on" }
+    });
+    let md_items = parse_for_each_items::<_, fn(&str, &str) -> Vec<String>, fn(Option<&str>) -> Vec<_>>(
+        &step_md,
+        None,
+        "/repo",
+        &Map::new(),
+        &|p| if p == "/repo/specs.md" { Some(md.into()) } else { None },
+        None,
+        None,
+        None,
+    );
+    assert_eq!(md_items.len(), 3);
+    assert_eq!(md_items[0].id, "UC-1");
+    assert!(md_items[0].depends_on.is_empty());
+    assert_eq!(md_items[1].id, "UC-2");
+    assert_eq!(md_items[1].depends_on, vec!["UC-1"]);
+    assert_eq!(md_items[2].id, "UC-3");
+    assert_eq!(md_items[2].depends_on, vec!["UC-1", "UC-2"]);
+
+    let json_obj = r#"{ "use_cases": [ { "id": "A", "depends_on": [] }, { "id": "B", "depends_on": ["A"] }, { "id": "C", "depends_on": "A, B" } ] }"#;
+    let step_json = json!({
+        "execution": { "mode": "for_each", "items": "cases.json", "dependency_field": "depends_on" }
+    });
+    let json_items = parse_for_each_items::<_, fn(&str, &str) -> Vec<String>, fn(Option<&str>) -> Vec<_>>(
+        &step_json,
+        None,
+        "/repo",
+        &Map::new(),
+        &|p| if p == "/repo/cases.json" { Some(json_obj.into()) } else { None },
+        None,
+        None,
+        None,
+    );
+    assert_eq!(json_items.len(), 3);
+    assert_eq!(json_items[2].depends_on, vec!["A", "B"]);
+
+    // steps.<id>.commits expression support
+    let step_commits = json!({
+        "execution": { "mode": "for_each", "items": "steps.detect.commits" }
+    });
+    let git_out = "aaaa1111\tfeat: first commit\nbbbb2222\tfix: second commit\n";
+    let parsed_commits = parse_git_log_commits(git_out);
+    assert_eq!(parsed_commits.len(), 2);
+    let extra = json!({
+        "steps": {
+            "detect": {
+                "commits": parsed_commits
+            }
+        }
+    });
+    let commit_items = parse_for_each_items::<_, fn(&str, &str) -> Vec<String>, fn(Option<&str>) -> Vec<_>>(
+        &step_commits,
+        None,
+        "/repo",
+        &Map::new(),
+        &empty_read,
+        None,
+        None,
+        Some(&extra),
+    );
+    assert_eq!(commit_items.len(), 2);
+    assert_eq!(commit_items[0].id, "aaaa111");
+}
+
+#[tokio::test]
+async fn run_with_concurrency_and_deps_enforces_order_and_failure_propagation() {
+    let items = vec![
+        awf::engine::foreach::ForEachItem {
+            id: "A".into(),
+            label: "A".into(),
+            raw: json!("A"),
+            depends_on: vec![],
+        },
+        awf::engine::foreach::ForEachItem {
+            id: "B".into(),
+            label: "B".into(),
+            raw: json!("B"),
+            depends_on: vec!["A".into()],
+        },
+        awf::engine::foreach::ForEachItem {
+            id: "C".into(),
+            label: "C".into(),
+            raw: json!("C"),
+            depends_on: vec!["A".into()],
+        },
+        awf::engine::foreach::ForEachItem {
+            id: "D".into(),
+            label: "D".into(),
+            raw: json!("D"),
+            depends_on: vec!["B".into(), "C".into()],
+        },
+    ];
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let res = run_with_concurrency_and_deps(
+        items,
+        2,
+        Arc::new(AtomicBool::new(false)),
+        |item, _, _| {
+            let order = Arc::clone(&order);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            Box::pin(async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                order.lock().unwrap().push(item.id.clone());
+                active.fetch_sub(1, Ordering::SeqCst);
+                ItemRunOutput { ok: item.id != "B", value: json!(null) }
+            })
+        },
+    )
+    .await;
+
+    assert!(!res.all_passed);
+    assert!(max_active.load(Ordering::SeqCst) <= 2);
+    let ran = order.lock().unwrap().clone();
+    assert_eq!(ran[0], "A");
+    assert!(!ran.contains(&"D".to_string()), "D must be skipped when B fails");
+    let d_res = res.results.iter().find(|r| r.id == "D").unwrap();
+    assert!(d_res.skipped);
+    assert!(!d_res.ok);
+}
+
+#[test]
+fn judge_prompt_and_verdict_parser_strip_ansi_and_ignore_echoed_templates() {
+    let prompt = build_judge_prompt(
+        &json!({ "id": "judge", "rubric": "Zero bugs", "rule": "outputs.review.status == 'PASS'" }),
+        &json!({ "id": "review", "name": "Review" }),
+        "/repo",
+        &Map::new(),
+        "Raw output",
+    );
+    assert!(prompt.contains("Zero bugs"));
+
+    let echoed = "\x1b[32mOutput either:\nVERDICT: PASS - ... (or VERDICT: FAIL)\n\nACTUAL RESULT:\nVERDICT: FAIL - Missing auth check\nREASON: Line 42 unguarded\x1b[0m";
+    let v = parse_judge_verdict(echoed);
+    assert_eq!(v.verdict, "FAIL");
+    assert!(!v.passed);
+    assert_eq!(strip_ansi("hi\x1b[31m!\x1b[0m"), "hi!");
+
+    let pass_v = parse_judge_verdict("**VERDICT**: **PASS** - All clean");
+    assert_eq!(pass_v.verdict, "PASS");
+    assert!(pass_v.passed);
+}
+
+#[test]
+fn cron_matches_vixie_and_timezone() {
+    let dt: DateTime<Utc> = "2026-06-15T00:30:00Z".parse().unwrap(); // 09:30 Asia/Seoul on Mon (dow=1)
+    assert!(matches_cron("30 9 * * 1", dt, Some("Asia/Seoul")));
+    assert!(!matches_cron("30 9 * * 2", dt, Some("Asia/Seoul")));
+    assert!(matches_cron("*/15 0 * * *", dt, Some("UTC")));
+    assert!(matches_cron("30 0 * * 7,1", dt, Some("UTC")));
+    assert_eq!(
+        format_minute_bucket(dt, Some("Asia/Seoul")).as_deref(),
+        Some("2026-06-15 09:30")
+    );
+}
+
+#[test]
+fn collect_downstream_steps_respects_on_pass_only() {
+    let steps = vec![
+        json!({ "id": "plan", "transitions": { "on_pass": [{ "parallel": ["cr", "tr"] }] } }),
+        json!({ "id": "cr", "transitions": { "on_pass": { "goto": "test" }, "on_fail": { "goto": "plan" } } }),
+        json!({ "id": "tr", "transitions": { "on_pass": { "goto": "test" } } }),
+        json!({ "id": "test", "transitions": { "on_pass": { "goto": "END" }, "on_fail": { "goto": "plan" } } }),
+    ];
+    let ds = collect_downstream_steps(&steps, "cr");
+    assert!(ds.contains("cr"));
+    assert!(ds.contains("test"));
+    assert!(!ds.contains("plan"));
+    assert!(!ds.contains("tr"));
+}
+
+// ---------------------------------------------------------------------------
+// 4. All 10 DAG Topologies + Resume + onExhausted + bounds
+// ---------------------------------------------------------------------------
+
+type OutcomeFn = Box<dyn Fn(&Value, usize, Option<&RetryContext>) -> GraphStepOutcome + Send + Sync>;
+
+struct MockHooks {
+    order: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<HashMap<String, usize>>>,
+    delays_ms: HashMap<String, u64>,
+    completed_resume: HashSet<String>,
+    outcome_fn: OutcomeFn,
+}
+
+impl MockHooks {
+    fn new(f: impl Fn(&Value, usize, Option<&RetryContext>) -> GraphStepOutcome + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            order: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            delays_ms: HashMap::new(),
+            completed_resume: HashSet::new(),
+            outcome_fn: Box::new(f),
+        })
+    }
+
+    fn with_delays(
+        delays_ms: HashMap<String, u64>,
+        f: impl Fn(&Value, usize, Option<&RetryContext>) -> GraphStepOutcome + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            order: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            delays_ms,
+            completed_resume: HashSet::new(),
+            outcome_fn: Box::new(f),
+        })
+    }
+}
+
+#[async_trait]
+impl GraphHooks for MockHooks {
+    async fn run_step(&self, step: Value, retry_context: Option<RetryContext>) -> GraphStepOutcome {
+        let sid = step["id"].as_str().unwrap_or("").to_string();
+        if let Some(&ms) = self.delays_ms.get(&sid) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        let n = {
+            let mut map = self.calls.lock().unwrap();
+            let v = map.get(&sid).copied().unwrap_or(0) + 1;
+            map.insert(sid.clone(), v);
+            v
+        };
+        self.order.lock().unwrap().push(sid.clone());
+        (self.outcome_fn)(&step, n, retry_context.as_ref())
+    }
+
+    async fn on_resume_skip(&self, step: &Value) -> Option<Value> {
+        let sid = step["id"].as_str()?;
+        if self.completed_resume.contains(sid) {
+            select_pass_edge(step, &json!({})).edge
+        } else {
+            None
+        }
+    }
+}
+
+fn pass_outcome(eval_ctx: Value) -> GraphStepOutcome {
+    GraphStepOutcome {
+        outcome: "passed".into(),
+        eval_ctx,
+        ..Default::default()
+    }
+}
+
+fn fail_outcome(reason: &str, eval_ctx: Value) -> GraphStepOutcome {
+    GraphStepOutcome {
+        outcome: "failed".into(),
+        reason: reason.into(),
+        eval_ctx,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn dag_topology_1_linear_chain() {
+    let doc = json!({
+        "steps": [
+            { "id": "A", "trigger": { "type": "manual" }, "transitions": { "on_pass": { "goto": "B" } } },
+            { "id": "B", "trigger": { "type": "after_step", "from": "A" }, "transitions": { "on_pass": { "goto": "C" } } },
+            { "id": "C", "trigger": { "type": "after_step", "from": "B" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let hooks = MockHooks::new(|_, _, _| pass_outcome(json!({})));
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    assert_eq!(res.terminal, "END");
+    assert_eq!(*hooks.order.lock().unwrap(), vec!["A", "B", "C"]);
+}
+
+#[tokio::test]
+async fn dag_topology_2_conditional_bypass() {
+    let doc = load_example_workflow();
+    let hooks = MockHooks::new(|step, _, _| {
+        let sid = step["id"].as_str().unwrap();
+        if sid == "design" {
+            pass_outcome(json!({ "outputs": { "design_meta": { "code_impact": "none" } } }))
+        } else {
+            pass_outcome(json!({}))
+        }
+    });
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    let ran = hooks.order.lock().unwrap().clone();
+    assert_eq!(ran, vec!["design", "tester"]);
+}
+
+#[tokio::test]
+async fn dag_topology_3_two_way_fork_join_all() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["cr", "tr"] }] } },
+            { "id": "cr", "trigger": { "type": "after_step", "from": "plan" }, "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "tr", "trigger": { "type": "after_step", "from": "plan" }, "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "test", "trigger": { "type": "after_step", "from": ["cr", "tr"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let delays = HashMap::from([("cr".into(), 10u64), ("tr".into(), 45u64)]);
+    let hooks = MockHooks::with_delays(delays, |_, _, _| pass_outcome(json!({})));
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    let ran = hooks.order.lock().unwrap().clone();
+    assert_eq!(ran[0], "plan");
+    assert_eq!(ran.last().map(String::as_str), Some("test"));
+    assert_eq!(hooks.calls.lock().unwrap().get("test").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn dag_topology_4_two_way_fork_join_any() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["fast", "slow"] }] } },
+            { "id": "fast", "transitions": { "on_pass": { "goto": "join" } } },
+            { "id": "slow", "transitions": { "on_pass": { "goto": "join" } } },
+            { "id": "join", "trigger": { "type": "after_step", "from": ["fast", "slow"], "join": "any" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let delays = HashMap::from([("fast".into(), 5u64), ("slow".into(), 60u64)]);
+    let hooks = MockHooks::with_delays(delays, |_, _, _| pass_outcome(json!({})));
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    assert_eq!(hooks.calls.lock().unwrap().get("join").copied(), Some(1));
+    let ran = hooks.order.lock().unwrap().clone();
+    let idx_fast = ran.iter().position(|x| x == "fast").unwrap();
+    let idx_join = ran.iter().position(|x| x == "join").unwrap();
+    let idx_slow = ran.iter().position(|x| x == "slow").unwrap();
+    assert!(idx_fast < idx_join && idx_join < idx_slow, "order: {ran:?}");
+}
+
+#[tokio::test]
+async fn dag_topology_5_three_way_partial_join() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["A", "B", "C"] }] } },
+            { "id": "A", "transitions": { "on_pass": { "goto": "J1" } } },
+            { "id": "B", "transitions": { "on_pass": { "goto": "J1" } } },
+            { "id": "C", "transitions": { "on_pass": { "goto": "J2" } } },
+            { "id": "J1", "trigger": { "type": "after_step", "from": ["A", "B"], "join": "all" }, "transitions": { "on_pass": { "goto": "J2" } } },
+            { "id": "J2", "trigger": { "type": "after_step", "from": ["J1", "C"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let hooks = MockHooks::new(|_, _, _| pass_outcome(json!({})));
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    let calls = hooks.calls.lock().unwrap().clone();
+    assert_eq!(calls.get("J1").copied(), Some(1));
+    assert_eq!(calls.get("J2").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn dag_topology_6_nested_parallel_fork() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["A", "B"] }] } },
+            { "id": "A", "transitions": { "on_pass": [{ "parallel": ["A1", "A2"] }] } },
+            { "id": "A1", "transitions": { "on_pass": { "goto": "A_join" } } },
+            { "id": "A2", "transitions": { "on_pass": { "goto": "A_join" } } },
+            { "id": "A_join", "trigger": { "type": "after_step", "from": ["A1", "A2"], "join": "all" }, "transitions": { "on_pass": { "goto": "Final" } } },
+            { "id": "B", "transitions": { "on_pass": { "goto": "Final" } } },
+            { "id": "Final", "trigger": { "type": "after_step", "from": ["A_join", "B"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let hooks = MockHooks::new(|_, _, _| pass_outcome(json!({})));
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    assert_eq!(hooks.calls.lock().unwrap().get("Final").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn dag_topology_7_retry_inside_parallel_branch() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["impl", "tr"] }] } },
+            { "id": "impl", "transitions": { "on_pass": { "goto": "cr" } } },
+            { "id": "cr", "transitions": { "on_pass": { "goto": "test" }, "on_fail": { "goto": "impl", "bounds": { "max": 2 } } } },
+            { "id": "tr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "test", "trigger": { "type": "after_step", "from": ["cr", "tr"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let hooks = MockHooks::new(|step, n, _| {
+        if step["id"] == "cr" && n == 1 {
+            fail_outcome("lint fail", json!({}))
+        } else {
+            pass_outcome(json!({}))
+        }
+    });
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    let calls = hooks.calls.lock().unwrap().clone();
+    assert_eq!(calls.get("impl").copied(), Some(2));
+    assert_eq!(calls.get("cr").copied(), Some(2));
+    assert_eq!(calls.get("tr").copied(), Some(1));
+    assert_eq!(calls.get("test").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn dag_topology_8_retry_above_fork_resets_both_branches() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["cr", "tr"] }] } },
+            { "id": "cr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "tr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "test", "trigger": { "type": "after_step", "from": ["cr", "tr"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" }, "on_fail": { "goto": "plan", "bounds": { "max": 2 } } } }
+        ]
+    });
+    let hooks = MockHooks::new(|step, n, _| {
+        if step["id"] == "test" && n == 1 {
+            fail_outcome("needs replan", json!({}))
+        } else {
+            pass_outcome(json!({}))
+        }
+    });
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    let calls = hooks.calls.lock().unwrap().clone();
+    assert_eq!(calls.get("plan").copied(), Some(2));
+    assert_eq!(calls.get("cr").copied(), Some(2));
+    assert_eq!(calls.get("tr").copied(), Some(2));
+    assert_eq!(calls.get("test").copied(), Some(2));
+}
+
+#[tokio::test]
+async fn dag_topology_9_asymmetric_conditional_exit_unblocks_join() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["A", "B"] }] } },
+            { "id": "A", "transitions": { "on_pass": { "goto": "J" } } },
+            { "id": "B", "transitions": { "on_pass": [{ "when": "outputs.skip == true", "goto": "END" }, { "default": true, "goto": "J" }] } },
+            { "id": "J", "trigger": { "type": "after_step", "from": ["A", "B"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let hooks = MockHooks::new(|step, _, _| {
+        if step["id"] == "B" {
+            pass_outcome(json!({ "outputs": { "skip": true } }))
+        } else {
+            pass_outcome(json!({}))
+        }
+    });
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    assert_eq!(hooks.calls.lock().unwrap().get("J").copied(), Some(1));
+}
+
+#[tokio::test]
+async fn dag_topology_10_self_retry_loop_within_bounds() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": { "goto": "impl" } } },
+            { "id": "impl", "transitions": { "on_pass": { "goto": "END" }, "on_fail": { "goto": "impl", "bounds": { "max": 2 } } } }
+        ]
+    });
+    let hooks = MockHooks::new(|step, n, _| {
+        if step["id"] == "impl" && n <= 2 {
+            fail_outcome("compile err", json!({}))
+        } else {
+            pass_outcome(json!({}))
+        }
+    });
+    let res = execute_workflow_graph(&doc, hooks.clone(), None, vec![], HashMap::new(), HashMap::new(), None).await;
+    assert!(res.ok);
+    assert_eq!(hooks.calls.lock().unwrap().get("impl").copied(), Some(3));
+}
+
+#[tokio::test]
+async fn resume_fast_forward_and_on_exhausted_actions() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["cr", "tr"] }] } },
+            { "id": "cr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "tr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "test", "trigger": { "type": "after_step", "from": ["cr", "tr"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" }, "on_fail": { "goto": "cr", "bounds": { "max": 1 }, "onExhausted": "HUMAN_ESCALATION" } } }
+        ]
+    });
+    let hooks = Arc::new(MockHooks {
+        order: Arc::new(Mutex::new(Vec::new())),
+        calls: Arc::new(Mutex::new(HashMap::new())),
+        delays_ms: HashMap::new(),
+        completed_resume: HashSet::from(["plan".into(), "cr".into(), "tr".into()]),
+        outcome_fn: Box::new(|step, _, _| {
+            if step["id"] == "test" {
+                fail_outcome("still failing", json!({}))
+            } else {
+                pass_outcome(json!({}))
+            }
+        }),
+    });
+    let retry_counts = HashMap::from([("test->cr".into(), 1usize)]);
+    let res = execute_workflow_graph(
+        &doc,
+        hooks.clone(),
+        Some("plan"),
+        vec!["plan".into(), "cr".into(), "tr".into()],
+        retry_counts,
+        HashMap::new(),
+        None,
+    )
+    .await;
+    assert!(!res.ok);
+    assert_eq!(res.terminal, "HUMAN_ESCALATION");
+    assert!(!hooks.calls.lock().unwrap().contains_key("plan"));
+    assert_eq!(hooks.calls.lock().unwrap().get("test").copied(), Some(1));
+}
+
+#[test]
+fn rerun_seed_state_and_resume_start_step_behave_accurately() {
+    let doc = json!({
+        "steps": [
+            { "id": "plan", "trigger": { "type": "manual" }, "transitions": { "on_pass": [{ "parallel": ["cr", "tr"] }] } },
+            { "id": "cr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "tr", "transitions": { "on_pass": { "goto": "test" } } },
+            { "id": "test", "trigger": { "type": "after_step", "from": ["cr", "tr"], "join": "all" }, "transitions": { "on_pass": { "goto": "END" } } }
+        ]
+    });
+    let prev = json!({
+        "completedSteps": ["plan", "cr", "tr", "test"],
+        "stepStatus": { "plan": "passed", "cr": "passed", "tr": "passed", "test": "passed" },
+        "stepAgents": { "plan": { "agentId": "a1" }, "cr": { "agentId": "a2" }, "tr": { "agentId": "a3" }, "test": { "agentId": "a4" } },
+        "stepRunCounts": { "plan": 1, "cr": 1, "tr": 1, "test": 1 },
+        "retryCounts": { "test->cr": 1 }
+    });
+    let seed = build_rerun_seed_state(&doc, Some("cr"), Some(&prev));
+    assert!(seed.is_partial_rerun);
+    assert!(seed.downstream.contains("cr") && seed.downstream.contains("test"));
+    assert!(!seed.downstream.contains("plan") && !seed.downstream.contains("tr"));
+    assert_eq!(seed.completed_steps, vec!["plan", "tr"]);
+    assert_eq!(seed.step_status.get("cr").and_then(|v| v.as_str()), Some("idle"));
+    assert_eq!(seed.step_status.get("tr").and_then(|v| v.as_str()), Some("passed"));
+    assert!(seed.step_agents.contains_key("tr"));
+    assert!(!seed.step_agents.contains_key("cr"));
+
+    let cp = normalize_checkpoint(
+        &json!({
+            "workflowId": "demo",
+            "status": "done",
+            "mode": "live",
+            "completedSteps": ["plan"],
+            "edgeRetryCounts": { "e1": 1 },
+            "stepTerminals": { "plan": { "address": "term_1" } }
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cp.status, "completed");
+    assert_eq!(cp.retry_counts.get("e1").copied(), Some(1));
+    assert!(cp.step_agents.contains_key("plan"));
+
+    let resume_cp = create_checkpoint_payload(&json!({
+        "workflowId": "demo",
+        "completedSteps": ["plan", "cr"],
+        "stepStatus": { "plan": "passed", "cr": "passed", "tr": "failed", "test": "idle" }
+    }));
+    assert_eq!(resolve_resume_start_step(&doc, &resume_cp).as_deref(), Some("tr"));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Env Detect Parsers, Provider Overrides, Validator, Installers & Exporters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn env_parsers_and_filesystem_scanners_work() {
+    let kiro = parse_kiro_list_models_output("* claude-sonnet-4.5 (default)\n- claude-opus-4\n  auto\n");
+    assert_eq!(kiro.models, vec!["claude-sonnet-4.5", "claude-opus-4", "auto"]);
+    assert_eq!(kiro.default_model.as_deref(), Some("claude-sonnet-4.5"));
+
+    let fm = parse_frontmatter("---\nname: \"planner\"\ndescription: Design spec\nmodel: sonnet\n---\n# Body\n");
+    assert_eq!(fm.get("name").map(String::as_str), Some("planner"));
+    assert_eq!(fm.get("model").map(String::as_str), Some("sonnet"));
+
+    let meta_md = parse_agent_file_meta("---\nname: reviewer\nmodel: opus\n---\nReviews PRs", "ignored.md");
+    assert_eq!(meta_md.name.as_deref(), Some("reviewer"));
+    assert_eq!(meta_md.model.as_deref(), Some("opus"));
+    let meta_json = parse_agent_file_meta(r#"{"name":"coder","description":"Writes","model":"gpt-5"}"#, "fallback.json");
+    assert_eq!(meta_json.name.as_deref(), Some("coder"));
+
+    assert_eq!(clean_workspace_var_name(" ${ticket_id} "), "ticket_id");
+
+    let mut acc = WorkspaceListAcc::default();
+    assert!(parse_workspace_list_file(
+        &json!({ "assignees": ["alice", "alice"], "variables": ["{ticket_id}"], "variableOptions": { "env": ["dev", "prod"] } }).to_string(),
+        "config.json",
+        "config",
+        &mut acc,
+    ));
+    assert_eq!(acc.variable_options.get("env").unwrap(), &vec!["dev", "prod"]);
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".kiro/agents")).unwrap();
+    std::fs::create_dir_all(root.join(".claude/agents")).unwrap();
+    std::fs::create_dir_all(root.join(".agenticWorkflows")).unwrap();
+    std::fs::write(root.join(".kiro/agents/k-agent.md"), "---\nname: kiro-architect\nmodel: claude-sonnet-4.5\n---\n").unwrap();
+    std::fs::write(root.join(".claude/agents/c-agent.md"), "---\nname: claude-reviewer\n---\n").unwrap();
+    std::fs::write(root.join(".agenticWorkflows/assignees.txt"), "alice\nbob\n").unwrap();
+
+    let scanned = scan_all_runtime_agents(Some(root), Some(root));
+    assert!(scanned.runtimes["kiro"].agents.contains(&"kiro-architect".to_string()));
+    assert!(scanned.runtimes["claude-code"].agents.contains(&"claude-reviewer".to_string()));
+
+    let lists = scan_workspace_lists(Some(root), Some(root));
+    assert_eq!(lists.assignees, vec!["alice", "bob"]);
+}
+
+#[test]
+fn provider_override_resolution_and_invocation_builders() {
+    let reg = load_runtime_registry(None, Some(&repo_root())).unwrap();
+    let catalog = merge_runtime_catalog(
+        &reg,
+        Some(&json!({
+            "runtimes": {
+                "claude-code": { "id": "claude-code", "binary": "claude", "available": true },
+                "codex": { "id": "codex", "binary": "codex", "available": true },
+                "kiro": { "id": "kiro", "binary": "kiro-cli", "available": true }
+            }
+        })),
+    );
+
+    let step = json!({
+        "id": "impl",
+        "executor": { "provider": "Codex", "model": "gpt-5", "effort": "high", "agent": "coder" }
+    });
+    assert_eq!(get_step_executor_provider(&step), "Codex");
+    let matched = resolve_step_provider_id(&step, Some("claude-code"), &[
+        ProviderCandidate { id: "claude-code".into(), name: Some("Claude Code".into()), short_name: Some("claude".into()) },
+        ProviderCandidate { id: "codex".into(), name: Some("Codex".into()), short_name: None },
+    ]);
+    assert_eq!(matched.resolved_id, "codex");
+
+    let rt = resolve_provider_runtime(Some("claude-code"), &step, &catalog);
+    assert_eq!(rt.id, "codex");
+    assert!(rt.explicit_provider);
+
+    let claude_inv = build_provider_invocation("claude-code", "claude", &json!({ "executor": { "model": "sonnet", "effort": "high", "agent": "arch" } }), "Do X", None, true);
+    assert_eq!(claude_inv.kind, "claude");
+    assert!(claude_inv.argv.contains(&"--effort".to_string()));
+    assert!(claude_inv.argv.contains(&"--agent".to_string()));
+
+    let kiro_inv = build_provider_invocation("kiro", "kiro-cli", &json!({ "executor": { "agent": "k-arch", "model": "auto" } }), "Do Y", None, true);
+    assert_eq!(kiro_inv.kind, "kiro");
+    assert!(kiro_inv.argv.contains(&"--agent".to_string()));
+    assert!(!kiro_inv.argv.iter().any(|a| a == "--model"), "kiro should omit 'auto' model flag");
+}
+
+#[test]
+fn validator_strict_mode_exporters_and_all_9_runtime_install_plans() {
+    let reg = load_runtime_registry(None, Some(&repo_root())).unwrap();
+    let ex_doc = load_example_workflow();
+    let diags = validate_workflow_doc(&ex_doc, None, &reg, None);
+    let errs: Vec<_> = diags.iter().filter(|d| d.severity == "error").collect();
+    assert!(errs.is_empty(), "example workflow errors: {errs:?}");
+
+    let mixed_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "mixed-prov", "name": "Mixed Providers" },
+        "steps": [
+            {
+                "id": "impl",
+                "trigger": { "type": "manual" },
+                "executor": { "provider": "claude-code", "agent": "coder", "model": "opus", "effort": "ultracode" },
+                "instructions": "Implement cleanly.",
+                "transitions": { "on_pass": { "goto": "review" } }
+            },
+            {
+                "id": "review",
+                "trigger": { "type": "after_step", "from": ["impl"] },
+                "executor": { "provider": "codex", "agent": "reviewer", "model": "gpt-5.4", "effort": "xhigh" },
+                "instructions": "Review cleanly.",
+                "transitions": { "on_pass": { "goto": "END" } }
+            }
+        ]
+    });
+    let mixed_diags = validate_workflow_doc(&mixed_doc, Some("codex"), &reg, None);
+    assert!(
+        !mixed_diags.iter().any(|d| d.code == "W_RUNTIME_EFFORT_FALLBACK" || d.severity == "error"),
+        "mixed provider effort validation unexpected diags: {mixed_diags:?}"
+    );
+
+    let empty_prov_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "empty-prov", "name": "Empty Prov" },
+        "steps": [{
+            "id": "s1",
+            "trigger": { "type": "manual" },
+            "executor": { "provider": "   " },
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    assert!(validate_workflow_doc(&empty_prov_doc, None, &reg, None).iter().any(|d| d.code == "E_EXECUTOR_PROVIDER"));
+
+    // A2UI & OpenUI exporters
+    let a2ui = compile_workflow_to_a2ui_envelopes(&ex_doc);
+    assert_eq!(a2ui.len(), 3);
+    let mut ui_doc = ex_doc.clone();
+    ui_doc["workspace"]["variables"] = json!(["ticket_id"]);
+    let openui = compile_workflow_to_openui_lang(&ui_doc);
+    assert!(openui.contains("VariableInput("), "openui: {openui}");
+    let lib_spec = compile_openui_library_spec(&ui_doc, None);
+    assert_eq!(lib_spec["root"], "Stack");
+
+    // Merge marked section idempotency
+    let merged = merge_marked_section("# Doc\n", "awf:demo", "Hello");
+    assert!(merged.contains("<!-- awf:demo:start -->"));
+    let merged2 = merge_marked_section(&merged, "awf:demo", "Updated");
+    assert!(!merged2.contains("Hello") && merged2.contains("Updated"));
+
+    // All 9 runtimes install plan generation
+    let raw_yaml = stringify_yaml(&ex_doc);
+    let rts = reg["runtimes"].as_object().unwrap();
+    assert!(rts.len() >= 9, "expected >= 9 runtimes in registry");
+    for (rt_id, prof) in rts {
+        let plan = generate_install_plan(&ex_doc, &raw_yaml, prof, Some(&reg));
+        assert!(
+            plan.files.iter().any(|f| f.path.ends_with(".yaml")),
+            "runtime {rt_id} plan missing .yaml file"
+        );
+    }
+
+    assert_eq!(DEFAULT_SHELL_GATE_TIMEOUT_MS, 60000);
+    assert_eq!(DEFAULT_STEP_TIMEOUT_SEC, 300);
+
+    // Subworkflow candidate resolution
+    let cands = resolve_subworkflow_candidates("./sub", "/work/dir", "/repo", "/repo");
+    assert!(cands.iter().any(|c| c.ends_with("sub.yaml")));
+    assert_eq!(build_effective_ctx(Some(&ex_doc), &Map::new(), None)["workspace"].is_object(), true);
+}

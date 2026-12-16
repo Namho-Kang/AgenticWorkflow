@@ -89,12 +89,74 @@ function runStep(label, cmd, args, { cwd = ROOT, dryRun = false } = {}) {
   return { ok: false, error: errLine };
 }
 
-function hasBinary(name) {
-  const res = spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], {
+function findBinaryPath(name, extraPaths = []) {
+  for (const p of extraPaths) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  const res = spawnSync(cmd, [name], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   });
-  return res.status === 0;
+  if (res.status === 0 && res.stdout) {
+    const first = res.stdout.trim().split(/\r?\n/)[0];
+    if (first && fs.existsSync(first)) return first;
+  }
+  return null;
+}
+
+function resolveCargoBin() {
+  const exe = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  return findBinaryPath(exe, [
+    path.join(os.homedir(), '.cargo', 'bin', exe),
+  ]);
+}
+
+function ensureAwfBinary({ dryRun = false } = {}) {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? 'awf.exe' : 'awf';
+  const localBinDir = path.join(os.homedir(), '.local', 'bin');
+  const installedBin = path.join(localBinDir, exe);
+  const releaseBin = path.join(ROOT, 'rust', 'target', 'release', exe);
+  const cargoManifest = path.join(ROOT, 'rust', 'Cargo.toml');
+
+  const existing = findBinaryPath(exe, [
+    process.env.AWF_BIN,
+    installedBin,
+    releaseBin,
+  ]);
+  if (existing) {
+    console.log(`  [OK]   awf binary (${existing})`);
+    return existing;
+  }
+
+  if (!fs.existsSync(cargoManifest)) {
+    console.log('  [WARN] awf binary not found and rust/Cargo.toml missing; build awf or add it to PATH.');
+    return null;
+  }
+
+  const cargo = resolveCargoBin();
+  if (!cargo) {
+    console.log('  [WARN] Rust cargo not found; install Rust from https://rustup.rs and build awf.');
+    return null;
+  }
+
+  const build = runStep(
+    'Build awf Rust binary (release)',
+    cargo,
+    ['build', '--release', '--manifest-path', cargoManifest],
+    { dryRun }
+  );
+  if (dryRun) return installedBin;
+  if (!build.ok || !fs.existsSync(releaseBin)) return null;
+
+  fs.mkdirSync(localBinDir, { recursive: true });
+  fs.copyFileSync(releaseBin, installedBin);
+  if (!isWin) {
+    try { fs.chmodSync(installedBin, 0o755); } catch (_) {}
+  }
+  console.log(`  [OK]   Installed awf binary -> ${installedBin}`);
+  return installedBin;
 }
 
 function main() {
@@ -126,26 +188,29 @@ function main() {
     }
   }
 
-  // 2. Detect host runtimes, models, agents, and workspace lists (needed by Web & Herdr)
-  if ((wants('web') || wants('herdr')) && fs.existsSync(path.join(ROOT, 'scripts', 'detect-env.mjs'))) {
+  // 2. Ensure compiled awf Rust binary is available
+  const awfBin = ensureAwfBinary({ dryRun: opts.dryRun });
+
+  // 3. Detect host runtimes, models, agents, and workspace lists (needed by Web & Herdr)
+  if ((wants('web') || wants('herdr')) && awfBin) {
     runStep(
       'Detect runtimes & generate env-profile.json',
-      process.execPath,
-      [path.join(ROOT, 'scripts', 'detect-env.mjs'), '--project', opts.target || ROOT, '--out', path.join(ROOT, 'env-profile.json')],
+      awfBin,
+      ['env', '--project', opts.target || ROOT, '--out', path.join(ROOT, 'env-profile.json')],
       { dryRun: opts.dryRun }
     );
   }
 
-  // 3. Install author & runner skills for detected providers
-  if (!opts.skipSkills && hasSkillsSrc && (wants('skills') || wants('web') || wants('herdr') || !opts.only)) {
-    const skillArgs = [path.join(ROOT, 'scripts', 'install-skill.mjs')];
+  // 4. Install author & runner skills for detected providers
+  if (!opts.skipSkills && hasSkillsSrc && awfBin && (wants('skills') || wants('web') || wants('herdr') || !opts.only)) {
+    const skillArgs = ['install', 'skill'];
     if (opts.global) skillArgs.push('--global');
     else if (opts.target) skillArgs.push('--target', opts.target);
     if (opts.dryRun) skillArgs.push('--dry-run');
-    runStep('Install agenticworkflow-author & runner skills', process.execPath, skillArgs, { dryRun: false });
+    runStep('Install agenticworkflow-author & runner skills', awfBin, skillArgs, { dryRun: false });
   }
 
-  // 4. Herdr GPUI mods
+  // 5. Herdr GPUI mods
   const herdrHome = process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app');
   if (!opts.skipHerdr && wants('herdr') && hasHerdrSrc) {
     if (fs.existsSync(herdrHome)) {
@@ -160,9 +225,9 @@ function main() {
     }
   }
 
-  // 5. Paseo plugin
+  // 6. Paseo plugin
   if (!opts.skipPaseo && wants('paseo') && hasPaseoSrc) {
-    if (hasBinary('paseo')) {
+    if (findBinaryPath('paseo')) {
       const pluginDir = path.join(ROOT, 'paseo-plugin');
       const reloaded = runStep('Reload Paseo plugin (agenticworkflow)', 'paseo', ['plugin', 'reload', 'agenticworkflow'], {
         dryRun: opts.dryRun,
@@ -178,8 +243,9 @@ function main() {
   }
 
   if (wants('web') && hasWeb) {
+    const awfCmd = awfBin || 'awf';
     console.log('\nWeb Studio ready! Start anytime with:');
-    console.log(`  node "${path.join(ROOT, 'scripts', 'serve.mjs')}" --port 9090`);
+    console.log(`  "${awfCmd}" serve --port 9090`);
   }
   console.log('');
 }

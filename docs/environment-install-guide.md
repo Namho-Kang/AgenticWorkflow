@@ -4,24 +4,24 @@
 
 1. **Workflow Spec (`workflow.yaml`)** — steps, inputs, verification gates, outputs, and bounded transitions.
 2. **Runtime Profiles (`runtime-profiles.json`)** — exact supported `models`, `efforts`, fallback rules, and install paths per runtime.
-3. **Installer (`scripts/install-workflow.mjs` & Studio `Install` modal)** — compiles the workflow + runtime profile into native project files.
+3. **Installer (`awf install workflow` & Studio `Install` modal)** — compiles the workflow + runtime profile into native project files.
 
 ---
 
-## 1. Quick Install via Local CLI (Zero Dependencies)
+## 1. Quick Install via Local CLI
 
 ```bash
 # List all 9 runtime profiles and their exact models/efforts
-node scripts/install-workflow.mjs --list-runtimes
+awf install workflow --list-runtimes
 
 # Dry-run preview (shows resolved Model/Effort mapping + files)
-node scripts/install-workflow.mjs --runtime claude-code --workflow workflow.yaml --dry-run
+awf install workflow --runtime claude-code --workflow workflow.yaml --dry-run
 
 # Print generated file contents during dry-run
-node scripts/install-workflow.mjs --runtime codex --workflow workflow.yaml --dry-run --print
+awf install workflow --runtime codex --workflow workflow.yaml --dry-run --print
 
 # Install into the current repository (or pass --target /path/to/repo)
-node scripts/install-workflow.mjs --runtime claude-code --workflow workflow.yaml --target .
+awf install workflow --runtime claude-code --workflow workflow.yaml --target .
 ```
 
 You can also click **Install** in **AgenticWorkflow Studio (`index.html`)** to pick a target runtime, inspect every generated file, copy the CLI command, or download a self-contained `install-*.sh` script.
@@ -79,4 +79,4 @@ Defined in [`spec/runtime-profiles.json`](../spec/runtime-profiles.json):
 When installing a workflow created for one runtime into another:
 - **Exact match first**: If a step's `model` or `effort` is already supported by the target runtime, it is kept unchanged.
 - **Alias / fallback mapping**: If not natively supported, `runtime-profiles.json` translates it cleanly (for example, `ultracode → xhigh` on Codex/OpenCode, `max → xhigh` on Codex/Grokbot, `claude-opus → opus` on Claude Code or `pro` on Antigravity).
-- **Customizing profiles**: Edit `runtime-profiles.json` directly or pass `--profiles /path/to/custom-profiles.json` to `scripts/install-workflow.mjs`.
+- **Customizing profiles**: Edit `runtime-profiles.json` directly or pass `--profiles /path/to/custom-profiles.json` to `awf install workflow`.

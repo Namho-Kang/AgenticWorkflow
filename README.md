@@ -14,12 +14,14 @@ Try the studio in your browser: https://namho-kang.github.io/AgenticWorkflow/
 ## Run locally
 
 ### Web Studio
-Requires Node.js (no `npm install` needed):
+Build the `awf` Rust binary (zero Node backend dependencies) and start the local server:
 
 ```bash
 git clone https://github.com/Namho-Kang/AgenticWorkflow.git
 cd AgenticWorkflow
-node scripts/serve.mjs --port 9090
+cargo build --release --manifest-path rust/Cargo.toml
+mkdir -p ~/.local/bin && cp rust/target/release/awf ~/.local/bin/awf
+awf serve --port 9090
 ```
 
 Open `http://127.0.0.1:9090` in your browser. Running locally detects your installed agent CLIs and models, manages `.agenticWorkflows/` folders, and runs live agent sessions, cron/webhook triggers, and shell verification gates on your machine.
@@ -28,10 +30,10 @@ Open `http://127.0.0.1:9090` in your browser. Running locally detects your insta
 
 ```bash
 # Run a workflow once
-node scripts/workflow-runner.mjs --once examples/workflow.yaml
+awf run --once examples/workflow.yaml
 
 # Run cron schedules & webhook triggers as a background daemon
-node scripts/workflow-runner.mjs --daemon --dir .agenticWorkflows
+awf daemon --dir .agenticWorkflows
 ```
 
 ### Herdr Desktop App Mods
@@ -52,10 +54,10 @@ Install the `agenticworkflow-author` and `agenticworkflow-runner` skills so your
 
 ```bash
 # Project-local install for all detected providers
-node scripts/install-skill.mjs --all
+awf install skill --all
 
 # Global install (user home directory)
-node scripts/install-skill.mjs --all --global
+awf install skill --all --global
 ```
 
 If you are an AI agent working in this repository, read [AGENTS.md](./AGENTS.md).

@@ -49,7 +49,7 @@ Every runtime event is a single JSON object. Transports may send it as:
 | `loop.retrying` | Loop | Taking `on_fail` retry edge (`payload.from`, `payload.to`, `payload.attempt`, `payload.max`) |
 | `loop.exhausted` | Loop | Retry `bounds.max` reached (`payload.terminal`: `HUMAN_ESCALATION` or `ABORT`) |
 
-## 3. Local server HTTP / SSE endpoints (`scripts/serve.mjs`)
+## 3. Local server HTTP / SSE endpoints (`awf serve`)
 
 - `GET /api/events` — Subscribe to live SSE events (`?runId=<id>` to filter by run). Sends `event: <type>\ndata: <json>\n\n`.
 - `POST /api/runs/:runId/events` — Ingest an event from an external agent or runner and broadcast it to all connected dashboards.
