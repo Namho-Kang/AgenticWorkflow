@@ -10,7 +10,7 @@ use crate::engine::executors::{
     get_herdr_status, run_shell_gate, run_step_in_herdr_sync, CliStepExecutor, HcStepExecutor,
     StepExecutor,
 };
-use crate::engine::expr::{substitute_vars, DEFAULT_SHELL_GATE_TIMEOUT_MS};
+use crate::engine::expr::substitute_vars;
 use crate::engine::prompt::build_step_prompt;
 use crate::engine::runner::{
     build_eval_extra_ctx, execute_workflow, list_matches_disk, make_run_id, HumanGateDecision,
@@ -1729,8 +1729,8 @@ async fn api_run_step(
         let timeout_ms = step
             .pointer("/executor/budget/timeoutSec")
             .and_then(|v| v.as_u64())
-            .unwrap_or(180)
-            * 1000;
+            .unwrap_or(0)
+            .saturating_mul(1000);
         let (hr, hr_logs) = tokio::task::spawn_blocking(move || {
             let mut l = Vec::new();
             let res = run_step_in_herdr_sync(
@@ -1777,8 +1777,8 @@ async fn api_run_step(
                                 .get("timeoutSec")
                                 .and_then(|v| v.as_u64())
                                 .or_else(|| step.pointer("/executor/budget/timeoutSec").and_then(|v| v.as_u64()))
-                                .map(|s| s * 1000)
-                                .unwrap_or(DEFAULT_SHELL_GATE_TIMEOUT_MS);
+                                .unwrap_or(0)
+                                .saturating_mul(1000);
                             let res = run_shell_gate(&cmd_sub, &cwd_str, t_ms, None).await;
                             let ok = res.ok && res.exit_code == exp;
                             if !ok {
@@ -1987,9 +1987,50 @@ async fn api_health(State(state): State<Arc<ServerState>>) -> Response {
     )
 }
 
+async fn api_resolve_variables(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let raw_base = payload
+        .get("baseDir")
+        .or_else(|| payload.pointer("/doc/workspace/dir"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let base_dir = match raw_base {
+        Some(raw) => {
+            let exp = expand_user_path(raw);
+            if exp.is_absolute() {
+                exp
+            } else {
+                state.root.join(exp)
+            }
+        }
+        None => state.root.clone(),
+    };
+    let sources_val = payload
+        .get("variableSources")
+        .or_else(|| payload.pointer("/doc/workspace/variableSources"))
+        .or_else(|| payload.pointer("/doc/workspace/variable_sources"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let resolved = crate::env_detect::resolve_variable_sources(&sources_val, &base_dir);
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "baseDir": base_dir.to_string_lossy(),
+            "options": resolved.options,
+            "resolvedDirs": resolved.resolved_dirs,
+        }),
+    )
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
+        .route("/api/variables/resolve", post(api_resolve_variables))
         .route("/api/herdr/status", any(api_herdr_status))
         .route("/api/checkpoint", any(api_checkpoint))
         .route("/api/triggers", any(api_triggers))

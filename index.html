@@ -1415,11 +1415,62 @@
         return out;
       }
 
+      function normalizeVariableSource(raw) {
+        if (!raw) return null;
+        if (typeof raw === "string") {
+          const dir = raw.trim();
+          return dir ? { dir, type: "dirs" } : null;
+        }
+        if (typeof raw !== "object" || Array.isArray(raw)) return null;
+        const dir = typeof raw.dir === "string" ? raw.dir.trim() : "";
+        const rawType = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "dirs";
+        const type = rawType === "files" || rawType === "entries" ? rawType : "dirs";
+        const pattern = typeof raw.pattern === "string" ? raw.pattern.trim() : "";
+        const stripExtension = Boolean(raw.stripExtension);
+        if (!dir && !pattern && rawType === "dirs" && !stripExtension) return null;
+        const out = { dir, type };
+        if (pattern) out.pattern = pattern;
+        if (stripExtension) out.stripExtension = true;
+        return out;
+      }
+
+      function normalizeVariableSources(raw) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+        const out = {};
+        for (const [rawKey, rawSrc] of Object.entries(raw)) {
+          const key = normalizeVariableNames([rawKey])[0];
+          if (!key) continue;
+          const norm = normalizeVariableSource(rawSrc);
+          if (norm) out[key] = norm;
+        }
+        return out;
+      }
+
+      function getWorkflowVariableSources(doc) {
+        return {
+          ...normalizeVariableSources(doc?.workspace?.variable_sources),
+          ...normalizeVariableSources(doc?.workspace?.variableSources),
+        };
+      }
+
+      function getVariableSource(doc, varName) {
+        const key = normalizeVariableNames([varName])[0];
+        if (!key) return null;
+        return getWorkflowVariableSources(doc)[key] || null;
+      }
+
+      function extractPathBasename(fullPath) {
+        const cleaned = String(fullPath || "").trim().replace(/[\\/]+$/, "");
+        if (!cleaned) return "";
+        const parts = cleaned.split(/[\\/]/).filter(Boolean);
+        return parts[parts.length - 1] || "";
+      }
+
       function getWorkflowVariables(doc) {
         return normalizeVariableNames(doc?.workspace?.variables);
       }
 
-      function getWorkflowVariableOptions(doc, catalogOptions = null) {
+      function getWorkflowVariableOptions(doc, catalogOptions = null, dynamicOptions = null) {
         const merged = {};
         const addMap = (src) => {
           const norm = normalizeVariableOptions(src);
@@ -1427,16 +1478,17 @@
             merged[k] = normalizeAssignees([...(merged[k] || []), ...vals]);
           }
         };
+        addMap(dynamicOptions);
         addMap(doc?.workspace?.variableOptions);
         addMap(doc?.workspace?.variable_options);
         addMap(catalogOptions);
         return merged;
       }
 
-      function getVariableValueOptions(doc, varName, catalogOptions = null) {
+      function getVariableValueOptions(doc, varName, catalogOptions = null, dynamicOptions = null) {
         const key = normalizeVariableNames([varName])[0];
         if (!key) return [];
-        const map = getWorkflowVariableOptions(doc, catalogOptions);
+        const map = getWorkflowVariableOptions(doc, catalogOptions, dynamicOptions);
         return map[key] || [];
       }
 
@@ -3976,7 +4028,7 @@
       }
 
 
-      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, splitBaseAndExt, joinBaseAndExt, splitArtifactFilename, composeArtifactFilename, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAfterStepTriggers, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, compileWorkflowToA2UIEnvelopes, compileWorkflowToOpenUILang, compileOpenUILibrarySpec, getStepExecutorProvider, resolveStepRuntimeProfile, formatStepProviderBadge, normalizeRuntimeId, inferKnownModelTier, resolveModelForRuntime, resolveEffortForRuntime, escapeYamlScalar, summarizeStepContract, buildWorkflowOverviewMarkdown, buildSingleStepCommandMarkdown, buildFullWorkflowCommandMarkdown, mergeMarkedSection, generateInstallPlan, DEFAULT_SPEC_VERSION, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
+      return { slugifyId, normalizeAssignees, normalizeVariableNames, normalizeVariableOptions, normalizeVariableSource, normalizeVariableSources, getWorkflowVariableSources, getVariableSource, extractPathBasename, getWorkflowVariables, getWorkflowVariableOptions, getVariableValueOptions, getWorkflowAssignees, getMergedAssigneeCatalog, getStepAssigneeOptions, formatStepAssigneeBadge, asArray, splitFilenameParts, joinFilenameParts, splitBaseAndExt, joinBaseAndExt, splitArtifactFilename, composeArtifactFilename, toTitleCase, humanizeIdentifier, humanizeAgentName, buildWorkflowDictionary, humanizeReferencePath, getIncomingInjectMap, getDownstreamForEachRequirements, getDefaultRetryAppendix, generateStructuredStepPrompt, buildFullStepInstructions, syncAfterStepTriggers, syncAutoStepInstructions, createEmptyStep, createBlankWorkflow, computeBuilderGraph, deleteStepAndRewire, insertStepAndRewire, validateBuilderDoc, buildBuilderRenderTree, compileWorkflowToA2UI, compileWorkflowToOpenUI, getStepChatCommand, buildRuntimeInstallSummary, compileWorkflowToA2UIEnvelopes, compileWorkflowToOpenUILang, compileOpenUILibrarySpec, getStepExecutorProvider, resolveStepRuntimeProfile, formatStepProviderBadge, normalizeRuntimeId, inferKnownModelTier, resolveModelForRuntime, resolveEffortForRuntime, escapeYamlScalar, summarizeStepContract, buildWorkflowOverviewMarkdown, buildSingleStepCommandMarkdown, buildFullWorkflowCommandMarkdown, mergeMarkedSection, generateInstallPlan, DEFAULT_SPEC_VERSION, BUILDER_TERMINAL_STATES, DEFAULT_RETRY_INSTRUCTION, BRANCH_TONES };
     })();
     // === END CORE: builder-core.js ===
 
@@ -4344,6 +4396,7 @@
         "dir",
         "variables",
         "variableOptions",
+        "variableSources",
         "assignees",
         "artifactRoot",
       ];
@@ -5008,6 +5061,47 @@
                   "W_VARIABLE_OPTION_UNDECLARED",
                   `workspace.variableOptions.${vKey}`,
                   `Variable "${vKey}" in variableOptions is not declared in workspace.variables.`,
+                );
+              }
+            }
+          }
+        }
+
+        if (wsObj && wsObj.variableSources !== undefined) {
+          const vs = wsObj.variableSources;
+          if (!vs || typeof vs !== "object" || Array.isArray(vs)) {
+            add(
+              "error",
+              "E_WORKSPACE_VARIABLE_SOURCES",
+              "workspace.variableSources",
+              "workspace.variableSources must be a mapping of variable names to directory source objects.",
+            );
+          } else {
+            const allowedSrcTypes = new Set(["dirs", "files", "entries"]);
+            for (const [vKey, vSrc] of Object.entries(vs)) {
+              if (!vSrc || typeof vSrc !== "object" || Array.isArray(vSrc)) {
+                add(
+                  "error",
+                  "E_WORKSPACE_VARIABLE_SOURCES",
+                  `workspace.variableSources.${vKey}`,
+                  `workspace.variableSources.${vKey} must be an object with { dir, type }.`,
+                );
+                continue;
+              }
+              if (vSrc.type !== undefined && !allowedSrcTypes.has(String(vSrc.type))) {
+                add(
+                  "error",
+                  "E_VARIABLE_SOURCE_TYPE",
+                  `workspace.variableSources.${vKey}.type`,
+                  `Invalid variable source type "${vSrc.type}". Use "dirs", "files", or "entries".`,
+                );
+              }
+              if (declaredVarSet.size > 0 && !declaredVarSet.has(vKey)) {
+                add(
+                  "warning",
+                  "W_VARIABLE_SOURCE_UNDECLARED",
+                  `workspace.variableSources.${vKey}`,
+                  `Variable "${vKey}" in variableSources is not declared in workspace.variables.`,
                 );
               }
             }
@@ -7304,6 +7398,9 @@ steps:
       diagnostics: [],
       envProfileSource: null,
       workspaceLists: { assignees: [], variables: [], variableOptions: {}, sources: [] },
+      dynamicVariableOptions: {},
+      dynamicVariableDirs: {},
+      dynamicVarResolveSig: '',
       customAgentSteps: new Set(),
       customModelSteps: new Set(),
       runState: {
@@ -9506,6 +9603,7 @@ steps:
         }
 
         renderActiveDiagram();
+        if (typeof refreshDynamicVariableSources === 'function') refreshDynamicVariableSources(false);
         if (typeof broadcastYamlSync === 'function') broadcastYamlSync();
       } catch (err) {
         showToast(`Sync error: ${err.message}`, true);
@@ -10360,18 +10458,36 @@ steps:
       if (el.vbWfDir) el.vbWfDir.value = wfDir;
       const wfVariables = AWF_BUILDER_CORE.getWorkflowVariables(doc);
       const wfVarOpts = AWF_BUILDER_CORE.normalizeVariableOptions(doc.workspace?.variableOptions);
+      const wfVarSources = AWF_BUILDER_CORE.getWorkflowVariableSources(doc);
       const catalogVars = AWF_BUILDER_CORE.normalizeVariableNames(state.workspaceLists?.variables || []);
       const catalogVarOpts = AWF_BUILDER_CORE.normalizeVariableOptions(state.workspaceLists?.variableOptions || {});
       const missingCatalogVars = catalogVars.filter((v) => !wfVariables.includes(v));
       if (el.vbWfVarsList) {
+        const canBrowseServer = window.location.protocol !== 'file:' && !IS_GITHUB_PAGES;
         const varRowsHtml = wfVariables
           .map((v) => {
             const opts = wfVarOpts[v] || [];
+            const src = wfVarSources[v] || null;
+            const dynOpts = state.dynamicVariableOptions?.[v] || [];
             const inheritedOpts = !opts.length && catalogVarOpts[v]?.length ? catalogVarOpts[v] : [];
-            const placeholderTxt = inheritedOpts.length ? `list: ${inheritedOpts.join(', ')}` : 'options: a, b, c';
-            return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] font-mono text-[11px] font-medium border" style="background-color: var(--action-soft); border-color: var(--line); color: var(--action);">
+            const placeholderTxt = inheritedOpts.length
+              ? `list: ${inheritedOpts.join(', ')}`
+              : dynOpts.length
+                ? `${dynOpts.length} from folder`
+                : 'options: a, b, c';
+            const srcType = src?.type || 'dirs';
+            return `<span class="inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-[6px] font-mono text-[11px] font-medium border" style="background-color: var(--action-soft); border-color: var(--line); color: var(--action);">
               <span>{${escapeHtml(v)}}</span>
-              <input type="text" data-var-opts="${escapeHtml(v)}" value="${escapeHtml(opts.join(', '))}" placeholder="${escapeHtml(placeholderTxt)}" title="Selectable value list for {${escapeHtml(v)}} (comma-separated, optional)" class="vb-var-opts-input bg-transparent border-l pl-1.5 text-[10.5px] font-sans w-28 focus:outline-none" style="border-color: var(--line); color: var(--ink-secondary);" />
+              <input type="text" data-var-opts="${escapeHtml(v)}" value="${escapeHtml(opts.join(', '))}" placeholder="${escapeHtml(placeholderTxt)}" title="Static value list for {${escapeHtml(v)}} (comma-separated, optional)" class="vb-var-opts-input bg-transparent border-l pl-1.5 text-[10.5px] font-sans w-24 focus:outline-none" style="border-color: var(--line); color: var(--ink-secondary);" />
+              <span class="inline-flex items-center gap-1 border-l pl-1.5" style="border-color: var(--line);">
+                <input type="text" data-var-src-dir="${escapeHtml(v)}" value="${escapeHtml(src?.dir || '')}" placeholder="folder (e.g. ./features)" title="Scan this folder to auto-populate {${escapeHtml(v)}} options" class="vb-var-src-dir bg-transparent text-[10.5px] font-mono w-28 focus:outline-none" style="color: var(--ink-secondary);" />
+                ${src?.dir ? `<select data-var-src-type="${escapeHtml(v)}" title="Scan entry type" class="vb-var-src-type bg-transparent text-[10px] font-sans focus:outline-none cursor-pointer" style="color: var(--muted);">
+                  <option value="dirs" ${srcType === 'dirs' ? 'selected' : ''}>Folders</option>
+                  <option value="files" ${srcType === 'files' ? 'selected' : ''}>Files</option>
+                  <option value="entries" ${srcType === 'entries' ? 'selected' : ''}>All</option>
+                </select>` : ''}
+                ${canBrowseServer ? `<button type="button" data-browse-var-src="${escapeHtml(v)}" class="vb-browse-var-src opacity-75 hover:opacity-100 cursor-pointer text-[11px]" title="Pick parent folder to scan for {${escapeHtml(v)}}">📁</button>` : ''}
+              </span>
               <button type="button" data-del-var="${escapeHtml(v)}" class="vb-del-wf-var opacity-70 hover:opacity-100 cursor-pointer" title="Remove variable">✕</button>
             </span>`;
           })
@@ -10400,6 +10516,62 @@ steps:
             renderRunVariablesBar();
           });
         });
+        const updateVarSource = (targetVar, dirVal, typeVal) => {
+          if (!state.currentWorkflow || !targetVar) return;
+          if (!state.currentWorkflow.workspace) state.currentWorkflow.workspace = {};
+          const nextSources = AWF_BUILDER_CORE.getWorkflowVariableSources(state.currentWorkflow);
+          const cleanDir = String(dirVal || '').trim();
+          if (cleanDir) {
+            nextSources[targetVar] = {
+              ...(nextSources[targetVar] || {}),
+              dir: cleanDir,
+              type: typeVal === 'files' || typeVal === 'entries' ? typeVal : 'dirs',
+            };
+          } else {
+            delete nextSources[targetVar];
+          }
+          if (Object.keys(nextSources).length > 0) state.currentWorkflow.workspace.variableSources = nextSources;
+          else delete state.currentWorkflow.workspace.variableSources;
+          syncBuilderToYAML(true);
+          refreshDynamicVariableSources(true);
+        };
+        el.vbWfVarsList.querySelectorAll('.vb-var-src-dir').forEach((inp) => {
+          inp.addEventListener('change', () => {
+            const targetVar = inp.dataset.varSrcDir;
+            const existing = AWF_BUILDER_CORE.getVariableSource(state.currentWorkflow, targetVar);
+            updateVarSource(targetVar, inp.value, existing?.type || 'dirs');
+          });
+        });
+        el.vbWfVarsList.querySelectorAll('.vb-var-src-type').forEach((sel) => {
+          sel.addEventListener('change', () => {
+            const targetVar = sel.dataset.varSrcType;
+            const existing = AWF_BUILDER_CORE.getVariableSource(state.currentWorkflow, targetVar);
+            if (!existing?.dir) return;
+            updateVarSource(targetVar, existing.dir, sel.value);
+          });
+        });
+        el.vbWfVarsList.querySelectorAll('.vb-browse-var-src').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetVar = btn.dataset.browseVarSrc;
+            const existing = AWF_BUILDER_CORE.getVariableSource(state.currentWorkflow, targetVar);
+            const initPath =
+              state.dynamicVariableDirs?.[targetVar] ||
+              existing?.dir ||
+              state.currentWorkflow?.workspace?.dir ||
+              state.loadedFolderPath ||
+              '';
+            openFsPicker({
+              mode: 'dir',
+              title: `Select parent folder for {${targetVar}}`,
+              subtitle: `Subfolder names inside this folder will populate the {${targetVar}} dropdown automatically`,
+              initialPath: initPath,
+              onSelect: ({ dir }) => {
+                if (!dir) return;
+                updateVarSource(targetVar, dir, existing?.type || 'dirs');
+              },
+            });
+          });
+        });
         el.vbWfVarsList.querySelectorAll('.vb-del-wf-var').forEach((btn) => {
           btn.addEventListener('click', () => {
             const targetVar = btn.dataset.delVar;
@@ -10411,11 +10583,18 @@ steps:
                 delete state.currentWorkflow.workspace.variableOptions;
               }
             }
+            if (state.currentWorkflow.workspace.variableSources?.[targetVar]) {
+              delete state.currentWorkflow.workspace.variableSources[targetVar];
+              if (Object.keys(state.currentWorkflow.workspace.variableSources).length === 0) {
+                delete state.currentWorkflow.workspace.variableSources;
+              }
+            }
             if (state.currentWorkflow.workspace.variables.length === 0) {
               delete state.currentWorkflow.workspace.variables;
               if (Object.keys(state.currentWorkflow.workspace).length === 0) delete state.currentWorkflow.workspace;
             }
             syncBuilderToYAML(true);
+            refreshDynamicVariableSources(true);
             renderRunVariablesBar();
           });
         });
@@ -11394,7 +11573,7 @@ steps:
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
                   <div class="space-y-1">
                     <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Timeout (sec)</label>
-                    <input type="number" min="1" data-step-idx="${idx}" value="${escapeHtml(step.executor?.budget?.timeoutSec ?? '')}" class="vb-budget-timeout st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="optional (e.g. 300)" />
+                    <input type="number" min="0" data-step-idx="${idx}" value="${step.executor?.budget?.timeoutSec > 0 ? escapeHtml(step.executor.budget.timeoutSec) : ''}" class="vb-budget-timeout st-input w-full px-2.5 py-1.5 font-mono text-[11.5px]" placeholder="unlimited" />
                   </div>
                   <div class="space-y-1">
                     <label class="block text-[10.5px] font-medium" style="color: var(--muted);">Max total runs (bounds.max)</label>
@@ -12306,9 +12485,12 @@ steps:
           if (Number.isFinite(n) && n >= 1) {
             step.executor = step.executor || {};
             step.executor.budget = { ...(step.executor.budget || {}), timeoutSec: n };
-          } else if (step.executor?.budget) {
-            delete step.executor.budget.timeoutSec;
-            if (Object.keys(step.executor.budget).length === 0) delete step.executor.budget;
+          } else {
+            inp.value = '';
+            if (step.executor?.budget) {
+              delete step.executor.budget.timeoutSec;
+              if (Object.keys(step.executor.budget).length === 0) delete step.executor.budget;
+            }
           }
           syncBuilderToYAML(false);
         });
@@ -13108,6 +13290,7 @@ steps:
       renderVisualBuilder();
       renderActiveDiagram();
       maybeCheckWorkflowCheckpoint(false);
+      if (typeof refreshDynamicVariableSources === 'function') refreshDynamicVariableSources(false);
       if (typeof broadcastYamlSync === 'function') broadcastYamlSync();
     }
 
@@ -14509,6 +14692,44 @@ steps:
     // =========================================================================
     // INTERACTIVE WORKFLOW RUNNER (awf HTTP+SSE Backend + Static Dry-Run Fallback)
     // =========================================================================
+    async function refreshDynamicVariableSources(force = false) {
+      const sources = AWF_BUILDER_CORE.getWorkflowVariableSources(state.currentWorkflow);
+      const keys = Object.keys(sources);
+      if (keys.length === 0 || window.location.protocol === 'file:' || IS_GITHUB_PAGES) {
+        const hadAny = Object.keys(state.dynamicVariableOptions || {}).length > 0;
+        state.dynamicVariableOptions = {};
+        state.dynamicVariableDirs = {};
+        state.dynamicVarResolveSig = '';
+        if (hadAny) renderRunVariablesBar();
+        return;
+      }
+      const baseDir = state.currentWorkflow?.workspace?.dir || state.loadedFolderPath || '';
+      const sig = `${baseDir}::${JSON.stringify(sources)}`;
+      if (!force && state.dynamicVarResolveSig === sig) return;
+      state.dynamicVarResolveSig = sig;
+      try {
+        const res = await fetch('./api/variables/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ variableSources: sources, baseDir }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (state.dynamicVarResolveSig !== sig) return;
+        state.dynamicVariableOptions = data?.options && typeof data.options === 'object' ? data.options : {};
+        state.dynamicVariableDirs = data?.resolvedDirs && typeof data.resolvedDirs === 'object' ? data.resolvedDirs : {};
+        renderRunVariablesBar();
+        if (state.authorMode === 'builder') {
+          el.vbWfVarsList?.querySelectorAll('.vb-var-opts-input').forEach((inp) => {
+            const k = inp.dataset.varOpts;
+            if (!inp.value && k && state.dynamicVariableOptions[k]?.length) {
+              inp.placeholder = `${state.dynamicVariableOptions[k].length} from folder`;
+            }
+          });
+        }
+      } catch (_) {}
+    }
+
     function renderRunVariablesBar() {
       const bar = document.getElementById('run-vars-bar');
       const wrap = document.getElementById('run-vars-inputs');
@@ -14519,17 +14740,33 @@ steps:
         return;
       }
       bar.classList.remove('hidden');
+      const varSources = AWF_BUILDER_CORE.getWorkflowVariableSources(state.currentWorkflow);
+      const hasAnySource = Object.keys(varSources).length > 0;
+      const canBrowseServer = window.location.protocol !== 'file:' && !IS_GITHUB_PAGES;
       const sigParts = vars.map((v) => {
-        const opts = AWF_BUILDER_CORE.getVariableValueOptions(state.currentWorkflow, v, state.workspaceLists?.variableOptions);
+        const opts = AWF_BUILDER_CORE.getVariableValueOptions(
+          state.currentWorkflow,
+          v,
+          state.workspaceLists?.variableOptions,
+          state.dynamicVariableOptions
+        );
         return `${v}:${opts.join('|')}`;
       });
-      const nextSig = sigParts.join(';');
+      const nextSig = `${hasAnySource ? 1 : 0};${sigParts.join(';')}`;
       if (wrap.dataset.varsSig === nextSig) return;
       wrap.dataset.varsSig = nextSig;
-      wrap.innerHTML = vars
+      const inputsHtml = vars
         .map((v) => {
-          const opts = AWF_BUILDER_CORE.getVariableValueOptions(state.currentWorkflow, v, state.workspaceLists?.variableOptions);
+          const opts = AWF_BUILDER_CORE.getVariableValueOptions(
+            state.currentWorkflow,
+            v,
+            state.workspaceLists?.variableOptions,
+            state.dynamicVariableOptions
+          );
           const val = state.runState.varValues[v] || '';
+          const browseBtn = canBrowseServer
+            ? `<button type="button" data-run-var-browse="${escapeHtml(v)}" title="Browse folder and use its folder name for {${escapeHtml(v)}}" class="st-btn st-btn--subtle px-1.5 py-0.5 text-[11px] leading-none">📁</button>`
+            : '';
           if (opts.length > 0) {
             const isCustom = val && !opts.includes(val);
             return `<label class="inline-flex items-center gap-1.5 font-mono text-[11px]">
@@ -14540,14 +14777,24 @@ steps:
                 <option value="__CUSTOM__" ${isCustom ? 'selected' : ''}>Custom…</option>
               </select>
               <input type="text" data-run-var="${escapeHtml(v)}" value="${escapeHtml(val)}" placeholder="custom…" class="st-input px-2 py-0.5 w-24 font-mono text-[11px] ${isCustom ? '' : 'hidden'}" />
+              ${browseBtn}
             </label>`;
           }
           return `<label class="inline-flex items-center gap-1.5 font-mono text-[11px]">
             <span style="color: var(--ink-secondary);">{${escapeHtml(v)}}</span>
             <input type="text" data-run-var="${escapeHtml(v)}" value="${escapeHtml(val)}" placeholder="value…" class="st-input px-2 py-0.5 w-28 font-mono text-[11px]" />
+            ${browseBtn}
           </label>`;
         })
         .join('');
+      const refreshBtnHtml =
+        hasAnySource && canBrowseServer
+          ? `<button type="button" id="btn-refresh-run-vars" title="Rescan folders for variable options" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]">↻</button>`
+          : '';
+      wrap.innerHTML = inputsHtml + refreshBtnHtml;
+      wrap.querySelector('#btn-refresh-run-vars')?.addEventListener('click', () => {
+        refreshDynamicVariableSources(true);
+      });
       wrap.querySelectorAll('select[data-run-var-select]').forEach((sel) => {
         sel.addEventListener('change', () => {
           const k = sel.dataset.runVarSelect;
@@ -14569,6 +14816,33 @@ steps:
       wrap.querySelectorAll('input[data-run-var]').forEach((inp) => {
         inp.addEventListener('input', () => {
           state.runState.varValues[inp.dataset.runVar] = inp.value.trim();
+        });
+      });
+      wrap.querySelectorAll('button[data-run-var-browse]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          const k = btn.dataset.runVarBrowse;
+          const src = AWF_BUILDER_CORE.getVariableSource(state.currentWorkflow, k);
+          const initPath =
+            state.dynamicVariableDirs?.[k] ||
+            src?.dir ||
+            state.currentWorkflow?.workspace?.dir ||
+            state.loadedFolderPath ||
+            '';
+          openFsPicker({
+            mode: 'dir',
+            title: `Pick folder for {${k}}`,
+            subtitle: `The selected folder's name will be filled into {${k}}`,
+            initialPath: initPath,
+            onSelect: ({ dir }) => {
+              const name = AWF_BUILDER_CORE.extractPathBasename(dir);
+              if (!name) return;
+              state.runState.varValues[k] = name;
+              wrap.dataset.varsSig = '';
+              renderRunVariablesBar();
+              showToast(`{${k}} = ${name}`);
+            },
+          });
         });
       });
     }

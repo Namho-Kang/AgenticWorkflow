@@ -15,8 +15,14 @@ pub const TOP_KEY_ORDER: &[&str] = &[
     "steps",
 ];
 pub const METADATA_KEY_ORDER: &[&str] = &["id", "name", "version", "description"];
-pub const WORKSPACE_KEY_ORDER: &[&str] =
-    &["dir", "variables", "variableOptions", "assignees", "artifactRoot"];
+pub const WORKSPACE_KEY_ORDER: &[&str] = &[
+    "dir",
+    "variables",
+    "variableOptions",
+    "variableSources",
+    "assignees",
+    "artifactRoot",
+];
 pub const STEP_KEY_ORDER: &[&str] = &[
     "id",
     "name",
@@ -806,6 +812,55 @@ pub fn validate_workflow_doc(
                     "E_WORKSPACE_VARIABLE_OPTIONS",
                     "workspace.variableOptions".to_string(),
                     "workspace.variableOptions must be a mapping of variable names to string arrays."
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(vs_val) = ws_obj.get("variableSources") {
+            if let Some(vs_map) = vs_val.as_object() {
+                for (v_key, v_src_val) in vs_map {
+                    let Some(v_src) = v_src_val.as_object() else {
+                        add(
+                            "error",
+                            "E_WORKSPACE_VARIABLE_SOURCES",
+                            format!("workspace.variableSources.{v_key}"),
+                            format!(
+                                "workspace.variableSources.{v_key} must be an object with {{ dir, type }}."
+                            ),
+                        );
+                        continue;
+                    };
+                    if let Some(t_val) = v_src.get("type") {
+                        let t_str = t_val.as_str().unwrap_or("");
+                        if !matches!(t_str, "dirs" | "files" | "entries") {
+                            add(
+                                "error",
+                                "E_VARIABLE_SOURCE_TYPE",
+                                format!("workspace.variableSources.{v_key}.type"),
+                                format!(
+                                    "Invalid variable source type \"{t_str}\". Use \"dirs\", \"files\", or \"entries\"."
+                                ),
+                            );
+                        }
+                    }
+                    if !declared_vars.is_empty() && !declared_vars.contains(v_key) {
+                        add(
+                            "warning",
+                            "W_VARIABLE_SOURCE_UNDECLARED",
+                            format!("workspace.variableSources.{v_key}"),
+                            format!(
+                                "Variable \"{v_key}\" in variableSources is not declared in workspace.variables."
+                            ),
+                        );
+                    }
+                }
+            } else {
+                add(
+                    "error",
+                    "E_WORKSPACE_VARIABLE_SOURCES",
+                    "workspace.variableSources".to_string(),
+                    "workspace.variableSources must be a mapping of variable names to directory source objects."
                         .to_string(),
                 );
             }

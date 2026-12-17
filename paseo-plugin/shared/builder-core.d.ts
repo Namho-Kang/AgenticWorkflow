@@ -8,18 +8,41 @@ export declare const DEFAULT_RETRY_INSTRUCTION: string;
 export declare function slugifyId(raw: string): string;
 export declare function normalizeAssignees(raw: string[] | string | null | undefined): string[];
 export declare function normalizeVariableNames(raw: string[] | string | null | undefined): string[];
+export interface VariableSourceConfig {
+  dir: string;
+  type: "dirs" | "files" | "entries";
+  pattern?: string;
+  stripExtension?: boolean;
+}
+
 export declare function normalizeVariableOptions(
   raw: Record<string, string[] | string> | null | undefined,
 ): Record<string, string[]>;
+export declare function normalizeVariableSource(
+  raw: VariableSourceConfig | string | null | undefined,
+): VariableSourceConfig | null;
+export declare function normalizeVariableSources(
+  raw: Record<string, VariableSourceConfig | string> | null | undefined,
+): Record<string, VariableSourceConfig>;
+export declare function getWorkflowVariableSources(
+  doc: WorkflowDoc | null | undefined,
+): Record<string, VariableSourceConfig>;
+export declare function getVariableSource(
+  doc: WorkflowDoc | null | undefined,
+  varName: string,
+): VariableSourceConfig | null;
+export declare function extractPathBasename(fullPath: string): string;
 export declare function getWorkflowVariables(doc: WorkflowDoc | null | undefined): string[];
 export declare function getWorkflowVariableOptions(
   doc: WorkflowDoc | null | undefined,
   catalogOptions?: Record<string, string[] | string> | null,
+  dynamicOptions?: Record<string, string[] | string> | null,
 ): Record<string, string[]>;
 export declare function getVariableValueOptions(
   doc: WorkflowDoc | null | undefined,
   varName: string,
   catalogOptions?: Record<string, string[] | string> | null,
+  dynamicOptions?: Record<string, string[] | string> | null,
 ): string[];
 export declare function getWorkflowAssignees(doc: WorkflowDoc | null | undefined): string[];
 export declare function getMergedAssigneeCatalog(

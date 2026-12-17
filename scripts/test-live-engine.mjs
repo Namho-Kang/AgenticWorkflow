@@ -666,6 +666,45 @@ test("Per-step executor.provider override, alias matching, Paseo/map profile res
   assert.equal(diags.filter((d) => d.severity === "error").length, 0, `Unexpected validation error: ${JSON.stringify(diags)}`);
 });
 
+test("workspace.variableSources helpers, extractPathBasename, dynamic option merge, and validation work consistently", async () => {
+  const bc = await import("../core/builder-core.js");
+  const yc = await import("../core/yaml-core.js");
+  const sm = await import("../core/spec-meta.js");
+  const doc = {
+    specVersion: sm.SPEC_VERSION,
+    kind: "AgenticWorkflow",
+    metadata: { id: "feat-flow", name: "Feature Flow" },
+    workspace: {
+      dir: "/tmp/proj",
+      variables: ["feature"],
+      variableOptions: { feature: ["legacy"] },
+      variableSources: { feature: { dir: "./features", type: "dirs" } },
+    },
+    steps: [
+      {
+        id: "plan",
+        trigger: { type: "manual" },
+        executor: { agent: "architect", model: "opus", effort: "high" },
+        instructions: "Plan {feature}",
+        transitions: { on_pass: { goto: "END" } },
+      },
+    ],
+  };
+  assert.deepEqual(bc.getWorkflowVariableSources(doc), { feature: { dir: "./features", type: "dirs" } });
+  assert.deepEqual(bc.getVariableValueOptions(doc, "feature", null, { feature: ["auth", "billing"] }), [
+    "auth",
+    "billing",
+    "legacy",
+  ]);
+  assert.equal(bc.extractPathBasename("/Users/me/proj/features/pcpb_auth/"), "pcpb_auth");
+  const diags = yc.validateWorkflowDoc(doc, { registry: sm.RUNTIME_REGISTRY });
+  assert.equal(diags.filter((d) => d.severity === "error").length, 0);
+  const badDoc = structuredClone(doc);
+  badDoc.workspace.variableSources.feature.type = "invalid";
+  const badDiags = yc.validateWorkflowDoc(badDoc, { registry: sm.RUNTIME_REGISTRY });
+  assert.ok(badDiags.some((d) => d.code === "E_VARIABLE_SOURCE_TYPE"));
+});
+
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {
   const res = syncCore({ checkOnly: true, quiet: true });
   assert.equal(res.ok, true, `Out-of-sync targets: ${res.drifted.join(", ")}. Run node scripts/sync-core.mjs`);

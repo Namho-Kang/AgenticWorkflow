@@ -672,7 +672,8 @@ export class AwfBridgeManager {
     const reqProvider = typeof params.provider === "string" ? params.provider : null;
     const reqModel = typeof params.model === "string" ? params.model : "";
     const reqEffort = typeof params.effort === "string" ? params.effort : "";
-    const timeoutSec = Math.max(10, Number(params.timeoutSec) || 300);
+    const rawTimeout = Number(params.timeoutSec);
+    const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.max(10, Math.floor(rawTimeout)) : 0;
     const labels = (params.labels && typeof params.labels === "object"
       ? params.labels
       : {}) as Record<string, string>;
@@ -770,22 +771,24 @@ export class AwfBridgeManager {
 
     const callState: ActiveAgentCall = { callId, cancelled: false };
     this.activeAgentCalls.set(callId, callState);
-    const deadline = Date.now() + timeoutSec * 1000;
+    const deadline = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : null;
 
     const isDone = () => Boolean(callState.cancelled || callState.manualDone);
     try {
       while (!isDone()) {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) {
-          return {
-            ok: false,
-            outputText: "",
-            error: `Step "${stepId}" timed out after ${timeoutSec}s`,
-            agentId: handle.id,
-          };
+        let sliceMs = 10_000;
+        if (deadline !== null) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) {
+            return {
+              ok: false,
+              outputText: "",
+              error: `Step "${stepId}" timed out after ${timeoutSec}s`,
+              agentId: handle.id,
+            };
+          }
+          sliceMs = Math.min(remainingMs, 10_000);
         }
-
-        const sliceMs = Math.min(remainingMs, 10_000);
         const waitPromise = handle.waitForFinish(sliceMs).catch((err) => ({
           status: "error" as const,
           final: null,
@@ -839,7 +842,7 @@ export class AwfBridgeManager {
             status: "blocked",
             message: `Agent "${title}" is waiting for permission approval in Paseo.`,
           });
-          while (!callState.cancelled && !callState.manualDone && Date.now() < deadline) {
+          while (!isDone() && (deadline === null || Date.now() < deadline)) {
             const sleeper = sleepAbortable(1000);
             callState.wake = sleeper.wake;
             await sleeper.promise;

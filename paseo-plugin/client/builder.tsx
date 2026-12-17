@@ -56,6 +56,8 @@ import {
   normalizeAssignees,
   normalizeVariableNames,
   normalizeVariableOptions,
+  getWorkflowVariableSources,
+  getVariableSource,
   getWorkflowVariables,
   getWorkflowAssignees,
   getStepAssigneeOptions,
@@ -1464,20 +1466,47 @@ export function WorkflowBuilderCore({
               {(() => {
                 const wfVars = getWorkflowVariables(doc);
                 const wfVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
+                const wfVarSources = getWorkflowVariableSources(doc);
                 const catalogVars = normalizeVariableNames(workspaceLists?.variables ?? []);
                 const catalogVarOpts = normalizeVariableOptions(workspaceLists?.variableOptions ?? {});
                 const missingCatalogVars = catalogVars.filter((v) => !wfVars.includes(v));
+                const updateVarSource = (
+                  vKey: string,
+                  dirVal: string,
+                  typeVal: "dirs" | "files" | "entries",
+                ) => {
+                  updateDoc((prev) => {
+                    const nextSources = getWorkflowVariableSources(prev);
+                    const cleanDir = dirVal.trim();
+                    if (cleanDir) {
+                      nextSources[vKey] = {
+                        ...(nextSources[vKey] ?? {}),
+                        dir: cleanDir,
+                        type: typeVal,
+                      };
+                    } else {
+                      delete nextSources[vKey];
+                    }
+                    const ws = { ...(prev.workspace ?? {}) };
+                    if (Object.keys(nextSources).length > 0) ws.variableSources = nextSources;
+                    else delete ws.variableSources;
+                    return { ...prev, workspace: ws };
+                  });
+                };
                 return (
                   <View style={{ gap: 6 }}>
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
                       {wfVars.map((v) => {
                         const opts = wfVarOpts[v] ?? [];
+                        const src = wfVarSources[v];
+                        const srcType: "dirs" | "files" | "entries" = src?.type ?? "dirs";
                         const inherited = opts.length === 0 ? (catalogVarOpts[v] ?? []) : [];
                         return (
                           <View
                             key={v}
                             style={{
                               flexDirection: "row",
+                              flexWrap: "wrap",
                               alignItems: "center",
                               gap: 6,
                               paddingHorizontal: 8,
@@ -1509,7 +1538,21 @@ export function WorkflowBuilderCore({
                               placeholderTextColor={theme.colors.foregroundMuted}
                               style={{
                                 ...inputStyle,
-                                minWidth: 96,
+                                minWidth: 88,
+                                paddingVertical: 2,
+                                paddingHorizontal: 6,
+                                fontSize: 11,
+                              }}
+                            />
+                            <TextInput
+                              value={src?.dir ?? ""}
+                              onChangeText={(txt) => updateVarSource(v, txt, srcType)}
+                              placeholder="folder (e.g. ./features)"
+                              autoCapitalize="none"
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              style={{
+                                ...inputStyle,
+                                minWidth: 112,
                                 paddingVertical: 2,
                                 paddingHorizontal: 6,
                                 fontSize: 11,
@@ -1517,17 +1560,64 @@ export function WorkflowBuilderCore({
                             />
                             <Pressable
                               accessibilityRole="button"
+                              accessibilityLabel={`Browse folder source for ${v}`}
+                              onPress={() =>
+                                setFsPickerState({
+                                  title: `Parent folder for {${v}}`,
+                                  currentPath: src?.dir || doc.workspace?.dir || effectiveCwd || "",
+                                  onSelect: (dir) => updateVarSource(v, dir, srcType),
+                                })
+                              }
+                              style={{
+                                paddingHorizontal: 6,
+                                paddingVertical: 2,
+                                borderRadius: 5,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              }}
+                            >
+                              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>📁</Text>
+                            </Pressable>
+                            {src?.dir ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  const order: Array<"dirs" | "files" | "entries"> = ["dirs", "files", "entries"];
+                                  const nextType = order[(order.indexOf(srcType) + 1) % order.length];
+                                  updateVarSource(v, src.dir, nextType);
+                                }}
+                                style={{
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 2,
+                                  borderRadius: 5,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface1,
+                                }}
+                              >
+                                <Text style={{ fontSize: 10.5, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+                                  {srcType === "dirs" ? "Folders" : srcType === "files" ? "Files" : "All"}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            <Pressable
+                              accessibilityRole="button"
                               accessibilityLabel={`Remove variable ${v}`}
                               onPress={() =>
                                 updateDoc((prev) => {
                                   const nextMap = normalizeVariableOptions(prev.workspace?.variableOptions);
                                   delete nextMap[v];
+                                  const nextSources = getWorkflowVariableSources(prev);
+                                  delete nextSources[v];
                                   const ws = {
                                     ...(prev.workspace ?? {}),
                                     variables: (prev.workspace?.variables ?? []).filter((x) => x !== v),
                                   };
                                   if (Object.keys(nextMap).length > 0) ws.variableOptions = nextMap;
                                   else delete ws.variableOptions;
+                                  if (Object.keys(nextSources).length > 0) ws.variableSources = nextSources;
+                                  else delete ws.variableSources;
                                   return { ...prev, workspace: ws };
                                 })
                               }
@@ -3239,12 +3329,12 @@ export function WorkflowBuilderCore({
                                     <Text style={labelStyle}>Timeout (sec)</Text>
                                     <TextInput
                                       value={
-                                        step.executor?.budget?.timeoutSec != null
+                                        step.executor?.budget?.timeoutSec != null && step.executor.budget.timeoutSec > 0
                                           ? String(step.executor.budget.timeoutSec)
                                           : ""
                                       }
                                       keyboardType="numeric"
-                                      placeholder="optional (e.g. 300)"
+                                      placeholder="unlimited"
                                       placeholderTextColor={theme.colors.foregroundMuted}
                                       onChangeText={(text) => {
                                         const n = parseInt(text, 10);

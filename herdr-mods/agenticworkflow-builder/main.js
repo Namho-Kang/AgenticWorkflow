@@ -54,6 +54,8 @@ import {
   normalizeAssignees,
   normalizeVariableNames,
   normalizeVariableOptions,
+  getWorkflowVariableSources,
+  getVariableSource,
   getWorkflowVariables,
   getWorkflowAssignees,
   getStepAssigneeOptions,
@@ -179,6 +181,9 @@ export default class AgenticWorkflowBuilder extends View {
     this.editingVarOptsName = null;
     this.varOptsInput = InputState.new({ value: "", placeholder: "dev, staging, prod" });
     this.varOptsInput.on("submit", (_e, cx) => this.saveVariableOptions(cx));
+    this.varSrcDirInput = InputState.new({ value: "", placeholder: "./features (auto-load folder names)" });
+    this.varSrcDirInput.on("submit", (_e, cx) => this.saveVariableOptions(cx));
+    this.varSrcType = "dirs";
     this.workspaceLists = { assignees: [], variables: [], variableOptions: {}, sources: [] };
 
     this.assigneeInput = InputState.new({ value: "", placeholder: "Alice, QA" });
@@ -561,7 +566,19 @@ export default class AgenticWorkflowBuilder extends View {
     }
     this.editingVarOptsName = v;
     const opts = normalizeVariableOptions(doc.workspace?.variableOptions)[v] || [];
+    const src = getVariableSource(doc, v);
     this.varOptsInput.set_value(opts.join(", "));
+    this.varSrcDirInput.set_value(src?.dir || "");
+    this.varSrcType = src?.type || "dirs";
+    cx.notify();
+  }
+
+  async browseVariableSourceDir(cx) {
+    const targetVar = this.editingVarOptsName;
+    if (!targetVar) return;
+    const folder = await pickFolder({ prompt: `Select parent folder to scan for {${targetVar}}` });
+    if (!folder) return;
+    this.varSrcDirInput.set_value(folder);
     cx.notify();
   }
 
@@ -569,6 +586,8 @@ export default class AgenticWorkflowBuilder extends View {
     const targetVar = this.editingVarOptsName;
     if (!targetVar) return;
     const parsed = normalizeAssignees(this.varOptsInput.value());
+    const srcDir = String(this.varSrcDirInput.value() || "").trim();
+    const srcType = this.varSrcType === "files" || this.varSrcType === "entries" ? this.varSrcType : "dirs";
     this.mutateDoc((doc) => {
       doc.workspace = doc.workspace || { dir: "" };
       const nextMap = normalizeVariableOptions(doc.workspace.variableOptions);
@@ -576,6 +595,15 @@ export default class AgenticWorkflowBuilder extends View {
       else delete nextMap[targetVar];
       if (Object.keys(nextMap).length > 0) doc.workspace.variableOptions = nextMap;
       else delete doc.workspace.variableOptions;
+
+      const nextSources = getWorkflowVariableSources(doc);
+      if (srcDir) {
+        nextSources[targetVar] = { ...(nextSources[targetVar] || {}), dir: srcDir, type: srcType };
+      } else {
+        delete nextSources[targetVar];
+      }
+      if (Object.keys(nextSources).length > 0) doc.workspace.variableSources = nextSources;
+      else delete doc.workspace.variableSources;
     }, cx);
     this.editingVarOptsName = null;
     cx.notify();
@@ -588,6 +616,10 @@ export default class AgenticWorkflowBuilder extends View {
       if (doc.workspace?.variableOptions?.[v]) {
         delete doc.workspace.variableOptions[v];
         if (Object.keys(doc.workspace.variableOptions).length === 0) delete doc.workspace.variableOptions;
+      }
+      if (doc.workspace?.variableSources?.[v]) {
+        delete doc.workspace.variableSources[v];
+        if (Object.keys(doc.workspace.variableSources).length === 0) delete doc.workspace.variableSources;
       }
     }, cx);
   }
@@ -1264,6 +1296,7 @@ export default class AgenticWorkflowBuilder extends View {
                 .child(
                   (() => {
                     const wfVarOpts = normalizeVariableOptions(doc.workspace?.variableOptions);
+                    const wfVarSources = getWorkflowVariableSources(doc);
                     const catalogVars = normalizeVariableNames(this.workspaceLists?.variables || []);
                     const catalogVarOpts = normalizeVariableOptions(this.workspaceLists?.variableOptions || {});
                     const missingCatalogVars = catalogVars.filter((v) => !vars.includes(v));
@@ -1285,12 +1318,14 @@ export default class AgenticWorkflowBuilder extends View {
                           .children(
                             vars.map((v) => {
                               const opts = wfVarOpts[v] || [];
+                              const src = wfVarSources[v];
+                              const srcTag = src?.dir ? ` 📁 ${src.dir}` : "";
                               const optsTag = opts.length > 0 ? ` [${opts.slice(0, 2).join(", ")}${opts.length > 2 ? "…" : ""}]` : "";
                               return h_flex().id(`var-chip-${v}`).items_center().gap(4).px(6).py(2).rounded(5).bg("#3b82f626")
                                 .child(
                                   div().id(`var-opts-${v}`).text_color("#93c5fd").text_size(10.5).cursor_pointer()
                                     .on_click((_, cx) => this.openVariableOptionsEditor(v, doc, cx))
-                                    .child(`{${v}}${optsTag}`)
+                                    .child(`{${v}}${srcTag}${optsTag}`)
                                 )
                                 .child(
                                   div().id(`var-del-${v}`).text_color("#93c5fd").text_size(10.5).cursor_pointer()
@@ -1329,11 +1364,23 @@ export default class AgenticWorkflowBuilder extends View {
                       )
                       .when(Boolean(this.editingVarOptsName && vars.includes(this.editingVarOptsName)), (el) =>
                         el.child(
-                          h_flex().items_center().gap(6).px(6).py(4).rounded(6).bg("#0f1116").border_1().border_color("#242832")
-                            .child(div().text_size(10.5).text_color("#93c5fd").child(`{${this.editingVarOptsName}} options:`))
-                            .child(div().flex_1().min_w(0).bg("#1d2027").rounded(5).px(6).py(2).child(Input.new(this.varOptsInput)))
-                            .child(this.pill("btn-save-var-opts", "Save", true, (_, cx) => this.saveVariableOptions(cx)))
-                            .child(this.pill("btn-cancel-var-opts", "✕", false, (_, cx) => { this.editingVarOptsName = null; cx.notify(); }))
+                          v_flex().gap(5).px(6).py(5).rounded(6).bg("#0f1116").border_1().border_color("#242832")
+                            .child(
+                              h_flex().items_center().gap(6)
+                                .child(div().text_size(10.5).text_color("#93c5fd").child(`{${this.editingVarOptsName}} options:`))
+                                .child(div().flex_1().min_w(0).bg("#1d2027").rounded(5).px(6).py(2).child(Input.new(this.varOptsInput)))
+                                .child(this.pill("btn-save-var-opts", "Save", true, (_, cx) => this.saveVariableOptions(cx)))
+                                .child(this.pill("btn-cancel-var-opts", "✕", false, (_, cx) => { this.editingVarOptsName = null; cx.notify(); }))
+                            )
+                            .child(
+                              h_flex().items_center().gap(6)
+                                .child(div().text_size(10.5).text_color("#94a3b8").child("From folder:"))
+                                .child(div().flex_1().min_w(0).bg("#1d2027").rounded(5).px(6).py(2).child(Input.new(this.varSrcDirInput)))
+                                .child(this.pill("btn-browse-var-src", "Browse…", false, (_, cx) => cx.spawn((cx) => this.browseVariableSourceDir(cx))))
+                                .child(this.pill("btn-var-src-dirs", "Folders", this.varSrcType === "dirs", (_, cx) => { this.varSrcType = "dirs"; cx.notify(); }))
+                                .child(this.pill("btn-var-src-files", "Files", this.varSrcType === "files", (_, cx) => { this.varSrcType = "files"; cx.notify(); }))
+                                .child(this.pill("btn-var-src-entries", "All", this.varSrcType === "entries", (_, cx) => { this.varSrcType = "entries"; cx.notify(); }))
+                            )
                         )
                       );
                   })()
@@ -2222,7 +2269,7 @@ export default class AgenticWorkflowBuilder extends View {
                                                   step.id,
                                                   0,
                                                   step.executor?.budget?.timeoutSec > 0 ? String(step.executor.budget.timeoutSec) : "",
-                                                  "none (default)"
+                                                  "unlimited"
                                                 )
                                               )
                                             )

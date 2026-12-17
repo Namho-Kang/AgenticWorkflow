@@ -75,11 +75,62 @@ export function normalizeVariableOptions(raw) {
   return out;
 }
 
+export function normalizeVariableSource(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const dir = raw.trim();
+    return dir ? { dir, type: "dirs" } : null;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+  const dir = typeof raw.dir === "string" ? raw.dir.trim() : "";
+  const rawType = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "dirs";
+  const type = rawType === "files" || rawType === "entries" ? rawType : "dirs";
+  const pattern = typeof raw.pattern === "string" ? raw.pattern.trim() : "";
+  const stripExtension = Boolean(raw.stripExtension);
+  if (!dir && !pattern && rawType === "dirs" && !stripExtension) return null;
+  const out = { dir, type };
+  if (pattern) out.pattern = pattern;
+  if (stripExtension) out.stripExtension = true;
+  return out;
+}
+
+export function normalizeVariableSources(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawKey, rawSrc] of Object.entries(raw)) {
+    const key = normalizeVariableNames([rawKey])[0];
+    if (!key) continue;
+    const norm = normalizeVariableSource(rawSrc);
+    if (norm) out[key] = norm;
+  }
+  return out;
+}
+
+export function getWorkflowVariableSources(doc) {
+  return {
+    ...normalizeVariableSources(doc?.workspace?.variable_sources),
+    ...normalizeVariableSources(doc?.workspace?.variableSources),
+  };
+}
+
+export function getVariableSource(doc, varName) {
+  const key = normalizeVariableNames([varName])[0];
+  if (!key) return null;
+  return getWorkflowVariableSources(doc)[key] || null;
+}
+
+export function extractPathBasename(fullPath) {
+  const cleaned = String(fullPath || "").trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
 export function getWorkflowVariables(doc) {
   return normalizeVariableNames(doc?.workspace?.variables);
 }
 
-export function getWorkflowVariableOptions(doc, catalogOptions = null) {
+export function getWorkflowVariableOptions(doc, catalogOptions = null, dynamicOptions = null) {
   const merged = {};
   const addMap = (src) => {
     const norm = normalizeVariableOptions(src);
@@ -87,16 +138,17 @@ export function getWorkflowVariableOptions(doc, catalogOptions = null) {
       merged[k] = normalizeAssignees([...(merged[k] || []), ...vals]);
     }
   };
+  addMap(dynamicOptions);
   addMap(doc?.workspace?.variableOptions);
   addMap(doc?.workspace?.variable_options);
   addMap(catalogOptions);
   return merged;
 }
 
-export function getVariableValueOptions(doc, varName, catalogOptions = null) {
+export function getVariableValueOptions(doc, varName, catalogOptions = null, dynamicOptions = null) {
   const key = normalizeVariableNames([varName])[0];
   if (!key) return [];
-  const map = getWorkflowVariableOptions(doc, catalogOptions);
+  const map = getWorkflowVariableOptions(doc, catalogOptions, dynamicOptions);
   return map[key] || [];
 }
 

@@ -11,6 +11,7 @@ import {
   workflowParseRpc,
   workflowProvidersRpc,
   workflowResetRunRpc,
+  workflowResolveVariablesRpc,
   workflowRunRpc,
   workflowRunStateRpc,
   workflowSaveRpc,
@@ -298,6 +299,23 @@ export default function contribute(server: PluginServerContext) {
       mode: input.mode,
       provider: input.provider,
       providersCatalog,
+    });
+  });
+
+  server.handle(workflowResolveVariablesRpc, async (input, ctx) => {
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    return bridge.call<{
+      ok: boolean;
+      baseDir?: string;
+      options: Record<string, string[]>;
+      resolvedDirs: Record<string, string>;
+    }>("variables.resolve", {
+      cwd,
+      baseDir: input.baseDir,
+      variableSources: input.variableSources,
     });
   });
 

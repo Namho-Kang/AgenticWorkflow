@@ -203,6 +203,9 @@ export default class AgenticWorkflowCanvas extends View {
     this.varInputs = new Map();
     this.varSyncPending = false;
     this.syncingInputs = false;
+    this.dynamicVariableOptions = {};
+    this.dynamicVariableDirs = {};
+    this.dynamicVarResolveSig = "";
     this.rejectInput = InputState.new({ value: "", placeholder: "Reject comment (optional)…" });
     this.resumableCheckpoint = null;
     this.activeDetachedRun = null;
@@ -452,7 +455,66 @@ export default class AgenticWorkflowCanvas extends View {
     } catch (_) {}
   }
 
+  async refreshDynamicVariableSources(doc, cx, force = false) {
+    if (checking()) return;
+    const sources =
+      (doc?.workspace?.variableSources && typeof doc.workspace.variableSources === "object"
+        ? doc.workspace.variableSources
+        : doc?.workspace?.variable_sources && typeof doc.workspace.variable_sources === "object"
+          ? doc.workspace.variable_sources
+          : null);
+    if (!sources || Object.keys(sources).length === 0) {
+      const had = Object.keys(this.dynamicVariableOptions || {}).length > 0;
+      this.dynamicVariableOptions = {};
+      this.dynamicVariableDirs = {};
+      this.dynamicVarResolveSig = "";
+      if (had && cx) cx.notify();
+      return;
+    }
+    const baseDir = this.resolveWorkingDir(getOrInitSharedState()) || REPO_ROOT;
+    const sig = `${baseDir}::${JSON.stringify(sources)}`;
+    if (!force && this.dynamicVarResolveSig === sig) return;
+    this.dynamicVarResolveSig = sig;
+    try {
+      const res = await exec(AWF_BIN, [
+        "yaml",
+        "resolve-vars",
+        "--sources-json",
+        JSON.stringify(sources),
+        "--base-dir",
+        baseDir,
+      ]);
+      if (res.code === 0 && res.stdout) {
+        const parsed = JSON.parse(res.stdout);
+        if (this.dynamicVarResolveSig === sig) {
+          this.dynamicVariableOptions = parsed?.options && typeof parsed.options === "object" ? parsed.options : {};
+          this.dynamicVariableDirs = parsed?.resolvedDirs && typeof parsed.resolvedDirs === "object" ? parsed.resolvedDirs : {};
+          if (cx) cx.notify();
+        }
+      }
+    } catch (_) {}
+  }
+
+  async browseVariableFolder(varName, cx) {
+    if (checking() || !varName) return;
+    const folder = await pickFolder({ prompt: `Pick folder for {${varName}} (folder name will be used)` });
+    if (!folder) return;
+    const cleaned = String(folder).trim().replace(/[\\/]+$/, "");
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    const name = parts[parts.length - 1] || "";
+    if (!name) return;
+    const inp = this.varInputs.get(varName);
+    if (inp) {
+      try { inp.set_value(name); } catch (_) {}
+    }
+    updateSharedState({ varValues: { ...(getOrInitSharedState().varValues || {}), [varName]: name } });
+    if (cx) cx.notify();
+  }
+
   syncVarInputs(doc, varValues = {}, cx = null, { syncValues = false, prune = false, notifyOnChange = false } = {}) {
+    if (cx && !checking()) {
+      cx.spawn((spawnCx) => this.refreshDynamicVariableSources(doc, spawnCx, false));
+    }
     const vars = Array.isArray(doc?.workspace?.variables) ? doc.workspace.variables : [];
     const varSet = new Set(vars);
     let changed = false;
@@ -1982,14 +2044,19 @@ export default class AgenticWorkflowCanvas extends View {
         })()
       )
       // Editable Run Variables Bar (live inputs synced into shared varValues; NEVER calls InputState.new in render!)
-      .when(docVars.length > 0, (el) =>
-        el.child(
+      .when(docVars.length > 0, (el) => {
+        const hasVarSources = Boolean(
+          (doc?.workspace?.variableSources && Object.keys(doc.workspace.variableSources).length > 0) ||
+          (doc?.workspace?.variable_sources && Object.keys(doc.workspace.variable_sources).length > 0)
+        );
+        return el.child(
           h_flex().px(12).py(6).gap(8).items_center().flex_wrap().bg("#121418").border_b_1().border_color(t.border).flex_none()
             .child(div().text_size(10.5).text_color("#848c99").child("Variables:"))
             .children(
               docVars.map((v) => {
                 const inp = this.varInputs.get(v);
                 const rawOpts = [
+                  ...(Array.isArray(this.dynamicVariableOptions?.[v]) ? this.dynamicVariableOptions[v] : []),
                   ...(Array.isArray(doc.workspace?.variableOptions?.[v]) ? doc.workspace.variableOptions[v] : []),
                   ...(Array.isArray(doc.workspace?.variable_options?.[v]) ? doc.workspace.variable_options[v] : []),
                   ...(Array.isArray(st.workspaceLists?.variableOptions?.[v]) ? st.workspaceLists.variableOptions[v] : []),
@@ -2028,11 +2095,43 @@ export default class AgenticWorkflowCanvas extends View {
                           .child(Input.new(inp))
                       : div().w(116).bg("#111318").rounded(4).px(5).py(2).text_size(10.5).text_color("#64748b").truncate()
                           .child(curVal || "…")
+                  )
+                  .child(
+                    div()
+                      .id(`rv-browse-${v}`)
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg("#1d2027")
+                      .border_1()
+                      .border_color("#2d323e")
+                      .text_size(10)
+                      .text_color("#cbd5e1")
+                      .cursor_pointer()
+                      .on_click((_, cx) => cx.spawn((spawnCx) => this.browseVariableFolder(v, spawnCx)))
+                      .child("📁")
                   );
               })
             )
-        )
-      )
+            .when(hasVarSources, (r) =>
+              r.child(
+                div()
+                  .id("rv-refresh-sources")
+                  .px(6)
+                  .py(2)
+                  .rounded(4)
+                  .bg("#1d2027")
+                  .border_1()
+                  .border_color("#2d323e")
+                  .text_size(10)
+                  .text_color("#cbd5e1")
+                  .cursor_pointer()
+                  .on_click((_, cx) => cx.spawn((spawnCx) => this.refreshDynamicVariableSources(doc, spawnCx, true)))
+                  .child("↻")
+              )
+            )
+        );
+      })
       // Main Viewport: Kanban Board OR 2D Pannable/Scrollable Flow Canvas
       .child(
         this.viewMode === "kanban"

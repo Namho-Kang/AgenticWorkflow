@@ -74,6 +74,24 @@
           },
           "description": "Optional selectable candidate values per workspace variable (e.g., { env: ['dev', 'staging', 'prod'] })."
         },
+        "variableSources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "dir": { "type": "string" },
+              "type": {
+                "type": "string",
+                "enum": ["dirs", "files", "entries"],
+                "default": "dirs"
+              },
+              "pattern": { "type": "string" },
+              "stripExtension": { "type": "boolean" }
+            }
+          },
+          "description": "Dynamic directory scan sources per workspace variable (e.g., { feature: { dir: './features', type: 'dirs' } })."
+        },
         "assignees": {
           "type": "array",
           "items": {
@@ -236,7 +254,11 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "timeoutSec": { "type": "integer", "minimum": 1 },
+            "timeoutSec": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional step timeout in seconds. Omit or set to 0 for unlimited (no timeout)."
+            },
             "maxTokens": { "type": "integer", "minimum": 1 }
           }
         }

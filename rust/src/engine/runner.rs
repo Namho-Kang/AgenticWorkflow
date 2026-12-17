@@ -239,7 +239,7 @@ fn load_runtime_catalog(cwd: &str, repo_root: Option<&str>, override_cat: Option
 
 async fn run_git_capture(args: &[&str], cwd: &str) -> (bool, String) {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let out = run_streaming_command("git", &owned, cwd, Duration::from_secs(5), None, |_, _| {}).await;
+    let out = run_streaming_command("git", &owned, cwd, Some(Duration::from_secs(5)), None, |_, _| {}).await;
     (out.ok, out.stdout)
 }
 
@@ -826,8 +826,7 @@ fn execute_workflow_boxed(
                 let timeout_sec = effective_step
                     .pointer("/executor/budget/timeoutSec")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(DEFAULT_STEP_TIMEOUT_SEC)
-                    .max(1);
+                    .unwrap_or(DEFAULT_STEP_TIMEOUT_SEC);
                 let agent_name = effective_step
                     .pointer("/executor/agent")
                     .or_else(|| effective_step.pointer("/executor/role"))
@@ -1404,7 +1403,12 @@ fn execute_workflow_boxed(
                             )
                             .await;
                         } else if !cmd_sub.trim().is_empty() {
-                            let shell_timeout = timeout_sec.min(300) * 1000;
+                            let gate_timeout_sec = gate.get("timeoutSec").and_then(|v| v.as_u64());
+                            let shell_timeout = match gate_timeout_sec {
+                                Some(0) => 0,
+                                Some(s) => s.saturating_mul(1000),
+                                None => timeout_sec.saturating_mul(1000),
+                            };
                             let res = run_shell_gate(
                                 &cmd_sub,
                                 &self.effective_cwd,
@@ -1509,7 +1513,7 @@ fn execute_workflow_boxed(
                                 runtime_id: resolved_rt.id.clone(),
                                 binary: resolved_rt.binary.clone(),
                                 profile: resolved_rt.profile.clone(),
-                                timeout_sec: timeout_sec.min(180),
+                                timeout_sec,
                                 for_each_index: None,
                                 tab_title: format!("{step_id}:judge"),
                                 labels: HashMap::new(),

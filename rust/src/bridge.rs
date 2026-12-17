@@ -132,7 +132,7 @@ impl BridgeState {
         );
     }
 
-    async fn reverse_rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    async fn reverse_rpc(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
         let id = format!("awf_{}", self.out_seq.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending_outbound
@@ -145,13 +145,19 @@ impl BridgeState {
             "method": method,
             "params": params,
         }));
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Reverse RPC channel closed".to_string()),
-            Err(_) => {
-                self.pending_outbound.lock().unwrap().remove(&id);
-                Err(format!("Reverse RPC \"{method}\" timed out"))
-            }
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Reverse RPC channel closed".to_string()),
+                Err(_) => {
+                    self.pending_outbound.lock().unwrap().remove(&id);
+                    Err(format!("Reverse RPC \"{method}\" timed out"))
+                }
+            },
+            None => match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("Reverse RPC channel closed".to_string()),
+            },
         }
     }
 
@@ -254,7 +260,11 @@ impl StepExecutor for PaseoBridgeExecutor {
             "metadata": req.metadata,
         });
 
-        let wait_timeout = Duration::from_secs(req.timeout_sec + 30);
+        let wait_timeout = if req.timeout_sec > 0 {
+            Some(Duration::from_secs(req.timeout_sec + 30))
+        } else {
+            None
+        };
         let rpc_res = self
             .bridge
             .reverse_rpc("executor.run_agent", payload, wait_timeout)
@@ -628,7 +638,7 @@ async fn start_workspace_run(bridge: Arc<BridgeState>, params: Value) -> Result<
             .reverse_rpc(
                 "executor.resolve_providers",
                 json!({ "workspaceKey": ws_key, "cwd": ws_cwd.to_string_lossy() }),
-                Duration::from_secs(10),
+                Duration::from_secs(10).into(),
             )
             .await
         {
@@ -1045,82 +1055,45 @@ async fn handle_inbound_rpc(
             }
         }
         "fs.list" => {
-            let home = home_dir();
             let base_cwd = PathBuf::from(params.get("cwd").and_then(|v| v.as_str()).unwrap_or("."));
             let raw_path = params
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim())
                 .unwrap_or("");
-            let requested = if raw_path.is_empty() {
-                base_cwd.clone()
-            } else {
-                let exp = expand_user_path(raw_path);
-                if exp.is_absolute() { exp } else { base_cwd.join(exp) }
+            Ok(crate::env_detect::list_directory_entries(raw_path, &base_cwd))
+        }
+        "variables.resolve" => {
+            let base_cwd = PathBuf::from(params.get("cwd").and_then(|v| v.as_str()).unwrap_or("."));
+            let raw_base = params
+                .get("baseDir")
+                .or_else(|| params.pointer("/doc/workspace/dir"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let base_dir = match raw_base {
+                Some(raw) => {
+                    let exp = expand_user_path(raw);
+                    if exp.is_absolute() {
+                        exp
+                    } else {
+                        base_cwd.join(exp)
+                    }
+                }
+                None => base_cwd,
             };
-            let mut probe = requested;
-            while !probe.exists() {
-                match probe.parent() {
-                    Some(p) if p != probe => probe = p.to_path_buf(),
-                    _ => break,
-                }
-            }
-            let mut target = std::fs::canonicalize(&probe).unwrap_or(probe);
-            if target.exists() && !target.is_dir() {
-                if let Some(p) = target.parent() {
-                    target = p.to_path_buf();
-                }
-            }
-            let mut entries_list = Vec::new();
-            let err_msg = match std::fs::read_dir(&target) {
-                Err(e) => Some(e.to_string()),
-                Ok(rd) => {
-                    let mut items: Vec<(bool, String, Value)> = rd
-                        .filter_map(|e| e.ok())
-                        .filter_map(|e| {
-                            let name = e.file_name().to_string_lossy().to_string();
-                            if name == "node_modules" || name == ".DS_Store" {
-                                return None;
-                            }
-                            if name.starts_with('.') && name != ".agenticWorkflows" {
-                                return None;
-                            }
-                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                            Some((
-                                is_dir,
-                                name.clone(),
-                                json!({
-                                    "name": name,
-                                    "path": e.path().to_string_lossy(),
-                                    "type": if is_dir { "dir" } else { "file" },
-                                }),
-                            ))
-                        })
-                        .collect();
-                    items.sort_by(|a, b| match (a.0, b.0) {
-                        (true, false) => std::cmp::Ordering::Less,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        _ => a.1.cmp(&b.1),
-                    });
-                    entries_list = items.into_iter().map(|x| x.2).collect();
-                    None
-                }
-            };
-            let parent = target
-                .parent()
-                .filter(|p| *p != target.as_path())
-                .map(|p| p.to_string_lossy().to_string());
-            let mut res = json!({
-                "path": target.to_string_lossy(),
-                "parent": parent,
-                "home": home.to_string_lossy(),
-                "cwd": base_cwd.to_string_lossy(),
-                "entries": entries_list,
-            });
-            if let Some(em) = err_msg {
-                res.as_object_mut().unwrap().insert("error".to_string(), Value::String(em));
-            }
-            Ok(res)
+            let sources_val = params
+                .get("variableSources")
+                .or_else(|| params.pointer("/doc/workspace/variableSources"))
+                .or_else(|| params.pointer("/doc/workspace/variable_sources"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let resolved = crate::env_detect::resolve_variable_sources(&sources_val, &base_dir);
+            Ok(json!({
+                "ok": true,
+                "baseDir": base_dir.to_string_lossy(),
+                "options": resolved.options,
+                "resolvedDirs": resolved.resolved_dirs,
+            }))
         }
         "env.scan" => {
             let cwd = PathBuf::from(params.get("cwd").and_then(|v| v.as_str()).unwrap_or("."));

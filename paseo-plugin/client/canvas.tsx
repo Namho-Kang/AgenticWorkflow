@@ -36,12 +36,14 @@ import {
   type WorkflowStep,
   type WorkflowSummary,
   workflowEventsSub,
+  workflowFsListRpc,
   workflowHumanDecisionRpc,
   workflowListRpc,
   workflowLoadRpc,
   workflowMarkStepDoneRpc,
   workflowProvidersRpc,
   workflowResetRunRpc,
+  workflowResolveVariablesRpc,
   workflowRunRpc,
   workflowRunStateRpc,
   workflowStopRpc,
@@ -54,9 +56,12 @@ import {
   stepCardRunActionMeta,
 } from "../shared/flow-layout";
 import {
+  extractPathBasename,
   formatStepAssigneeBadge,
   formatStepProviderBadge,
+  getVariableSource,
   getVariableValueOptions,
+  getWorkflowVariableSources,
 } from "../shared/builder-core";
 import {
   buildFlowLayout,
@@ -561,6 +566,8 @@ export function WorkflowCanvasCore({
   const resetWorkflow = useRpc(workflowResetRunRpc);
   const markStepDone = useRpc(workflowMarkStepDoneRpc);
   const sendHumanDecision = useRpc(workflowHumanDecisionRpc);
+  const resolveVariablesRpc = useRpc(workflowResolveVariablesRpc);
+  const listFs = useRpc(workflowFsListRpc);
 
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
     fixedFilePath || initialFilePath,
@@ -584,6 +591,10 @@ export function WorkflowCanvasCore({
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [triggersModalOpen, setTriggersModalOpen] = useState(false);
   const [inlineAgentId, setInlineAgentId] = useState<string | null>(null);
+  const [varFsPicker, setVarFsPicker] = useState<{
+    varName: string;
+    currentPath: string;
+  } | null>(null);
   const [autoScrollRequest, setAutoScrollRequest] = useState<{
     stepId: string;
     seq: number;
@@ -802,6 +813,46 @@ export function WorkflowCanvasCore({
 
   // Keep varValues keys synced with declared workflow variables
   const declaredVars = doc?.workspace?.variables ?? [];
+  const workflowVarSources = useMemo(() => getWorkflowVariableSources(doc), [doc]);
+  const hasVarSources = Object.keys(workflowVarSources).length > 0;
+  const varSourcesKey = useMemo(
+    () => JSON.stringify(workflowVarSources),
+    [workflowVarSources],
+  );
+  const resolvedVarsQuery = useQuery({
+    queryKey: [
+      "agenticworkflow",
+      "resolve-vars",
+      workspaceKey,
+      doc?.workspace?.dir ?? "",
+      varSourcesKey,
+    ],
+    queryFn: () =>
+      resolveVariablesRpc({
+        workspaceId,
+        cwd: effectiveCwd,
+        baseDir: doc?.workspace?.dir || effectiveCwd,
+        variableSources: workflowVarSources,
+      }),
+    enabled: hasVarSources,
+  });
+  const varFsListQuery = useQuery({
+    queryKey: [
+      "agenticworkflow",
+      "canvas-fs-list",
+      workspaceKey,
+      varFsPicker?.currentPath ?? "",
+    ],
+    queryFn: () =>
+      listFs({
+        workspaceId,
+        cwd: effectiveCwd,
+        path: varFsPicker?.currentPath || undefined,
+      }),
+    enabled: Boolean(varFsPicker),
+  });
+  const dynamicVarOptions = resolvedVarsQuery.data?.options;
+  const dynamicVarDirs = resolvedVarsQuery.data?.resolvedDirs;
   useEffect(() => {
     if (declaredVars.length === 0) return;
     setVarValues((prev) => {
@@ -2251,8 +2302,14 @@ export function WorkflowCanvasCore({
             Variables:
           </Text>
           {declaredVars.map((varName) => {
-            const opts = getVariableValueOptions(doc, varName, workspaceLists?.variableOptions);
+            const opts = getVariableValueOptions(
+              doc,
+              varName,
+              workspaceLists?.variableOptions,
+              dynamicVarOptions,
+            );
             const curVal = varValues[varName] ?? "";
+            const varSrc = getVariableSource(doc, varName);
             return (
               <View
                 key={varName}
@@ -2333,9 +2390,51 @@ export function WorkflowCanvasCore({
                     color: theme.colors.foreground,
                   }}
                 />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Browse folder for ${varName}`}
+                  onPress={() =>
+                    setVarFsPicker({
+                      varName,
+                      currentPath:
+                        dynamicVarDirs?.[varName] ||
+                        varSrc?.dir ||
+                        doc?.workspace?.dir ||
+                        effectiveCwd ||
+                        "",
+                    })
+                  }
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 4,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, color: theme.colors.foreground }}>📁</Text>
+                </Pressable>
               </View>
             );
           })}
+          {hasVarSources ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Rescan folders for variable options"
+              onPress={() => void resolvedVarsQuery.refetch()}
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foreground }}>↻</Text>
+            </Pressable>
+          ) : null}
         </View>
       )}
 
@@ -3115,6 +3214,129 @@ export function WorkflowCanvasCore({
           {inlineAgentId && typeof AgentChat === "function" ? (
             <AgentChat agentId={inlineAgentId} hostId={hostId} />
           ) : null}
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={varFsPicker ? `Pick folder for {${varFsPicker.varName}}` : "Pick folder"}
+        open={Boolean(varFsPicker)}
+        onOpenChange={(open) => {
+          if (!open) setVarFsPicker(null);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text
+              numberOfLines={2}
+              style={{
+                fontSize: 11,
+                fontFamily: "monospace",
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              {varFsListQuery.data?.path || varFsPicker?.currentPath || effectiveCwd || ""}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {varFsListQuery.data?.parent ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    setVarFsPicker((prev) =>
+                      prev && varFsListQuery.data?.parent
+                        ? { ...prev, currentPath: varFsListQuery.data.parent }
+                        : prev,
+                    )
+                  }
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>↑ Up</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  const chosen = varFsListQuery.data?.path || varFsPicker?.currentPath || "";
+                  const folderName = extractPathBasename(chosen);
+                  if (varFsPicker && folderName) {
+                    setVarValues((prev) => ({ ...prev, [varFsPicker.varName]: folderName }));
+                  }
+                  setVarFsPicker(null);
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.colors.accentForeground }}>
+                  Use this folder name
+                </Text>
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 260 }} contentContainerStyle={{ gap: 4 }}>
+              {(varFsListQuery.data?.entries ?? [])
+                .filter((ent) => ent.type === "dir")
+                .map((ent) => (
+                  <View
+                    key={ent.path}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() =>
+                        setVarFsPicker((prev) =>
+                          prev ? { ...prev, currentPath: ent.path } : prev,
+                        )
+                      }
+                      style={{ flex: 1 }}
+                    >
+                      <Text numberOfLines={1} style={{ fontSize: 12, color: theme.colors.foreground }}>
+                        📁 {ent.name}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        if (varFsPicker) {
+                          setVarValues((prev) => ({ ...prev, [varFsPicker.varName]: ent.name }));
+                        }
+                        setVarFsPicker(null);
+                      }}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 5,
+                        backgroundColor: theme.colors.surface2,
+                        borderWidth: 1,
+                        borderColor: theme.colors.accent,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: "700", color: theme.colors.accent }}>
+                        Select
+                      </Text>
+                    </Pressable>
+                  </View>
+                ))}
+            </ScrollView>
+          </View>
         </Modal.Content>
       </Modal>
     </View>

@@ -24,6 +24,7 @@ export const WORKSPACE_KEY_ORDER = [
   "dir",
   "variables",
   "variableOptions",
+  "variableSources",
   "assignees",
   "artifactRoot",
 ];
@@ -688,6 +689,47 @@ export function validateWorkflowDoc(doc, options = {}) {
             "W_VARIABLE_OPTION_UNDECLARED",
             `workspace.variableOptions.${vKey}`,
             `Variable "${vKey}" in variableOptions is not declared in workspace.variables.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (wsObj && wsObj.variableSources !== undefined) {
+    const vs = wsObj.variableSources;
+    if (!vs || typeof vs !== "object" || Array.isArray(vs)) {
+      add(
+        "error",
+        "E_WORKSPACE_VARIABLE_SOURCES",
+        "workspace.variableSources",
+        "workspace.variableSources must be a mapping of variable names to directory source objects.",
+      );
+    } else {
+      const allowedSrcTypes = new Set(["dirs", "files", "entries"]);
+      for (const [vKey, vSrc] of Object.entries(vs)) {
+        if (!vSrc || typeof vSrc !== "object" || Array.isArray(vSrc)) {
+          add(
+            "error",
+            "E_WORKSPACE_VARIABLE_SOURCES",
+            `workspace.variableSources.${vKey}`,
+            `workspace.variableSources.${vKey} must be an object with { dir, type }.`,
+          );
+          continue;
+        }
+        if (vSrc.type !== undefined && !allowedSrcTypes.has(String(vSrc.type))) {
+          add(
+            "error",
+            "E_VARIABLE_SOURCE_TYPE",
+            `workspace.variableSources.${vKey}.type`,
+            `Invalid variable source type "${vSrc.type}". Use "dirs", "files", or "entries".`,
+          );
+        }
+        if (declaredVarSet.size > 0 && !declaredVarSet.has(vKey)) {
+          add(
+            "warning",
+            "W_VARIABLE_SOURCE_UNDECLARED",
+            `workspace.variableSources.${vKey}`,
+            `Variable "${vKey}" in variableSources is not declared in workspace.variables.`,
           );
         }
       }

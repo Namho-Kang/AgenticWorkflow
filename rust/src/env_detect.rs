@@ -501,6 +501,198 @@ pub fn scan_workspace_lists(project_dir: Option<&Path>, home: Option<&Path>) -> 
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResolvedVariableSources {
+    pub options: HashMap<String, Vec<String>>,
+    #[serde(rename = "resolvedDirs")]
+    pub resolved_dirs: HashMap<String, String>,
+}
+
+pub fn resolve_variable_sources(
+    variable_sources: &Value,
+    base_dir: &Path,
+) -> ResolvedVariableSources {
+    let mut out = ResolvedVariableSources::default();
+    let Some(map) = variable_sources.as_object() else {
+        return out;
+    };
+
+    for (raw_key, raw_src) in map {
+        let var_name = clean_workspace_var_name(raw_key);
+        if var_name.is_empty() {
+            continue;
+        }
+        let (raw_dir, src_type, pattern, strip_ext) = if let Some(s) = raw_src.as_str() {
+            (s.trim().to_string(), "dirs".to_string(), None, false)
+        } else if let Some(obj) = raw_src.as_object() {
+            let d = obj
+                .get("dir")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let t = obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "dirs".to_string());
+            let p = obj
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let se = obj
+                .get("stripExtension")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (d, t, p, se)
+        } else {
+            continue;
+        };
+
+        let target_dir = if raw_dir.is_empty() {
+            base_dir.to_path_buf()
+        } else {
+            let exp = crate::yaml_doc::expand_user_path(&raw_dir);
+            if exp.is_absolute() {
+                exp
+            } else {
+                base_dir.join(exp)
+            }
+        };
+        let resolved = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+        out.resolved_dirs
+            .insert(var_name.clone(), resolved.to_string_lossy().to_string());
+
+        let pat_re = pattern
+            .as_deref()
+            .map(crate::engine::expr::glob_to_regex);
+
+        let mut items: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&resolved) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "node_modules" || name == ".DS_Store" {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let is_dir = meta.is_dir();
+                let is_file = meta.is_file();
+                let keep = match src_type.as_str() {
+                    "files" => is_file,
+                    "entries" => is_dir || is_file,
+                    _ => is_dir,
+                };
+                if !keep {
+                    continue;
+                }
+                if let Some(ref re) = pat_re {
+                    if !re.is_match(&name) {
+                        continue;
+                    }
+                }
+                let val = if strip_ext && is_file {
+                    crate::engine::expr::strip_extension(&name)
+                } else {
+                    name
+                };
+                if !val.trim().is_empty() {
+                    items.push(val);
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        out.options.insert(var_name, dedupe_strings(items));
+    }
+
+    out
+}
+
+pub fn list_directory_entries(raw_path: &str, base_cwd: &Path) -> Value {
+    let home = home_dir();
+    let trimmed = raw_path.trim();
+    let requested = if trimmed.is_empty() {
+        base_cwd.to_path_buf()
+    } else {
+        let exp = crate::yaml_doc::expand_user_path(trimmed);
+        if exp.is_absolute() {
+            exp
+        } else {
+            base_cwd.join(exp)
+        }
+    };
+    let mut probe = requested;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if p != probe => probe = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut target = std::fs::canonicalize(&probe).unwrap_or(probe);
+    if target.exists() && !target.is_dir() {
+        if let Some(p) = target.parent() {
+            target = p.to_path_buf();
+        }
+    }
+    let mut entries_list = Vec::new();
+    let err_msg = match std::fs::read_dir(&target) {
+        Err(e) => Some(e.to_string()),
+        Ok(rd) => {
+            let mut items: Vec<(bool, String, Value)> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name == "node_modules" || name == ".DS_Store" {
+                        return None;
+                    }
+                    if name.starts_with('.') && name != ".agenticWorkflows" {
+                        return None;
+                    }
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    Some((
+                        is_dir,
+                        name.clone(),
+                        json!({
+                            "name": name,
+                            "path": e.path().to_string_lossy(),
+                            "type": if is_dir { "dir" } else { "file" },
+                        }),
+                    ))
+                })
+                .collect();
+            items.sort_by(|a, b| match (a.0, b.0) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()).then_with(|| a.1.cmp(&b.1)),
+            });
+            entries_list = items.into_iter().map(|x| x.2).collect();
+            None
+        }
+    };
+    let parent = target
+        .parent()
+        .filter(|p| *p != target.as_path())
+        .map(|p| p.to_string_lossy().to_string());
+    let mut res = json!({
+        "path": target.to_string_lossy(),
+        "parent": parent,
+        "home": home.to_string_lossy(),
+        "cwd": base_cwd.to_string_lossy(),
+        "entries": entries_list,
+    });
+    if let Some(em) = err_msg {
+        res.as_object_mut()
+            .unwrap()
+            .insert("error".to_string(), Value::String(em));
+    }
+    res
+}
+
 fn scan_agent_dirs(dirs: &[PathBuf]) -> (Vec<String>, Vec<String>) {
     let mut agents = Vec::new();
     let mut models = Vec::new();

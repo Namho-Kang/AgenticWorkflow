@@ -120,7 +120,7 @@ pub async fn run_streaming_command<F>(
     program: &str,
     args: &[String],
     cwd: &str,
-    timeout: Duration,
+    timeout: Option<Duration>,
     is_aborted: Option<Arc<AtomicBool>>,
     on_line: F,
 ) -> CmdOutput
@@ -221,9 +221,11 @@ where
                 break None;
             }
         }
-        if start.elapsed() >= timeout {
-            timed_out = true;
-            break None;
+        if let Some(limit) = timeout {
+            if start.elapsed() >= limit {
+                timed_out = true;
+                break None;
+            }
         }
         match tokio::time::timeout(Duration::from_millis(100), child.wait()).await {
             Ok(Ok(st)) => break Some(st),
@@ -266,16 +268,21 @@ pub async fn run_shell_gate(
     timeout_ms: u64,
     is_aborted: Option<Arc<AtomicBool>>,
 ) -> CmdOutput {
+    let timeout = if timeout_ms > 0 {
+        Some(Duration::from_millis(timeout_ms))
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         let args = vec!["/C".to_string(), command_str.to_string()];
-        run_streaming_command("cmd", &args, cwd, Duration::from_millis(timeout_ms), is_aborted, |_, _| {}).await
+        run_streaming_command("cmd", &args, cwd, timeout, is_aborted, |_, _| {}).await
     }
     #[cfg(not(windows))]
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let args = vec!["-lc".to_string(), command_str.to_string()];
-        run_streaming_command(&shell, &args, cwd, Duration::from_millis(timeout_ms), is_aborted, |_, _| {}).await
+        run_streaming_command(&shell, &args, cwd, timeout, is_aborted, |_, _| {}).await
     }
 }
 
@@ -329,11 +336,16 @@ impl StepExecutor for CliStepExecutor {
 
         let prog = inv.argv[0].clone();
         let args = inv.argv[1..].to_vec();
+        let timeout_label = if req.timeout_sec > 0 {
+            format!("{}s", req.timeout_sec)
+        } else {
+            "unlimited".to_string()
+        };
         cb.on_log(
             &req.step_id,
             "cmd",
             &format!(
-                "[CLI] Running {} ({}{}) timeout={}s",
+                "[CLI] Running {} ({}{}) timeout={}",
                 req.runtime_id,
                 prog,
                 if inv.effort.is_empty() {
@@ -341,7 +353,7 @@ impl StepExecutor for CliStepExecutor {
                 } else {
                     format!(" · {}", inv.effort)
                 },
-                req.timeout_sec
+                timeout_label
             ),
         )
         .await;
@@ -359,7 +371,11 @@ impl StepExecutor for CliStepExecutor {
             &prog,
             &args,
             &req.cwd,
-            Duration::from_secs(req.timeout_sec.max(1)),
+            if req.timeout_sec > 0 {
+                Some(Duration::from_secs(req.timeout_sec))
+            } else {
+                None
+            },
             Some(is_aborted),
             move |lvl, line| {
                 let _ = tx.send((lvl.to_string(), line.to_string()));
@@ -461,7 +477,7 @@ async fn run_cli_capture(bin: Option<&str>, args: &[String], timeout_ms: u64) ->
     let Some(b) = bin else {
         return (false, -1, None, String::new(), "Binary not found".to_string());
     };
-    let out = run_streaming_command(b, args, "", Duration::from_millis(timeout_ms), None, |_, _| {}).await;
+    let out = run_streaming_command(b, args, "", Some(Duration::from_millis(timeout_ms)), None, |_, _| {}).await;
     let stdout = out.stdout.trim().to_string();
     let stderr = out.stderr.trim().to_string();
     let data = if stdout.is_empty() {
@@ -852,7 +868,11 @@ impl StepExecutor for HcStepExecutor {
         let key = Self::key_for(&req.step_id, &term_addr);
         self.manual_waiters.lock().unwrap().insert(key.clone(), m_tx);
 
-        let deadline = Instant::now() + Duration::from_secs(req.timeout_sec.max(1));
+        let deadline = if req.timeout_sec > 0 {
+            Some(Instant::now() + Duration::from_secs(req.timeout_sec))
+        } else {
+            None
+        };
         let mut saw_working = false;
         let mut last_blocked = false;
         let mut step_ok = false;
@@ -864,12 +884,14 @@ impl StepExecutor for HcStepExecutor {
                 error_msg = Some("Aborted".to_string());
                 break;
             }
-            if Instant::now() >= deadline {
-                error_msg = Some(format!(
-                    "Herdr session \"{term_addr}\" timed out after {}s",
-                    req.timeout_sec
-                ));
-                break;
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    error_msg = Some(format!(
+                        "Herdr session \"{term_addr}\" timed out after {}s",
+                        req.timeout_sec
+                    ));
+                    break;
+                }
             }
 
             tokio::select! {
@@ -1089,7 +1111,7 @@ pub fn run_step_in_herdr_sync(
 
     if backend == "hc" && session.filter(|s| !s.is_empty()).is_none() {
         let hc_bin = find_hc_binary();
-        let timeout_sec = (timeout_ms / 1000).max(10);
+        let timeout_sec = if timeout_ms > 0 { (timeout_ms / 1000).max(10) } else { 0 };
         let fallback_kind = resolve_herdr_agent_kind(
             &eff_runtime,
             step.pointer("/executor/agent").and_then(|v| v.as_str()),
@@ -1149,13 +1171,18 @@ pub fn run_step_in_herdr_sync(
             }
         }
 
-        let t_sec_s = timeout_sec.to_string();
-        logs.push(format!("  [Herdr Core] Waiting for \"{term_addr}\" (timeout {timeout_sec}s)…"));
-        let (wok, _, _, wout, werr) = run_cli_sync_json(
-            hc_bin.as_deref(),
-            &["wait", &term_addr, "--timeout", &t_sec_s],
-            timeout_ms + 10_000,
-        );
+        let (wok, _, _, wout, werr) = if timeout_sec > 0 {
+            let t_sec_s = timeout_sec.to_string();
+            logs.push(format!("  [Herdr Core] Waiting for \"{term_addr}\" (timeout {timeout_sec}s)…"));
+            run_cli_sync_json(
+                hc_bin.as_deref(),
+                &["wait", &term_addr, "--timeout", &t_sec_s],
+                timeout_ms + 10_000,
+            )
+        } else {
+            logs.push(format!("  [Herdr Core] Waiting for \"{term_addr}\" (no timeout)…"));
+            run_cli_sync_json(hc_bin.as_deref(), &["wait", &term_addr], 0)
+        };
         let (_, _, r_data, r_stdout, _) = run_cli_sync_json(hc_bin.as_deref(), &["read", &term_addr], 15_000);
         let raw_tx = r_data
             .as_ref()
@@ -1272,12 +1299,19 @@ pub fn run_step_in_herdr_sync(
         });
     }
 
-    let tms = timeout_ms.to_string();
     logs.push(format!("  [Herdr] Submitting step prompt to {agent_name} and waiting for completion…"));
-    let (pok, _, p_data, pout, perr) = run_herdr(
-        &["agent", "prompt", &agent_name, &prompt_text, "--wait", "--timeout", &tms],
-        timeout_ms + 10_000,
-    );
+    let (pok, _, p_data, pout, perr) = if timeout_ms > 0 {
+        let tms = timeout_ms.to_string();
+        run_herdr(
+            &["agent", "prompt", &agent_name, &prompt_text, "--wait", "--timeout", &tms],
+            timeout_ms + 10_000,
+        )
+    } else {
+        run_herdr(
+            &["agent", "prompt", &agent_name, &prompt_text, "--wait"],
+            0,
+        )
+    };
     let (_, _, rd_data, rd_out, _) = run_herdr(
         &["agent", "read", &agent_name, "--source", "recent-unwrapped", "--lines", "80"],
         15_000,

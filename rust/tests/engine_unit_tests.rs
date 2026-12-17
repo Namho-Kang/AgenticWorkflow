@@ -1185,10 +1185,64 @@ fn validator_strict_mode_exporters_and_all_9_runtime_install_plans() {
     }
 
     assert_eq!(DEFAULT_SHELL_GATE_TIMEOUT_MS, 60000);
-    assert_eq!(DEFAULT_STEP_TIMEOUT_SEC, 300);
+    assert_eq!(DEFAULT_STEP_TIMEOUT_SEC, 0);
 
     // Subworkflow candidate resolution
     let cands = resolve_subworkflow_candidates("./sub", "/work/dir", "/repo", "/repo");
     assert!(cands.iter().any(|c| c.ends_with("sub.yaml")));
     assert_eq!(build_effective_ctx(Some(&ex_doc), &Map::new(), None)["workspace"].is_object(), true);
+}
+
+#[test]
+fn resolve_variable_sources_scans_dirs_files_and_validates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let feat_dir = tmp.path().join("features");
+    std::fs::create_dir_all(feat_dir.join("auth")).unwrap();
+    std::fs::create_dir_all(feat_dir.join("Billing")).unwrap();
+    std::fs::create_dir_all(feat_dir.join(".hidden")).unwrap();
+    std::fs::create_dir_all(feat_dir.join("node_modules")).unwrap();
+    std::fs::write(feat_dir.join("README.md"), "# docs").unwrap();
+    std::fs::write(feat_dir.join("spec_v1.yaml"), "a: 1").unwrap();
+    std::fs::write(feat_dir.join("spec_v2.yaml"), "a: 2").unwrap();
+
+    let sources = json!({
+        "feature": { "dir": "./features", "type": "dirs" },
+        "spec_file": { "dir": "./features", "type": "files", "pattern": "spec_*.yaml", "stripExtension": true }
+    });
+    let resolved = awf::env_detect::resolve_variable_sources(&sources, tmp.path());
+    assert_eq!(
+        resolved.options.get("feature").cloned().unwrap_or_default(),
+        vec!["auth".to_string(), "Billing".to_string()]
+    );
+    assert_eq!(
+        resolved.options.get("spec_file").cloned().unwrap_or_default(),
+        vec!["spec_v1".to_string(), "spec_v2".to_string()]
+    );
+    assert!(resolved.resolved_dirs.get("feature").is_some());
+
+    // Validator accepts valid variableSources and flags invalid type
+    let reg = load_runtime_registry(None, Some(&repo_root())).unwrap();
+    let doc_ok = json!({
+        "specVersion": "0.4",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "feat-test", "name": "Feat Test" },
+        "workspace": {
+            "variables": ["feature"],
+            "variableSources": { "feature": { "dir": "./features", "type": "dirs" } }
+        },
+        "steps": [{
+            "id": "plan",
+            "trigger": { "type": "manual" },
+            "executor": { "agent": "architect", "model": "opus", "effort": "high" },
+            "instructions": "Work on {feature}",
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let diags_ok = validate_workflow_doc(&doc_ok, None, &reg, None);
+    assert_eq!(diags_ok.iter().filter(|d| d.severity == "error").count(), 0);
+
+    let mut doc_bad = doc_ok.clone();
+    doc_bad["workspace"]["variableSources"]["feature"]["type"] = json!("bogus");
+    let diags_bad = validate_workflow_doc(&doc_bad, None, &reg, None);
+    assert!(diags_bad.iter().any(|d| d.code == "E_VARIABLE_SOURCE_TYPE"));
 }

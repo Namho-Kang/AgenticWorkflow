@@ -57,7 +57,7 @@ export const OutputArtifactSchema = z
 export type WorkflowOutputArtifact = z.infer<typeof OutputArtifactSchema>;
 
 export const ExecutorBudgetSchema = z.object({
-  timeoutSec: z.number().int().min(1).optional(),
+  timeoutSec: z.number().int().min(0).optional(),
   maxTokens: z.number().int().min(1).optional(),
 });
 export type WorkflowExecutorBudget = z.infer<typeof ExecutorBudgetSchema>;
@@ -193,11 +193,20 @@ export const WorkflowMetadataSchema = z
   .passthrough();
 export type WorkflowMetadata = z.infer<typeof WorkflowMetadataSchema>;
 
+export const VariableSourceSchema = z.object({
+  dir: z.string().optional(),
+  type: z.enum(["dirs", "files", "entries"]).optional(),
+  pattern: z.string().optional(),
+  stripExtension: z.boolean().optional(),
+});
+export type VariableSource = z.infer<typeof VariableSourceSchema>;
+
 export const WorkflowWorkspaceSchema = z
   .object({
     dir: z.string().optional(),
     variables: z.array(z.string()).optional(),
     variableOptions: z.record(z.string(), z.array(z.string())).optional(),
+    variableSources: z.record(z.string(), VariableSourceSchema).optional(),
     assignees: z.array(z.string()).optional(),
     artifactRoot: z.string().optional(),
   })
@@ -573,6 +582,22 @@ export const workflowFsListRpc = defineRpc({
     cwd: z.string(),
     entries: z.array(FsEntrySchema),
     error: z.string().optional(),
+  }),
+});
+
+export const workflowResolveVariablesRpc = defineRpc({
+  name: "workflow.resolve-variables",
+  input: z.object({
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    baseDir: z.string().optional(),
+    variableSources: z.record(z.string(), VariableSourceSchema),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    baseDir: z.string().optional(),
+    options: z.record(z.string(), z.array(z.string())),
+    resolvedDirs: z.record(z.string(), z.string()),
   }),
 });
 

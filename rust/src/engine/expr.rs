@@ -10,7 +10,7 @@ pub const DEFAULT_EFFORTS: &[&str] = &[
 ];
 pub const MAX_SNIPPET_CHARS: usize = 2000;
 pub const DEFAULT_SHELL_GATE_TIMEOUT_MS: u64 = 60_000;
-pub const DEFAULT_STEP_TIMEOUT_SEC: u64 = 300;
+pub const DEFAULT_STEP_TIMEOUT_SEC: u64 = 0;
 pub const MAX_TOTAL_EXECUTIONS: usize = 200;
 pub const DRY_RUN_MIN_STEP_MS: u64 = 3000;
 pub const DRY_RUN_MIN_SUBSTEP_MS: u64 = 1000;

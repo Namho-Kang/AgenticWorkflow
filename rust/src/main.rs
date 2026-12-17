@@ -266,6 +266,20 @@ enum YamlAction {
         text: Option<String>,
     },
     Stringify,
+    ResolveVars {
+        #[arg(long = "sources-json")]
+        sources_json: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long = "base-dir", default_value = ".")]
+        base_dir: PathBuf,
+    },
+    LsDirs {
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -948,6 +962,42 @@ async fn main() {
                         std::process::exit(1);
                     }
                 }
+            }
+            YamlAction::ResolveVars {
+                sources_json,
+                file,
+                base_dir,
+            } => {
+                let sources_val = if let Some(raw_json) = sources_json {
+                    serde_json::from_str::<Value>(&raw_json).unwrap_or_else(|_| json!({}))
+                } else if let Some(fp) = file {
+                    std::fs::read_to_string(&fp)
+                        .ok()
+                        .and_then(|s| parse_yaml_to_json(&s).ok())
+                        .and_then(|d| {
+                            d.pointer("/workspace/variableSources")
+                                .or_else(|| d.pointer("/workspace/variable_sources"))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    json!({})
+                };
+                let resolved = awf::env_detect::resolve_variable_sources(&sources_val, &base_dir);
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "ok": true,
+                        "baseDir": base_dir.to_string_lossy(),
+                        "options": resolved.options,
+                        "resolvedDirs": resolved.resolved_dirs,
+                    }))
+                    .unwrap()
+                );
+            }
+            YamlAction::LsDirs { path, cwd } => {
+                let res = awf::env_detect::list_directory_entries(path.as_deref().unwrap_or(""), &cwd);
+                println!("{}", serde_json::to_string(&res).unwrap());
             }
         },
         Commands::Checkpoint { action } => match action {
