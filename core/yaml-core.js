@@ -652,6 +652,19 @@ export function validateWorkflowDoc(doc, options = {}) {
       ? wsObj.variables.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
       : [],
   );
+  if (wsObj && typeof wsObj.dir === "string" && wsObj.dir.trim()) {
+    for (const vn of extractSingleBraceVars(wsObj.dir)) {
+      if (!declaredVarSet.has(vn)) {
+        add(
+          "warning",
+          "W_UNDECLARED_VAR",
+          "workspace.dir",
+          `Undeclared variable {${vn}} in workspace.dir "${wsObj.dir}".`,
+        );
+      }
+    }
+  }
+
   if (wsObj && wsObj.variableOptions !== undefined) {
     const vo = wsObj.variableOptions;
     if (!vo || typeof vo !== "object" || Array.isArray(vo)) {
@@ -1013,6 +1026,14 @@ export function validateWorkflowDoc(doc, options = {}) {
           );
           return;
         }
+        if (String(inp.name).includes("/") || String(inp.name).includes("\\")) {
+          add(
+            "error",
+            "E_INPUT_PATH_IN_NAME",
+            `${step.id}.inputs.${inp.name}`,
+            `Input "${inp.name}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+          );
+        }
         if (!/\.[a-zA-Z0-9]+$/.test(String(inp.name))) {
           add(
             "error",
@@ -1030,14 +1051,23 @@ export function validateWorkflowDoc(doc, options = {}) {
           );
         }
         inputNames.add(inp.name);
-        for (const vn of extractSingleBraceVars(inp.name)) {
-          if (!declaredVarSet.has(vn)) {
-            add(
-              "warning",
-              "W_UNDECLARED_VAR",
-              `${step.id}.inputs.${inp.name}`,
-              `Undeclared variable {${vn}} in "${inp.name}" (step "${step.id}").`,
-            );
+        const seenInpVars = new Set();
+        for (const [fKey, fVal] of [
+          ["name", inp.name],
+          ["dir", inp.dir],
+          ["path", inp.path],
+        ]) {
+          if (typeof fVal !== "string" || !fVal) continue;
+          for (const vn of extractSingleBraceVars(fVal)) {
+            if (!declaredVarSet.has(vn) && !seenInpVars.has(vn)) {
+              seenInpVars.add(vn);
+              add(
+                "warning",
+                "W_UNDECLARED_VAR",
+                fKey === "name" ? `${step.id}.inputs.${inp.name}` : `${step.id}.inputs.${inp.name}.${fKey}`,
+                `Undeclared variable {${vn}} in "${fVal}" (step "${step.id}").`,
+              );
+            }
           }
         }
       });
@@ -1116,6 +1146,14 @@ export function validateWorkflowDoc(doc, options = {}) {
           );
           return;
         }
+        if (String(out.name).includes("/") || String(out.name).includes("\\")) {
+          add(
+            "error",
+            "E_OUTPUT_PATH_IN_NAME",
+            `${step.id}.outputs.${out.name}`,
+            `Output "${out.name}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+          );
+        }
         if (!/\.[a-zA-Z0-9]+$/.test(String(out.name))) {
           add(
             "error",
@@ -1133,14 +1171,23 @@ export function validateWorkflowDoc(doc, options = {}) {
           );
         }
         outNames.add(out.name);
-        for (const vn of extractSingleBraceVars(out.name)) {
-          if (!declaredVarSet.has(vn)) {
-            add(
-              "warning",
-              "W_UNDECLARED_VAR",
-              `${step.id}.outputs.${out.name}`,
-              `Undeclared variable {${vn}} in "${out.name}" (step "${step.id}").`,
-            );
+        const seenOutVars = new Set();
+        for (const [fKey, fVal] of [
+          ["name", out.name],
+          ["dir", out.dir],
+          ["path", out.path],
+        ]) {
+          if (typeof fVal !== "string" || !fVal) continue;
+          for (const vn of extractSingleBraceVars(fVal)) {
+            if (!declaredVarSet.has(vn) && !seenOutVars.has(vn)) {
+              seenOutVars.add(vn);
+              add(
+                "warning",
+                "W_UNDECLARED_VAR",
+                fKey === "name" ? `${step.id}.outputs.${out.name}` : `${step.id}.outputs.${out.name}.${fKey}`,
+                `Undeclared variable {${vn}} in "${fVal}" (step "${step.id}").`,
+              );
+            }
           }
         }
       });

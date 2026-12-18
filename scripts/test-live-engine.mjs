@@ -703,6 +703,31 @@ test("workspace.variableSources helpers, extractPathBasename, dynamic option mer
   badDoc.workspace.variableSources.feature.type = "invalid";
   const badDiags = yc.validateWorkflowDoc(badDoc, { registry: sm.RUNTIME_REGISTRY });
   assert.ok(badDiags.some((d) => d.code === "E_VARIABLE_SOURCE_TYPE"));
+
+  // {var} in output dir/path & slash-in-name validation + install plan variableSources summary
+  const varOutDoc = structuredClone(doc);
+  varOutDoc.steps[0].outputs = [{ name: "design.md", dir: "features/{undeclared_var}" }];
+  const undeclaredDirDiags = yc.validateWorkflowDoc(varOutDoc, { registry: sm.RUNTIME_REGISTRY });
+  assert.ok(undeclaredDirDiags.some((d) => d.code === "W_UNDECLARED_VAR" && d.path.includes("design.md.dir")));
+  const builderDirDiags = bc.validateBuilderDoc(varOutDoc);
+  assert.ok(builderDirDiags.some((d) => d.message.includes("{undeclared_var}")));
+
+  const slashNameDoc = structuredClone(doc);
+  slashNameDoc.steps[0].outputs = [{ name: "features/{feature}/design.md" }];
+  const slashDiags = yc.validateWorkflowDoc(slashNameDoc, { registry: sm.RUNTIME_REGISTRY });
+  assert.ok(slashDiags.some((d) => d.code === "E_OUTPUT_PATH_IN_NAME"));
+  assert.ok(bc.validateBuilderDoc(slashNameDoc).some((d) => d.severity === "error" && d.message.includes('without "/"')));
+
+  const validVarDirDoc = structuredClone(doc);
+  validVarDirDoc.steps[0].outputs = [{ name: "design.md", dir: "features/{feature}" }];
+  assert.equal(
+    yc.validateWorkflowDoc(validVarDirDoc, { registry: sm.RUNTIME_REGISTRY }).filter((d) => d.severity === "error" || d.code === "W_UNDECLARED_VAR").length,
+    0,
+  );
+  const plan = bc.generateInstallPlan(validVarDirDoc, "specVersion: \"0.4\"\n", sm.RUNTIME_REGISTRY.runtimes["claude-code"]);
+  const stepCmdFile = plan.files.find((f) => f.path.includes("wf-feat-flow-plan"));
+  assert.ok(stepCmdFile && stepCmdFile.content.includes("scan dirs in ./features"));
+  assert.ok(stepCmdFile.content.includes("missing output files MUST fail the step"));
 });
 
 test("core/ single source of truth is 100% synced to Web, Herdr, and Paseo (no drift)", async () => {

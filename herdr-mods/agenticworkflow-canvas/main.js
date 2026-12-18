@@ -206,6 +206,13 @@ export default class AgenticWorkflowCanvas extends View {
     this.dynamicVariableOptions = {};
     this.dynamicVariableDirs = {};
     this.dynamicVarResolveSig = "";
+    this.filesDrawerOpen = false;
+    this.filesStepId = null;
+    this.filesData = null;
+    this.filesLoading = false;
+    this.filesSeq = 0;
+    this.previewArtifact = null;
+    this.previewSeq = 0;
     this.rejectInput = InputState.new({ value: "", placeholder: "Reject comment (optional)…" });
     this.resumableCheckpoint = null;
     this.activeDetachedRun = null;
@@ -804,7 +811,13 @@ export default class AgenticWorkflowCanvas extends View {
     const uiStatus = isDone ? "done" : isPaused ? "paused" : "running";
 
     const mergedStepStatus = { ...(det.seedStepStatus || {}), ...(snap.stepStatus || {}) };
-    if (isPaused) {
+    if (isDone) {
+      for (const [sid, val] of Object.entries(mergedStepStatus)) {
+        if (val === "running" || val === "blocked" || val === "waiting_human") {
+          mergedStepStatus[sid] = "idle";
+        }
+      }
+    } else if (isPaused) {
       for (const sid of Object.keys(escMap)) mergedStepStatus[sid] = "waiting_human";
     }
     const mergedTerminals = { ...(det.seedTerminals || {}), ...rawTerminals };
@@ -860,7 +873,14 @@ export default class AgenticWorkflowCanvas extends View {
             appendLog("", "[awf] Lost detached state file; stopping poller.", "error");
             if (this.activeDetachedRun?.runId === det.runId) {
               this.activeDetachedRun = null;
-              updateSharedState({ runStatus: "done" });
+              const cur = getOrInitSharedState();
+              const settledStatus = { ...(cur.stepStatus || {}) };
+              for (const [sid, val] of Object.entries(settledStatus)) {
+                if (val === "running" || val === "blocked" || val === "waiting_human") {
+                  settledStatus[sid] = "idle";
+                }
+              }
+              updateSharedState({ runStatus: "done", stepStatus: settledStatus });
             }
             cx.notify();
             return;
@@ -963,7 +983,18 @@ export default class AgenticWorkflowCanvas extends View {
     }
 
     const res = await exec(AWF_BIN, args);
-    if (this.runSeq !== myRunSeq) return;
+    let launch = {};
+    if (res.stdout) {
+      try {
+        launch = JSON.parse(res.stdout);
+      } catch (_) {}
+    }
+    if (this.runSeq !== myRunSeq) {
+      if (launch?.runId) {
+        void exec(AWF_BIN, ["run", "abort", launch.runId, "--cwd", cwd]).catch(() => {});
+      }
+      return;
+    }
     if (res.code !== 0 || !res.stdout) {
       const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim();
       appendLog("", `[awf] Failed starting detached run: ${detail}`, "error");
@@ -971,11 +1002,6 @@ export default class AgenticWorkflowCanvas extends View {
       cx.notify();
       return;
     }
-
-    let launch = {};
-    try {
-      launch = JSON.parse(res.stdout);
-    } catch (_) {}
     if (!launch.ok || !launch.runId || !launch.stateFile) {
       appendLog("", `[awf] Invalid detached launch payload: ${res.stdout}`, "error");
       updateSharedState({ runStatus: "done" });
@@ -1003,7 +1029,13 @@ export default class AgenticWorkflowCanvas extends View {
     if (st.runStatus === "running" || st.runStatus === "paused") {
       this.abortActiveRun();
       if (!startStepId) {
-        updateSharedState({ runStatus: "idle", stepEscalation: {} });
+        const settledStatus = { ...(st.stepStatus || {}) };
+        for (const [sid, val] of Object.entries(settledStatus)) {
+          if (val === "running" || val === "blocked" || val === "waiting_human") {
+            settledStatus[sid] = "idle";
+          }
+        }
+        updateSharedState({ runStatus: "idle", stepStatus: settledStatus, stepEscalation: {} });
         appendLog("", "Workflow stopped by user (open session tabs kept).", "warn");
         const cwd = this.resolveWorkingDir(st);
         await this.checkResumableCheckpoint(st.doc, st.filePath || "", cwd, cx);
@@ -1170,6 +1202,100 @@ export default class AgenticWorkflowCanvas extends View {
     }
   }
 
+  formatFileSize(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  openStepFiles(stepId, cx) {
+    if (!stepId) return;
+    this.filesDrawerOpen = true;
+    this.filesStepId = stepId;
+    this.previewArtifact = null;
+    updateSharedState({ selectedStepId: stepId, focusSource: "canvas" });
+    cx.notify();
+    cx.spawn((cx) => this.loadStepFiles(stepId, cx));
+  }
+
+  async loadStepFiles(stepId, cx) {
+    const st = getOrInitSharedState();
+    if (!st.doc || !stepId) return;
+    const mySeq = ++this.filesSeq;
+    this.filesStepId = stepId;
+    this.filesLoading = true;
+    cx.notify();
+    try {
+      const cwd = this.resolveWorkingDir(st);
+      const res = await exec(AWF_BIN, [
+        "yaml",
+        "inspect-artifacts",
+        "--step",
+        stepId,
+        "--doc-json",
+        JSON.stringify(st.doc),
+        "--vars-json",
+        JSON.stringify(st.varValues || {}),
+        "--cwd",
+        cwd,
+      ]);
+      if (this.filesSeq !== mySeq) return;
+      this.filesLoading = false;
+      if (res.code === 0 && res.stdout) {
+        const parsed = JSON.parse(res.stdout);
+        this.filesData = parsed && parsed.ok ? parsed : { ok: false, inputs: [], outputs: [] };
+      } else {
+        this.filesData = { ok: false, inputs: [], outputs: [] };
+      }
+    } catch (_) {
+      if (this.filesSeq !== mySeq) return;
+      this.filesLoading = false;
+      this.filesData = { ok: false, inputs: [], outputs: [] };
+    }
+    cx.notify();
+  }
+
+  async openArtifactPreview(kind, art, cx) {
+    if (!art?.resolvedPath) return;
+    const st = getOrInitSharedState();
+    const mySeq = ++this.previewSeq;
+    this.previewArtifact = {
+      kind,
+      path: art.resolvedPath,
+      displayName: art.displayName || art.name,
+      loading: true,
+      data: null,
+    };
+    cx.notify();
+    try {
+      const cwd = this.resolveWorkingDir(st);
+      const res = await exec(AWF_BIN, [
+        "yaml",
+        "read-artifact",
+        "--path",
+        art.resolvedPath,
+        "--cwd",
+        cwd,
+      ]);
+      if (this.previewSeq !== mySeq) return;
+      if (this.previewArtifact) {
+        this.previewArtifact.loading = false;
+        this.previewArtifact.data =
+          res.code === 0 && res.stdout
+            ? JSON.parse(res.stdout)
+            : { ok: false, exists: false, path: art.resolvedPath };
+      }
+    } catch (_) {
+      if (this.previewSeq !== mySeq) return;
+      if (this.previewArtifact) {
+        this.previewArtifact.loading = false;
+        this.previewArtifact.data = { ok: false, exists: false, path: art.resolvedPath };
+      }
+    }
+    cx.notify();
+  }
+
   formatTransitionHint(step, stepMap) {
     const passEdges = getEdges(step.transitions?.on_pass);
     const passParts = [];
@@ -1297,6 +1423,10 @@ export default class AgenticWorkflowCanvas extends View {
     } else {
       const actionMeta = stepCardRunActionMeta(status);
       const btnLabel = actionMeta.label;
+      const inCount = Array.isArray(step.inputs) ? step.inputs.length : 0;
+      const outCount = Array.isArray(step.outputs) ? step.outputs.length : 0;
+      const hasArtifacts = inCount + outCount > 0;
+      const isFilesActive = this.filesDrawerOpen && this.filesStepId === step.id;
 
       footer = h_flex().gap(6).w_full()
         .child(
@@ -1307,6 +1437,17 @@ export default class AgenticWorkflowCanvas extends View {
             })
             .when(status === "running", (el) => el.child(div().frames(["◐", "◓", "◑", "◒"], 120)))
             .child(btnLabel)
+        )
+        .when(hasArtifacts, (el) =>
+          el.child(
+            div().id(`${idPrefix}files-${step.id}`).px(7).h(30).rounded(8)
+              .bg(isFilesActive ? pal.accentBg : pal.surfaceAlt)
+              .border_1().border_color(isFilesActive ? pal.accentText : pal.border)
+              .text_color(isFilesActive ? pal.accentText : pal.fgSecondary)
+              .text_size(10.5).flex().items_center().justify_center().cursor_pointer().flex_none()
+              .on_click((_, cx) => this.openStepFiles(step.id, cx))
+              .child(`Files ${inCount}/${outCount}`)
+          )
         )
         .when(Boolean(stepTerm), (el) =>
           el.child(
@@ -2353,6 +2494,148 @@ export default class AgenticWorkflowCanvas extends View {
               );
           })
       )
+      // Step Files (Inputs & Outputs) Drawer
+      .when(this.filesDrawerOpen && Boolean(this.filesStepId), (el) => {
+        const fStep = (st.doc?.steps || []).find((s) => s && s.id === this.filesStepId) || null;
+        const fInputs = Array.isArray(this.filesData?.inputs) ? this.filesData.inputs : [];
+        const fOutputs = Array.isArray(this.filesData?.outputs) ? this.filesData.outputs : [];
+        const pv = this.previewArtifact;
+
+        const renderFileSection = (kind, items) => {
+          const title = kind === "input" ? `INPUT FILES (${items.length})` : `OUTPUT FILES (${items.length})`;
+          return v_flex().gap(4)
+            .child(div().text_size(9.5).text_color(pal.fgMuted).child(title))
+            .when(items.length === 0, (s) =>
+              s.child(div().text_size(10.5).text_color(pal.fgSubtle).child(`No ${kind} files declared.`))
+            )
+            .children(
+              items.map((art, aIdx) => {
+                const sz = this.formatFileSize(art.sizeBytes);
+                const isSelectedArt = pv?.path === art.resolvedPath;
+                const badgeFg = art.exists
+                  ? pal.successText
+                  : kind === "input" && art.required === false
+                    ? pal.fgMuted
+                    : pal.warningText;
+                const badgeBg = art.exists
+                  ? pal.successBg
+                  : kind === "input" && art.required === false
+                    ? pal.surfaceAlt
+                    : pal.warningBg;
+                const badgeText = art.exists
+                  ? sz
+                    ? `✓ ${sz}`
+                    : "✓ Exists"
+                  : kind === "input" && art.required === false
+                    ? "○ Optional"
+                    : "○ Missing";
+                return h_flex()
+                  .id(`awf-art-${kind}-${aIdx}`)
+                  .items_center().justify_between().gap(8).px(8).py(5).rounded(7)
+                  .bg(isSelectedArt ? pal.surfaceAlt : pal.surface)
+                  .border_1().border_color(isSelectedArt ? pal.accentText : pal.border)
+                  .cursor_pointer()
+                  .on_click((_, cx) => cx.spawn((cx) => this.openArtifactPreview(kind, art, cx)))
+                  .child(
+                    v_flex().flex_1().min_w(0).gap(1)
+                      .child(div().text_size(11).text_color(pal.fg).truncate().child(art.displayName || art.name))
+                      .child(div().text_size(9.5).text_color(pal.fgMuted).truncate().child(art.relativePath || art.resolvedPath))
+                  )
+                  .child(
+                    div().px(6).py(2).rounded_full().bg(badgeBg).text_color(badgeFg).text_size(9.5).flex_none()
+                      .child(badgeText)
+                  );
+              })
+            );
+        };
+
+        let previewMd = "";
+        if (pv) {
+          if (pv.loading) {
+            previewMd = "Loading file…";
+          } else if (!pv.data?.exists) {
+            previewMd = `File not found on disk yet.\n\nExpected path:\n\`${pv.path}\``;
+          } else if (pv.data?.isBinary) {
+            const sz = this.formatFileSize(pv.data.sizeBytes);
+            previewMd = `Binary file (${sz || "present on disk"}).\n\nText preview is not available for binary files.\n\nPath:\n\`${pv.path}\``;
+          } else {
+            const truncNote = pv.data?.truncated
+              ? `_Showing first 256 KB of ${this.formatFileSize(pv.data.sizeBytes)}_\n\n`
+              : "";
+            const body = String(pv.data?.content || "(empty file)").replace(/```/g, "'''");
+            previewMd = `${truncNote}\`\`\`\n${body}\n\`\`\``;
+          }
+        }
+
+        return el.child(
+          v_flex().h(220).bg(pal.surfaceDeep).border_t_1().border_color(pal.border).flex_none()
+            .child(
+              h_flex().h(26).w_full().px(10).items_center().justify_between().bg(pal.surfaceBar).border_b_1().border_color(pal.border)
+                .child(
+                  h_flex().items_center().gap(8).min_w(0).flex_1()
+                    .child(div().text_size(10.5).text_color(pal.fg).truncate().child(`Step Files · ${fStep?.name || this.filesStepId}`))
+                    .child(
+                      div().px(6).py(1).rounded_full().bg(pal.surfaceAlt).border_1().border_color(pal.border)
+                        .text_size(9.5).text_color(pal.fgMuted).flex_none()
+                        .child(`In ${(fStep?.inputs || []).length} · Out ${(fStep?.outputs || []).length}`)
+                    )
+                )
+                .child(
+                  h_flex().items_center().gap(6).flex_none()
+                    .child(
+                      div().id("awf-files-refresh").px(6).py(1).rounded(4).bg(pal.surfaceAlt).border_1().border_color(pal.border)
+                        .text_size(10).text_color(pal.fgSecondary).cursor_pointer()
+                        .on_click((_, cx) => cx.spawn((cx) => this.loadStepFiles(this.filesStepId, cx)))
+                        .child(this.filesLoading ? "Refreshing…" : "Refresh")
+                    )
+                    .child(
+                      div().id("awf-files-close").px(6).py(1).rounded(4).bg(pal.surfaceAlt).border_1().border_color(pal.border)
+                        .text_size(10).text_color(pal.fgSecondary).cursor_pointer()
+                        .on_click((_, cx) => {
+                          this.filesDrawerOpen = false;
+                          this.previewArtifact = null;
+                          cx.notify();
+                        })
+                        .child("✕")
+                    )
+                )
+            )
+            .child(
+              h_flex().flex_1().min_h(0).w_full()
+                .child(
+                  v_flex().id("awf-files-list-scroll").flex_1().min_w(0).h_full().overflow_y_scroll().p(8).gap(8)
+                    .when(this.filesLoading && !this.filesData, (s) =>
+                      s.child(div().text_size(10.5).text_color(pal.fgMuted).child("Checking input & output files on disk…"))
+                    )
+                    .when(!(this.filesLoading && !this.filesData), (s) =>
+                      s.child(renderFileSection("input", fInputs)).child(renderFileSection("output", fOutputs))
+                    )
+                )
+                .when(Boolean(pv), (row) =>
+                  row.child(
+                    v_flex().w(340).h_full().border_l_1().border_color(pal.border).bg(pal.surface).flex_none()
+                      .child(
+                        h_flex().h(24).px(8).items_center().justify_between().gap(6).bg(pal.surfaceAlt).border_b_1().border_color(pal.border)
+                          .child(div().text_size(10).text_color(pal.fgSecondary).truncate().flex_1().child(`${pv.kind === "input" ? "IN" : "OUT"} · ${pv.displayName}`))
+                          .child(
+                            div().id("awf-files-preview-close").px(5).py(1).rounded(4).bg(pal.surface).border_1().border_color(pal.border)
+                              .text_size(9.5).text_color(pal.fgSecondary).cursor_pointer()
+                              .on_click((_, cx) => {
+                                this.previewArtifact = null;
+                                cx.notify();
+                              })
+                              .child("✕")
+                          )
+                      )
+                      .child(
+                        div().flex_1().min_h(0).px(8).py(6).text_size(10.5).text_color(pal.fgSecondary)
+                          .child(TextView.markdown("awf-file-preview-tv", previewMd).selectable(true).scrollable(true).raw_html(false).size_full())
+                      )
+                  )
+                )
+            )
+        );
+      })
       // Resizable & Drag-Selectable Live Execution Console (drag top bar to resize height, drag text to select & Cmd+C copy!)
       .when(logs.length > 0, (el) => {
         const logMd = logs

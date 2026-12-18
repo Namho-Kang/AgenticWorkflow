@@ -1,6 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   WorkflowDocSchema,
+  type ArtifactFileInfo,
+  workflowArtifactReadRpc,
+  workflowArtifactsInspectRpc,
   workflowEventsSub,
   workflowFsListRpc,
   workflowHumanDecisionRpc,
@@ -165,10 +168,12 @@ export default function contribute(server: PluginServerContext) {
       workspaceId: input.workspaceId,
       cwd: input.cwd,
     });
-    const workspaceKey = deriveWorkspaceKey({
-      workspaceId: input.workspaceId,
-      cwd,
-    });
+    const workspaceKey =
+      (input.workspaceKey && input.workspaceKey.trim()) ||
+      deriveWorkspaceKey({
+        workspaceId: input.workspaceId,
+        cwd,
+      });
     return bridge.startRun({
       paseo: ctx.paseo,
       workspaceKey,
@@ -185,16 +190,14 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(workflowStopRpc, async (input) => {
-    return bridge.call<{ ok: boolean }>("run.stop", {
+    return bridge.stopRun({
       workspaceKey: input.workspaceKey,
       runId: input.runId,
     });
   });
 
   server.handle(workflowResetRunRpc, async (input) => {
-    return bridge.call<{ ok: boolean; snapshot: RunSnapshot | null }>("run.reset", {
-      workspaceKey: input.workspaceKey,
-    });
+    return bridge.resetRun(input.workspaceKey);
   });
 
   server.handle(workflowFsListRpc, async (input, ctx) => {
@@ -316,6 +319,48 @@ export default function contribute(server: PluginServerContext) {
       cwd,
       baseDir: input.baseDir,
       variableSources: input.variableSources,
+    });
+  });
+
+  server.handle(workflowArtifactsInspectRpc, async (input, ctx) => {
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    return bridge.call<{
+      ok: boolean;
+      stepId: string;
+      stepName: string;
+      cwd: string;
+      inputs: ArtifactFileInfo[];
+      outputs: ArtifactFileInfo[];
+      error?: string;
+    }>("artifacts.inspect", {
+      cwd,
+      doc: input.doc,
+      stepId: input.stepId,
+      varValues: input.varValues,
+    });
+  });
+
+  server.handle(workflowArtifactReadRpc, async (input, ctx) => {
+    const cwd = await resolveWorkspaceCwd(ctx.paseo, {
+      workspaceId: input.workspaceId,
+      cwd: input.cwd,
+    });
+    return bridge.call<{
+      ok: boolean;
+      exists: boolean;
+      path: string;
+      sizeBytes?: number | null;
+      isBinary?: boolean;
+      truncated?: boolean;
+      content?: string | null;
+      error?: string;
+    }>("artifacts.read", {
+      cwd,
+      path: input.path,
+      maxBytes: input.maxBytes,
     });
   });
 

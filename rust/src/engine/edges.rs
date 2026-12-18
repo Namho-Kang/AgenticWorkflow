@@ -187,6 +187,30 @@ pub fn read_file_disk(abs_path: &str) -> Option<String> {
     std::fs::read_to_string(abs_path).ok()
 }
 
+/// Checks whether `abs_path` exists as a regular file on disk (including binary files such as `.pptx`, `.pdf`, `.png`
+/// that cannot be decoded as UTF-8 by `read_file_disk`).
+pub fn check_file_disk(abs_path: &str) -> Option<String> {
+    let p = std::path::Path::new(abs_path);
+    if p.is_file() {
+        Some(std::fs::read_to_string(p).unwrap_or_default())
+    } else {
+        None
+    }
+}
+
+/// Transitions any in-flight step statuses (`running`, `blocked`, `waiting_human`, `escalated`) to `replacement`
+/// (typically `"idle"`) when a workflow run finishes, fails, or is stopped.
+pub fn settle_active_step_statuses(step_status: &mut Map<String, Value>, replacement: &str) {
+    for val in step_status.values_mut() {
+        if matches!(
+            val.as_str(),
+            Some("running" | "blocked" | "waiting_human" | "escalated")
+        ) {
+            *val = Value::String(replacement.to_string());
+        }
+    }
+}
+
 pub fn resolve_inject_payload<F>(
     fail_edge: &Value,
     step: Option<&Value>,
@@ -974,6 +998,11 @@ pub fn find_cli_on_path(names: &[&str]) -> Option<String> {
         home.join(".cargo/bin"),
         home.join("Library/pnpm"),
     ]);
+    #[cfg(windows)]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(&local_app).join("Programs/Kiro/bin"));
+        dirs.push(PathBuf::from(&local_app).join("Programs/kiro-cli/bin"));
+    }
 
     for &name in names {
         for dir in &dirs {
@@ -1200,4 +1229,337 @@ pub fn resolve_provider_runtime(
         profile: fb_prof,
         explicit_provider: false,
     }
+}
+
+fn is_likely_binary_bytes(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(8192);
+    let sample = &bytes[..sample_len];
+    if sample.contains(&0) {
+        return true;
+    }
+    std::str::from_utf8(sample).is_err() && std::str::from_utf8(bytes).is_err()
+}
+
+fn peek_file_is_binary(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return true;
+    }
+    // Trim up to 3 trailing bytes in case a multi-byte UTF-8 char straddles the 4096-byte boundary.
+    for trim in 0..=3usize.min(n) {
+        if std::str::from_utf8(&slice[..n - trim]).is_ok() {
+            return false;
+        }
+    }
+    true
+}
+
+fn make_relative_display_path(abs_path: &str, base_cwd: &str) -> String {
+    let abs_p = std::path::Path::new(abs_path);
+    let base_p = std::path::Path::new(base_cwd);
+    if let Ok(rel) = abs_p.strip_prefix(base_p) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    abs_path.to_string()
+}
+
+/// Inspect all declared `inputs` and `outputs` for a workflow step, resolving `{var}` placeholders,
+/// `workspace.dir`, upstream `from: steps.<prev>.outputs.<name>` locations, wildcards, and live
+/// on-disk existence / file size / binary status.
+pub fn inspect_step_artifacts(
+    doc: &Value,
+    step_id: &str,
+    cwd: &str,
+    var_values: &Map<String, Value>,
+) -> Value {
+    let base_cwd_raw = if cwd.trim().is_empty() { "." } else { cwd.trim() };
+    let base_cwd = std::fs::canonicalize(base_cwd_raw)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| base_cwd_raw.to_string());
+
+    let extra_ctx = json!({
+        "workspace": doc.get("workspace").cloned().unwrap_or_else(|| json!({})),
+        "vars": var_values,
+    });
+
+    let ws_dir_raw = doc
+        .pointer("/workspace/dir")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let eff_cwd = if ws_dir_raw.is_empty() {
+        base_cwd.clone()
+    } else {
+        let sub = substitute_vars(ws_dir_raw, var_values, Some(&extra_ctx));
+        let exp = crate::yaml_doc::expand_user_path(&sub);
+        if exp.is_absolute() {
+            exp.to_string_lossy().to_string()
+        } else {
+            join_path(&base_cwd, &exp.to_string_lossy())
+        }
+    };
+
+    let steps = doc
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let Some(step) = steps
+        .iter()
+        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(step_id))
+    else {
+        return json!({
+            "ok": false,
+            "error": format!("Step \"{step_id}\" not found in workflow"),
+            "stepId": step_id,
+            "stepName": step_id,
+            "cwd": eff_cwd,
+            "inputs": [],
+            "outputs": [],
+        });
+    };
+
+    let step_name = step
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(step_id)
+        .to_string();
+
+    let from_re = Regex::new(r"^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$").unwrap();
+
+    let inspect_one = |art: &Value, is_input: bool| -> Value {
+        let raw_name = art.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let display_name = substitute_vars(raw_name, var_values, Some(&extra_ctx));
+        let from_str = art.get("from").and_then(|v| v.as_str()).map(String::from);
+        let source_str = art.get("source").and_then(|v| v.as_str()).map(String::from);
+        let required = if is_input {
+            Some(art.get("required").and_then(|v| v.as_bool()) != Some(false))
+        } else {
+            None
+        };
+        let mode = if !is_input {
+            Some(
+                art.get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("create")
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        // Inherit upstream producer output dir/path when `from: steps.<prev>.outputs.<name>` is set
+        // and the input itself does not override `dir` or `path`.
+        let mut effective_art = art.clone();
+        if is_input {
+            let has_own_loc = art
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || art
+                    .get("dir")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            if !has_own_loc {
+                if let Some(ref f) = from_str {
+                    if let Some(caps) = from_re.captures(f.trim()) {
+                        let prod_step_id = caps.get(1).unwrap().as_str();
+                        let prod_out_name = caps.get(2).unwrap().as_str();
+                        if let Some(prod_step) = steps
+                            .iter()
+                            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(prod_step_id))
+                        {
+                            if let Some(prod_out) = prod_step
+                                .get("outputs")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().find(|o| {
+                                        o.get("name").and_then(|v| v.as_str()) == Some(prod_out_name)
+                                    })
+                                })
+                            {
+                                if let Some(obj) = effective_art.as_object_mut() {
+                                    if let Some(p) = prod_out.get("path").cloned() {
+                                        obj.insert("path".to_string(), p);
+                                    }
+                                    if let Some(d) = prod_out.get("dir").cloned() {
+                                        obj.insert("dir".to_string(), d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let template_resolved =
+            resolve_artifact_path(&effective_art, &eff_cwd, var_values, Some(&extra_ctx));
+
+        let mut matched_paths: Vec<String> = Vec::new();
+        let resolved_path = if template_resolved.contains('*') {
+            let dir = get_dir_name(&template_resolved);
+            let base = crate::engine::expr::get_base_name(&template_resolved);
+            let matches = crate::engine::runner::list_matches_disk(dir, base);
+            for m in &matches {
+                let full = if m.contains('/') || std::path::Path::new(m).is_absolute() {
+                    m.clone()
+                } else {
+                    join_path(dir, m)
+                };
+                matched_paths.push(full);
+            }
+            matched_paths
+                .first()
+                .cloned()
+                .unwrap_or_else(|| template_resolved.clone())
+        } else {
+            template_resolved.clone()
+        };
+
+        let path_obj = std::path::Path::new(&resolved_path);
+        let exists = path_obj.is_file();
+        let (size_bytes, is_binary) = if exists {
+            let sz = std::fs::metadata(path_obj).ok().map(|m| m.len());
+            let bin = peek_file_is_binary(path_obj);
+            (sz, bin)
+        } else {
+            (None, false)
+        };
+        let relative_path = make_relative_display_path(&resolved_path, &base_cwd);
+
+        json!({
+            "name": raw_name,
+            "displayName": if display_name.is_empty() { raw_name.to_string() } else { display_name },
+            "resolvedPath": resolved_path,
+            "relativePath": relative_path,
+            "exists": exists,
+            "sizeBytes": size_bytes,
+            "isBinary": is_binary,
+            "required": required,
+            "mode": mode,
+            "from": from_str,
+            "source": source_str,
+            "matchedPaths": matched_paths,
+        })
+    };
+
+    let inputs: Vec<Value> = to_arr(step.get("inputs"))
+        .iter()
+        .map(|a| inspect_one(a, true))
+        .collect();
+    let outputs: Vec<Value> = to_arr(step.get("outputs"))
+        .iter()
+        .map(|a| inspect_one(a, false))
+        .collect();
+
+    json!({
+        "ok": true,
+        "stepId": step_id,
+        "stepName": step_name,
+        "cwd": eff_cwd,
+        "inputs": inputs,
+        "outputs": outputs,
+    })
+}
+
+/// Read a bounded UTF-8 text preview (or binary metadata) for an artifact file on disk.
+pub fn read_artifact_preview(abs_path: &str, cwd: Option<&str>, max_bytes: usize) -> Value {
+    let trimmed = abs_path.trim();
+    if trimmed.is_empty() {
+        return json!({
+            "ok": false,
+            "exists": false,
+            "path": "",
+            "error": "Empty file path",
+        });
+    }
+    let exp = crate::yaml_doc::expand_user_path(trimmed);
+    let target = if exp.is_absolute() {
+        exp
+    } else if let Some(base) = cwd.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(base.trim()).join(exp)
+    } else {
+        exp
+    };
+    let target_str = target.to_string_lossy().to_string();
+    if !target.is_file() {
+        return json!({
+            "ok": true,
+            "exists": false,
+            "path": target_str,
+            "sizeBytes": Value::Null,
+            "isBinary": false,
+            "truncated": false,
+            "content": Value::Null,
+            "error": "File does not exist on disk yet.",
+        });
+    }
+
+    let size_bytes = std::fs::metadata(&target).ok().map(|m| m.len()).unwrap_or(0);
+    let limit = max_bytes.clamp(1024, 1024 * 1024);
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(&target) else {
+        return json!({
+            "ok": false,
+            "exists": true,
+            "path": target_str,
+            "sizeBytes": size_bytes,
+            "error": "Failed to open file",
+        });
+    };
+    let mut buf = Vec::with_capacity((size_bytes as usize).min(limit + 1));
+    if let Err(e) = f.take((limit + 1) as u64).read_to_end(&mut buf) {
+        return json!({
+            "ok": false,
+            "exists": true,
+            "path": target_str,
+            "sizeBytes": size_bytes,
+            "error": format!("Failed to read file: {e}"),
+        });
+    }
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+
+    if is_likely_binary_bytes(&buf) {
+        return json!({
+            "ok": true,
+            "exists": true,
+            "path": target_str,
+            "sizeBytes": size_bytes,
+            "isBinary": true,
+            "truncated": false,
+            "content": Value::Null,
+        });
+    }
+
+    let content = String::from_utf8_lossy(&buf).to_string();
+    json!({
+        "ok": true,
+        "exists": true,
+        "path": target_str,
+        "sizeBytes": size_bytes,
+        "isBinary": false,
+        "truncated": truncated,
+        "content": content,
+    })
 }

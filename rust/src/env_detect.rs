@@ -12,21 +12,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KiroModelsOutput {
     pub models: Vec<String>,
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 pub fn parse_kiro_list_models_output(raw_output: &str) -> KiroModelsOutput {
     let clean = strip_ansi(raw_output).replace('\r', "\n");
     let trimmed = clean.trim();
     if trimmed.is_empty() {
-        return KiroModelsOutput {
-            models: Vec::new(),
-            default_model: None,
-        };
+        return KiroModelsOutput::default();
     }
 
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
@@ -63,6 +62,7 @@ pub fn parse_kiro_list_models_output(raw_output: &str) -> KiroModelsOutput {
                 return KiroModelsOutput {
                     models: dedupe_strings(models),
                     default_model,
+                    efforts: Vec::new(),
                 };
             }
         }
@@ -82,9 +82,9 @@ pub fn parse_kiro_list_models_output(raw_output: &str) -> KiroModelsOutput {
             .unwrap();
     let def_paren_re = Regex::new(r"(?i)\(\s*(default|current)\s*\)").unwrap();
     let def_brack_re = Regex::new(r"(?i)\[\s*(default|current)\s*\]").unwrap();
-    let star_re = Regex::new(r"^\*\s+").unwrap();
-    let lead_bullet_re = Regex::new(r"^[*•\-–—>]\s+").unwrap();
-    let tok_re = Regex::new(r"(?i)^([a-z0-9][a-z0-9._:/-]*)(?:\s|$)").unwrap();
+    let star_re = Regex::new(r"^[*✓✔▸❯>]\s+").unwrap();
+    let lead_bullet_re = Regex::new(r"^(?:[*•\-–—>▸❯✓✔|│]\s*|\d+\.\s+)+").unwrap();
+    let tok_re = Regex::new(r"(?i)^([a-z0-9][a-z0-9._:/-]*)(?:\s|[|│,]|$)").unwrap();
     let mult_re = Regex::new(r"(?i)^\d+(\.\d+)?x?$").unwrap();
 
     let mut models = Vec::new();
@@ -125,6 +125,7 @@ pub fn parse_kiro_list_models_output(raw_output: &str) -> KiroModelsOutput {
     KiroModelsOutput {
         models: dedupe_strings(models),
         default_model,
+        efforts: Vec::new(),
     }
 }
 
@@ -693,9 +694,8 @@ pub fn list_directory_entries(raw_path: &str, base_cwd: &Path) -> Value {
     res
 }
 
-fn scan_agent_dirs(dirs: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+fn scan_agent_dirs(dirs: &[PathBuf]) -> Vec<String> {
     let mut agents = Vec::new();
-    let mut models = Vec::new();
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
@@ -717,12 +717,9 @@ fn scan_agent_dirs(dirs: &[PathBuf]) -> (Vec<String>, Vec<String>) {
             if let Some(n) = meta.name {
                 agents.push(n);
             }
-            if let Some(m) = meta.model {
-                models.push(m);
-            }
         }
     }
-    (dedupe_strings(agents), dedupe_strings(models))
+    dedupe_strings(agents)
 }
 
 fn parse_simple_toml_models(toml_text: &str) -> (Vec<String>, Option<String>, Option<String>) {
@@ -758,14 +755,11 @@ fn parse_simple_toml_models(toml_text: &str) -> (Vec<String>, Option<String>, Op
     (dedupe_strings(models), default_model, effort)
 }
 
-fn parse_codex_config_agents(toml_text: &str) -> (Vec<String>, Vec<String>) {
+fn parse_codex_config_agents(toml_text: &str) -> Vec<String> {
     let comment_re = Regex::new(r"#.*$").unwrap();
     let sec_re = Regex::new(r"^\[([^\]]+)\]$").unwrap();
     let agent_sec_re = Regex::new(r"^agents\.([a-zA-Z0-9_.-]+)$").unwrap();
-    let kv_re = Regex::new(r#"^model\s*=\s*["']([^"']+)["']"#).unwrap();
     let mut agents = Vec::new();
-    let mut models = Vec::new();
-    let mut in_agent_section = false;
 
     for raw_line in toml_text.split('\n') {
         let line = comment_re.replace(raw_line, "").trim().to_string();
@@ -775,24 +769,14 @@ fn parse_codex_config_agents(toml_text: &str) -> (Vec<String>, Vec<String>) {
         if let Some(sec) = sec_re.captures(&line) {
             if let Some(am) = agent_sec_re.captures(sec.get(1).unwrap().as_str().trim()) {
                 agents.push(am.get(1).unwrap().as_str().to_string());
-                in_agent_section = true;
-            } else {
-                in_agent_section = false;
-            }
-            continue;
-        }
-        if in_agent_section {
-            if let Some(kv) = kv_re.captures(&line) {
-                models.push(kv.get(1).unwrap().as_str().to_string());
             }
         }
     }
-    (dedupe_strings(agents), dedupe_strings(models))
+    dedupe_strings(agents)
 }
 
-fn parse_opencode_json_agents(paths: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+fn parse_opencode_json_agents(paths: &[PathBuf]) -> Vec<String> {
     let mut agents = Vec::new();
-    let mut models = Vec::new();
     for cp in paths {
         let Ok(raw) = std::fs::read_to_string(cp) else {
             continue;
@@ -801,19 +785,14 @@ fn parse_opencode_json_agents(paths: &[PathBuf]) -> (Vec<String>, Vec<String>) {
             continue;
         };
         if let Some(agent_map) = cfg.get("agent").and_then(|v| v.as_object()) {
-            for (name, a_cfg) in agent_map {
+            for name in agent_map.keys() {
                 if !name.trim().is_empty() {
                     agents.push(name.trim().to_string());
-                }
-                if let Some(m) = a_cfg.get("model").and_then(|v| v.as_str()) {
-                    if !m.trim().is_empty() {
-                        models.push(m.trim().to_string());
-                    }
                 }
             }
         }
     }
-    (dedupe_strings(agents), dedupe_strings(models))
+    dedupe_strings(agents)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -869,7 +848,7 @@ pub fn scan_all_runtime_agents(project_dir: Option<&Path>, home: Option<&Path>) 
 
     let mut runtimes: HashMap<String, RuntimeAgentsResult> = HashMap::new();
     for (rt_id, dirs) in specs {
-        let (mut agents, mut models) = scan_agent_dirs(&dirs);
+        let mut agents = scan_agent_dirs(&dirs);
         if rt_id == "codex" {
             let mut toml_paths: Vec<PathBuf> = variants
                 .iter()
@@ -878,24 +857,20 @@ pub fn scan_all_runtime_agents(project_dir: Option<&Path>, home: Option<&Path>) 
             toml_paths.push(home_buf.join(".codex/config.toml"));
             for cp in toml_paths {
                 if let Ok(txt) = std::fs::read_to_string(&cp) {
-                    let (ea, em) = parse_codex_config_agents(&txt);
-                    agents.extend(ea);
-                    models.extend(em);
+                    agents.extend(parse_codex_config_agents(&txt));
                 }
             }
         } else if rt_id == "opencode" {
             let mut json_paths: Vec<PathBuf> =
                 variants.iter().map(|p| p.join("opencode.json")).collect();
             json_paths.push(home_buf.join(".config/opencode/opencode.json"));
-            let (ea, em) = parse_opencode_json_agents(&json_paths);
-            agents.extend(ea);
-            models.extend(em);
+            agents.extend(parse_opencode_json_agents(&json_paths));
         }
         runtimes.insert(
             rt_id.to_string(),
             RuntimeAgentsResult {
                 agents: dedupe_strings(agents),
-                models: dedupe_strings(models),
+                models: Vec::new(),
             },
         );
     }
@@ -904,15 +879,11 @@ pub fn scan_all_runtime_agents(project_dir: Option<&Path>, home: Option<&Path>) 
         .values()
         .flat_map(|r| r.agents.iter().cloned())
         .collect();
-    let all_models: Vec<String> = runtimes
-        .values()
-        .flat_map(|r| r.models.iter().cloned())
-        .collect();
     runtimes.insert(
         "portable".to_string(),
         RuntimeAgentsResult {
             agents: dedupe_strings(all_agents),
-            models: dedupe_strings(all_models),
+            models: Vec::new(),
         },
     );
 
@@ -928,16 +899,16 @@ pub fn scan_all_runtime_agents(project_dir: Option<&Path>, home: Option<&Path>) 
 // Bounded-Timeout External CLI Probes
 // ---------------------------------------------------------------------------
 
-fn run_sync_with_timeout(
+fn run_sync_with_timeout_combined(
     bin: &str,
     args: &[&str],
     stdin_data: Option<&str>,
     timeout_ms: u64,
-) -> Option<(i32, String)> {
+) -> Option<(i32, String, String)> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -952,6 +923,13 @@ fn run_sync_with_timeout(
     }
 
     let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = String::new();
             let _ = pipe.read_to_string(&mut buf);
@@ -982,7 +960,20 @@ fn run_sync_with_timeout(
     let out = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    exit_code.map(|c| (c, out))
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    exit_code.map(|c| (c, out, err))
+}
+
+fn run_sync_with_timeout(
+    bin: &str,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    timeout_ms: u64,
+) -> Option<(i32, String)> {
+    let (code, out, _err) = run_sync_with_timeout_combined(bin, args, stdin_data, timeout_ms)?;
+    Some((code, out))
 }
 
 fn find_bin_with_info(candidates: &[&str]) -> Option<(String, String)> {
@@ -1031,22 +1022,546 @@ fn scan_skill_dirs(dirs: &[PathBuf]) -> Vec<String> {
     dedupe_strings(skills)
 }
 
-pub fn probe_kiro_live(bin_path: &str) -> KiroModelsOutput {
-    for args in [
-        &["chat", "--list-models", "--format", "json"][..],
-        &["chat", "--list-models"][..],
-    ] {
-        if let Some((0, out)) = run_sync_with_timeout(bin_path, args, None, 6000) {
-            let parsed = parse_kiro_list_models_output(&out);
-            if !parsed.models.is_empty() {
-                return parsed;
+pub fn probe_acp_models(bin_path: &str, args: &[&str], cwd: Option<&Path>) -> KiroModelsOutput {
+    use std::io::BufRead;
+    let work_dir = cwd
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| home_dir()));
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return KiroModelsOutput::default();
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return KiroModelsOutput::default();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return KiroModelsOutput::default();
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let reader_handle = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let t = line.trim();
+            if t.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "awf", "version": "0.4.0" }
+        }
+    });
+    let sess_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": work_dir.to_string_lossy(),
+            "mcpServers": []
+        }
+    });
+
+    let _ = writeln!(stdin, "{}", init_req);
+    let _ = stdin.flush();
+
+    let mut models = Vec::new();
+    let mut efforts = Vec::new();
+    let mut default_model: Option<String> = None;
+    let mut sent_session = false;
+    let deadline = Instant::now() + Duration::from_millis(8_000);
+
+    let push_option_values = |opt: &Value, dest: &mut Vec<String>| {
+        if let Some(choices) = opt.get("options").and_then(|v| v.as_array()) {
+            for ch in choices {
+                if let Some(val) = ch
+                    .get("value")
+                    .or_else(|| ch.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    dest.push(val.to_string());
+                }
+                if let Some(group_opts) = ch.get("options").and_then(|v| v.as_array()) {
+                    for sub in group_opts {
+                        if let Some(val) = sub
+                            .get("value")
+                            .or_else(|| sub.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            dest.push(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    while Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let Ok(msg) = rx.recv_timeout(remain.min(Duration::from_millis(250))) else {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            continue;
+        };
+        let id_num = msg.get("id").and_then(|v| v.as_i64());
+        if id_num == Some(1) && !sent_session {
+            sent_session = true;
+            let _ = writeln!(stdin, "{}", sess_req);
+            let _ = stdin.flush();
+            continue;
+        }
+        if id_num == Some(2) {
+            if let Some(res) = msg.get("result") {
+                if let Some(cur) = res
+                    .pointer("/models/currentModelId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    default_model = Some(cur.to_string());
+                }
+                if let Some(avail) = res.pointer("/models/availableModels").and_then(|v| v.as_array()) {
+                    for item in avail {
+                        if let Some(mid) = item
+                            .get("modelId")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            models.push(mid.to_string());
+                        }
+                        if let Some(reffs) = item
+                            .pointer("/_meta/reasoningEfforts")
+                            .or_else(|| item.get("reasoningEfforts"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for e in reffs {
+                                let eid = e.as_str().or_else(|| {
+                                    e.get("effort")
+                                        .or_else(|| e.get("value"))
+                                        .or_else(|| e.get("id"))
+                                        .and_then(|v| v.as_str())
+                                });
+                                if let Some(es) = eid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                    efforts.push(es.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(cfg_opts) = res.get("configOptions").and_then(|v| v.as_array()) {
+                    for opt in cfg_opts {
+                        let cat = opt.get("category").and_then(|v| v.as_str()).unwrap_or("");
+                        if cat == "model" {
+                            if default_model.is_none() {
+                                default_model = opt
+                                    .get("currentValue")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                            }
+                            push_option_values(opt, &mut models);
+                        } else if matches!(cat, "thought_level" | "reasoning_effort" | "thinking") {
+                            push_option_values(opt, &mut efforts);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    KiroModelsOutput {
+        models: dedupe_strings(models),
+        default_model,
+        efforts: dedupe_strings(efforts),
+    }
+}
+
+/// Interactive Claude Code control-request handshake (keeps stdin open until `control_response`,
+/// matching Paseo's `claude/model-discovery.js`).
+pub fn probe_claude_live(bin_path: &str) -> (Vec<String>, Vec<String>) {
+    use std::io::BufRead;
+    let args = [
+        "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--tools", "",
+        "--strict-mcp-config",
+        "--setting-sources", "user",
+        "--settings", "{\"disableAllHooks\":true}",
+    ];
+    let mut cmd = Command::new(bin_path);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (Vec::new(), Vec::new());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (Vec::new(), Vec::new());
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let reader_handle = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let t = line.trim();
+            if t.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let init_msg = "{\"type\":\"control_request\",\"request_id\":\"init1\",\"request\":{\"subtype\":\"initialize\"}}\n";
+    let _ = stdin.write_all(init_msg.as_bytes());
+    let _ = stdin.flush();
+
+    let mut m_list = Vec::new();
+    let mut e_list = Vec::new();
+    let date_re = Regex::new(r"-\d{8}$").unwrap();
+    let deadline = Instant::now() + Duration::from_millis(8_000);
+
+    while Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let Ok(msg) = rx.recv_timeout(remain.min(Duration::from_millis(250))) else {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            continue;
+        };
+        if msg.get("type").and_then(|v| v.as_str()) == Some("control_response") {
+            if let Some(arr) = msg
+                .pointer("/response/response/models")
+                .and_then(|v| v.as_array())
+            {
+                for m in arr {
+                    if m.get("value").and_then(|v| v.as_str()) == Some("default") {
+                        continue;
+                    }
+                    let raw_id = m
+                        .get("resolvedModel")
+                        .or_else(|| m.get("value"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let clean = date_re.replace(raw_id, "").to_string();
+                    let is_overflow = m.get("overflow").and_then(|v| v.as_bool()) == Some(true);
+                    if !clean.is_empty() && !is_overflow {
+                        m_list.push(clean);
+                    }
+                    if let Some(effs) = m.get("supportedEffortLevels").and_then(|v| v.as_array()) {
+                        for e in effs {
+                            if let Some(es) = e.as_str() {
+                                e_list.push(es.to_string());
+                            }
+                        }
+                    }
+                }
+                if m_list.is_empty() {
+                    for m in arr {
+                        let raw_id = m
+                            .get("resolvedModel")
+                            .or_else(|| m.get("value"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let clean = date_re.replace(raw_id, "").to_string();
+                        if !clean.is_empty() && clean != "default" {
+                            m_list.push(clean);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    drop(stdin);
+    let grace = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < grace {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    (dedupe_strings(m_list), dedupe_strings(e_list))
+}
+
+fn extract_codex_model_list(
+    list: &[Value],
+    m_out: &mut Vec<String>,
+    e_out: &mut Vec<String>,
+    d_out: &mut Option<String>,
+) {
+    for m in list {
+        if m.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(id) = m
+            .get("id")
+            .or_else(|| m.get("slug"))
+            .or_else(|| m.get("model"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            m_out.push(id.to_string());
+            if m.get("isDefault").and_then(|v| v.as_bool()) == Some(true) && d_out.is_none() {
+                *d_out = Some(id.to_string());
+            }
+        }
+        if let Some(effs) = m
+            .get("supportedReasoningEfforts")
+            .or_else(|| m.get("supported_reasoning_levels"))
+            .and_then(|v| v.as_array())
+        {
+            for e in effs {
+                let eid = e.as_str().or_else(|| {
+                    e.get("reasoningEffort")
+                        .or_else(|| e.get("effort"))
+                        .or_else(|| e.get("id"))
+                        .and_then(|v| v.as_str())
+                });
+                if let Some(es) = eid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    e_out.push(es.to_string());
+                }
             }
         }
     }
-    KiroModelsOutput {
-        models: Vec::new(),
-        default_model: None,
+}
+
+/// Interactive Codex `app-server` JSON-RPC 2.0 handshake (`initialize` -> `initialized` -> `model/list`,
+/// matching Paseo's `codex-app-server-agent.js`).
+pub fn probe_codex_app_server_models(bin_path: &str, spec_version: &str) -> KiroModelsOutput {
+    use std::io::BufRead;
+    let mut cmd = Command::new(bin_path);
+    cmd.args(["app-server"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return KiroModelsOutput::default();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return KiroModelsOutput::default();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return KiroModelsOutput::default();
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    let reader_handle = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let t = line.trim();
+            if t.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "agenticworkflow",
+                "version": format!("{spec_version}.0")
+            }
+        }
+    });
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "initialized"
+    });
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "model/list",
+        "params": {}
+    });
+
+    let _ = writeln!(stdin, "{}", init_req);
+    let _ = stdin.flush();
+
+    let mut models = Vec::new();
+    let mut efforts = Vec::new();
+    let mut default_model: Option<String> = None;
+    let mut sent_list = false;
+    let deadline = Instant::now() + Duration::from_millis(8_000);
+
+    while Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let Ok(msg) = rx.recv_timeout(remain.min(Duration::from_millis(250))) else {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            continue;
+        };
+        let id_num = msg.get("id").and_then(|v| v.as_i64());
+        if id_num == Some(1) && !sent_list {
+            sent_list = true;
+            let _ = writeln!(stdin, "{}", initialized_notif);
+            let _ = writeln!(stdin, "{}", list_req);
+            let _ = stdin.flush();
+            continue;
+        }
+        if id_num == Some(2) {
+            if let Some(list) = msg
+                .pointer("/result/data")
+                .or_else(|| msg.pointer("/result/models"))
+                .and_then(|v| v.as_array())
+            {
+                extract_codex_model_list(list, &mut models, &mut efforts, &mut default_model);
+            }
+            break;
+        }
     }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    KiroModelsOutput {
+        models: dedupe_strings(models),
+        default_model,
+        efforts: dedupe_strings(efforts),
+    }
+}
+
+fn probe_generic_cli_models(bin_path: &str, cwd: Option<&Path>) -> KiroModelsOutput {
+    for args in [&["models"][..], &["--list-models"][..]] {
+        if let Some((_code, out, err)) = run_sync_with_timeout_combined(bin_path, args, None, 6_000) {
+            let parsed_out = parse_kiro_list_models_output(&out);
+            if !parsed_out.models.is_empty() {
+                return parsed_out;
+            }
+            if !err.trim().is_empty() {
+                let parsed_comb = parse_kiro_list_models_output(&format!("{out}\n{err}"));
+                if !parsed_comb.models.is_empty() {
+                    return parsed_comb;
+                }
+            }
+        }
+    }
+    probe_acp_models(bin_path, &["acp"], cwd)
+}
+
+pub fn probe_kiro_live(bin_path: &str) -> KiroModelsOutput {
+    for args in [
+        &["chat", "--list-models"][..],
+        &["chat", "--list-models", "--format", "json"][..],
+    ] {
+        if let Some((_code, out, err)) = run_sync_with_timeout_combined(bin_path, args, None, 12_000) {
+            let parsed_out = parse_kiro_list_models_output(&out);
+            if !parsed_out.models.is_empty() {
+                return parsed_out;
+            }
+            if !err.trim().is_empty() {
+                let combined = format!("{out}\n{err}");
+                let parsed_comb = parse_kiro_list_models_output(&combined);
+                if !parsed_comb.models.is_empty() {
+                    return parsed_comb;
+                }
+            }
+        }
+    }
+    probe_acp_models(bin_path, &["acp"], None)
+}
+
+pub fn probe_kiro_live_cached() -> (Option<String>, KiroModelsOutput, Option<String>) {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>, KiroModelsOutput, Option<String>)>>> =
+        OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap();
+        if let Some((ts, ref bin, ref out, ref cfg)) = *guard {
+            let ttl = if out.models.is_empty() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(60)
+            };
+            if ts.elapsed() < ttl {
+                return (bin.clone(), out.clone(), cfg.clone());
+            }
+        }
+    }
+    let kiro_cli_bin = find_cli_on_path(&["kiro-cli"]);
+    let bin = kiro_cli_bin.clone().or_else(|| find_cli_on_path(&["kiro"]));
+    let live = kiro_cli_bin
+        .as_deref()
+        .or(bin.as_deref())
+        .map(probe_kiro_live)
+        .unwrap_or_default();
+    let home = home_dir();
+    let cfg_model = std::fs::read_to_string(home.join(".kiro/settings/cli.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|c| c.get("model").and_then(|v| v.as_str()).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    *lock.lock().unwrap() = Some((Instant::now(), bin.clone(), live.clone(), cfg_model.clone()));
+    (bin, live, cfg_model)
 }
 
 pub fn detect_environment(
@@ -1109,83 +1624,13 @@ pub fn detect_environment(
             }))
         });
 
-        let (live_models, live_efforts) = if let Some(bp) = resolved_path.as_deref() {
-            let init_msg = "{\"type\":\"control_request\",\"request_id\":\"init1\",\"request\":{\"subtype\":\"initialize\"}}\n";
-            let args = [
-                "-p",
-                "--input-format", "stream-json",
-                "--output-format", "stream-json",
-                "--verbose",
-                "--no-session-persistence",
-                "--tools", "",
-                "--strict-mcp-config",
-                "--setting-sources", "user",
-                "--settings", "{\"disableAllHooks\":true}",
-            ];
-            let mut m_list = Vec::new();
-            let mut e_list = Vec::new();
-            let date_re = Regex::new(r"-\d{8}$").unwrap();
-            if let Some((0, out)) = run_sync_with_timeout(bp, &args, Some(init_msg), 6000) {
-                for line in out.lines() {
-                    if !line.starts_with('{') {
-                        continue;
-                    }
-                    if let Ok(msg) = serde_json::from_str::<Value>(line) {
-                        if msg.get("type").and_then(|v| v.as_str()) == Some("control_response") {
-                            if let Some(arr) = msg
-                                .pointer("/response/response/models")
-                                .and_then(|v| v.as_array())
-                            {
-                                for m in arr {
-                                    if m.get("value").and_then(|v| v.as_str()) == Some("default") {
-                                        continue;
-                                    }
-                                    let raw_id = m
-                                        .get("resolvedModel")
-                                        .or_else(|| m.get("value"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .trim();
-                                    let clean = date_re.replace(raw_id, "").to_string();
-                                    let is_overflow = m.get("overflow").and_then(|v| v.as_bool()) == Some(true);
-                                    if !clean.is_empty() && !is_overflow {
-                                        m_list.push(clean);
-                                    }
-                                    if let Some(effs) = m.get("supportedEffortLevels").and_then(|v| v.as_array()) {
-                                        for e in effs {
-                                            if let Some(es) = e.as_str() {
-                                                e_list.push(es.to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                if m_list.is_empty() {
-                                    for m in arr {
-                                        let raw_id = m
-                                            .get("resolvedModel")
-                                            .or_else(|| m.get("value"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .trim();
-                                        let clean = date_re.replace(raw_id, "").to_string();
-                                        if !clean.is_empty() && clean != "default" {
-                                            m_list.push(clean);
-                                        }
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            (dedupe_strings(m_list), dedupe_strings(e_list))
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (live_models, live_efforts) = resolved_path
+            .as_deref()
+            .map(probe_claude_live)
+            .unwrap_or_default();
 
-        // Latest family sorting merged with ~/.claude.json
-        let mut cands = live_models;
+        // Latest family sorting merged with ~/.claude.json (+ preserve any custom non-family live models)
+        let mut cands = live_models.clone();
         if let Some(cj) = read_json(home.join(".claude.json")) {
             if let Some(cache) = cj.get("additionalModelCostsCache").and_then(|v| v.as_object()) {
                 cands.extend(cache.keys().cloned());
@@ -1223,14 +1668,32 @@ pub fn detect_environment(
                 latest_family_models.push(e.0.clone());
             }
         }
+        for raw in &live_models {
+            let clean = date_re.replace(raw.trim(), "").to_string();
+            if !clean.is_empty() && !fam_re.is_match(&clean) {
+                latest_family_models.push(clean);
+            }
+        }
 
+        const CLAUDE_SETTINGS_MODEL_ENV_KEYS: &[&str] = &[
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ];
         let mut configured_models = Vec::new();
         let mut default_model: Option<String> = None;
-        if let Ok(am) = std::env::var("ANTHROPIC_MODEL") {
-            let t = am.trim().to_string();
-            if !t.is_empty() {
-                default_model = Some(t.clone());
-                configured_models.push(t);
+        for key in CLAUDE_SETTINGS_MODEL_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                let t = val.trim().to_string();
+                if !t.is_empty() {
+                    if *key == "ANTHROPIC_MODEL" && default_model.is_none() {
+                        default_model = Some(t.clone());
+                    }
+                    configured_models.push(t);
+                }
             }
         }
         for sp in [
@@ -1247,8 +1710,23 @@ pub fn detect_environment(
                 }
                 if let Some(arr) = data.get("availableModels").and_then(|v| v.as_array()) {
                     for x in arr {
-                        if let Some(s) = x.as_str() {
+                        if let Some(s) = x.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                             configured_models.push(s.to_string());
+                        }
+                    }
+                }
+                if let Some(env_obj) = data.get("env").and_then(|v| v.as_object()) {
+                    for key in CLAUDE_SETTINGS_MODEL_ENV_KEYS {
+                        if let Some(v) = env_obj
+                            .get(*key)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if *key == "ANTHROPIC_MODEL" && default_model.is_none() {
+                                default_model = Some(v.to_string());
+                            }
+                            configured_models.push(v.to_string());
                         }
                     }
                 }
@@ -1261,7 +1739,6 @@ pub fn detect_environment(
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
         let md_scan = scanned_all.runtimes.get("claude-code");
-        let md_models = md_scan.map(|s| s.models.clone()).unwrap_or_default();
         let md_agents = md_scan.map(|s| s.agents.clone()).unwrap_or_default();
         let detected = resolved_path.is_some();
         let ready = detected
@@ -1277,11 +1754,10 @@ pub fn detect_environment(
             let mut all = Vec::new();
             all.extend(latest_family_models.clone());
             all.extend(configured_models);
-            all.extend(md_models);
             all.extend(evergreen);
             dedupe_strings(all)
         } else {
-            dedupe_strings(md_models)
+            Vec::new()
         };
         let eff_val = if !live_efforts.is_empty() {
             json!(live_efforts)
@@ -1315,72 +1791,12 @@ pub fn detect_environment(
         let mut live_models = Vec::new();
         let mut live_efforts = Vec::new();
         let mut live_default: Option<String> = None;
-        let extract_codex = |list: &[Value],
-                             m_out: &mut Vec<String>,
-                             e_out: &mut Vec<String>,
-                             d_out: &mut Option<String>| {
-            for m in list {
-                if m.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
-                    continue;
-                }
-                if let Some(id) = m
-                    .get("id")
-                    .or_else(|| m.get("slug"))
-                    .or_else(|| m.get("model"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    m_out.push(id.to_string());
-                    if m.get("isDefault").and_then(|v| v.as_bool()) == Some(true) && d_out.is_none() {
-                        *d_out = Some(id.to_string());
-                    }
-                }
-                if let Some(effs) = m
-                    .get("supportedReasoningEfforts")
-                    .or_else(|| m.get("supported_reasoning_levels"))
-                    .and_then(|v| v.as_array())
-                {
-                    for e in effs {
-                        let eid = e.as_str().or_else(|| {
-                            e.get("reasoningEffort")
-                                .or_else(|| e.get("effort"))
-                                .or_else(|| e.get("id"))
-                                .and_then(|v| v.as_str())
-                        });
-                        if let Some(es) = eid {
-                            e_out.push(es.to_string());
-                        }
-                    }
-                }
-            }
-        };
 
         if let Some(bp) = resolved_path.as_deref() {
-            let rpc = format!(
-                "{}\n{}\n",
-                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "agenticworkflow", "version": format!("{spec_version}.0") } } }),
-                json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {} })
-            );
-            if let Some((0, out)) = run_sync_with_timeout(bp, &["app-server"], Some(&rpc), 6000) {
-                for line in out.lines() {
-                    if !line.starts_with('{') {
-                        continue;
-                    }
-                    if let Ok(msg) = serde_json::from_str::<Value>(line) {
-                        if msg.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                            if let Some(list) = msg
-                                .pointer("/result/data")
-                                .or_else(|| msg.pointer("/result/models"))
-                                .and_then(|v| v.as_array())
-                            {
-                                extract_codex(list, &mut live_models, &mut live_efforts, &mut live_default);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            let probed = probe_codex_app_server_models(bp, &spec_version);
+            live_models = probed.models;
+            live_efforts = probed.efforts;
+            live_default = probed.default_model;
         }
         if live_models.is_empty() {
             if let Some(cache) = read_json(home.join(".codex/models_cache.json")) {
@@ -1389,7 +1805,7 @@ pub fn detect_environment(
                     .or_else(|| cache.get("data"))
                     .and_then(|v| v.as_array())
                 {
-                    extract_codex(list, &mut live_models, &mut live_efforts, &mut live_default);
+                    extract_codex_model_list(list, &mut live_models, &mut live_efforts, &mut live_default);
                 }
             }
         }
@@ -1411,7 +1827,6 @@ pub fn detect_environment(
             }
         }
         let scan = scanned_all.runtimes.get("codex");
-        let scan_models = scan.map(|s| s.models.clone()).unwrap_or_default();
         let scan_agents = scan.map(|s| s.agents.clone()).unwrap_or_default();
         let detected = resolved_path.is_some();
         if detected {
@@ -1420,9 +1835,8 @@ pub fn detect_environment(
         let mut all_m = Vec::new();
         if detected {
             all_m.extend(live_models.clone());
+            all_m.extend(toml_models);
         }
-        all_m.extend(toml_models);
-        all_m.extend(scan_models);
         let mut obj = json!({
             "detected": detected,
             "ready": detected,
@@ -1488,11 +1902,19 @@ pub fn detect_environment(
                 }
             }
         }
-        let agy_models = dedupe_strings(agy_models);
+        let mut agy_models = dedupe_strings(agy_models);
+        let mut agy_acp_default: Option<String> = None;
+        if agy_models.is_empty() {
+            if let Some(bp) = resolved_path.as_deref() {
+                let acp = probe_acp_models(bp, &["acp"], Some(project_dir));
+                agy_models = acp.models;
+                agy_acp_default = acp.default_model;
+                agy_efforts.extend(acp.efforts);
+            }
+        }
         let agy_efforts = dedupe_strings(agy_efforts);
         let agy_agents = dedupe_strings(agy_agents);
         let scan = scanned_all.runtimes.get("antigravity");
-        let scan_models = scan.map(|s| s.models.clone()).unwrap_or_default();
         let scan_agents = scan.map(|s| s.agents.clone()).unwrap_or_default();
         let skills = scan_skill_dirs(&[
             project_dir.join(".agents/skills"),
@@ -1532,9 +1954,9 @@ pub fn detect_environment(
             detected_runtimes.push("antigravity".to_string());
         }
         let all_models = if detected {
-            dedupe_strings(configured_models.into_iter().chain(agy_models.clone()).chain(scan_models).collect::<Vec<_>>())
+            dedupe_strings(configured_models.into_iter().chain(agy_models.clone()).collect::<Vec<_>>())
         } else {
-            dedupe_strings(scan_models)
+            Vec::new()
         };
         let all_agents = if detected {
             dedupe_strings(agy_agents.into_iter().chain(scan_agents).collect::<Vec<_>>())
@@ -1547,7 +1969,7 @@ pub fn detect_environment(
             "binary": bin,
             "resolvedPath": resolved_path,
             "version": version,
-            "defaultModel": if detected { default_model.or_else(|| agy_models.first().cloned()) } else { None },
+            "defaultModel": if detected { default_model.or(agy_acp_default).or_else(|| agy_models.first().cloned()) } else { None },
             "models": all_models,
             "agents": all_agents,
             "skills": if detected { skills } else { Vec::new() },
@@ -1568,12 +1990,18 @@ pub fn detect_environment(
         let version = probe_version(resolved_path.as_deref());
         let mut oc_models = Vec::new();
         if let Some(bp) = resolved_path.as_deref() {
-            if let Some((0, out)) = run_sync_with_timeout(bp, &["models"], None, 5000) {
-                for raw in strip_ansi(&out).lines() {
-                    let t = raw.trim();
-                    if !t.is_empty() && !t.chars().any(char::is_whitespace) && t.contains('/') {
-                        oc_models.push(t.to_string());
+            if let Some((_code, out, err)) = run_sync_with_timeout_combined(bp, &["models"], None, 8000) {
+                let collect_oc = |text: &str, dest: &mut Vec<String>| {
+                    for raw in strip_ansi(text).lines() {
+                        let t = raw.trim();
+                        if !t.is_empty() && !t.chars().any(char::is_whitespace) && t.contains('/') {
+                            dest.push(t.to_string());
+                        }
                     }
+                };
+                collect_oc(&out, &mut oc_models);
+                if oc_models.is_empty() && !err.trim().is_empty() {
+                    collect_oc(&err, &mut oc_models);
                 }
             }
         }
@@ -1608,7 +2036,6 @@ pub fn detect_environment(
             }
         }
         let scan = scanned_all.runtimes.get("opencode");
-        let scan_models = scan.map(|s| s.models.clone()).unwrap_or_default();
         let scan_agents = scan.map(|s| s.agents.clone()).unwrap_or_default();
         let detected = resolved_path.is_some();
         if detected {
@@ -1618,12 +2045,11 @@ pub fn detect_environment(
             dedupe_strings(
                 oc_models
                     .into_iter()
-                    .chain(scan_models)
                     .chain(ollama_prefixed.clone())
                     .collect::<Vec<_>>(),
             )
         } else {
-            dedupe_strings(scan_models)
+            Vec::new()
         };
         runtimes.insert(
             "opencode".to_string(),
@@ -1647,50 +2073,58 @@ pub fn detect_environment(
         let resolved_path = bin_info.as_ref().map(|x| x.1.clone());
         let version = probe_version(resolved_path.as_deref());
         let scan = scanned_all.runtimes.get("hermes");
-        let scan_models = scan.map(|s| s.models.clone()).unwrap_or_default();
         let scan_agents = scan.map(|s| s.agents.clone()).unwrap_or_default();
         let skills = scan_skill_dirs(&[
             project_dir.join(".hermes/skills"),
             home.join(".hermes/skills"),
         ]);
-        let hermes_default_model = std::fs::read_to_string(home.join(".hermes/config.yaml"))
-            .ok()
-            .and_then(|txt| {
-                Regex::new(r#"(?m)^\s*model\s*:\s*["']?([^\s"'#]+)["']?"#)
-                    .unwrap()
-                    .captures(&txt)
-                    .map(|c| c.get(1).unwrap().as_str().trim().to_string())
-            });
+        let hermes_acp = resolved_path
+            .as_deref()
+            .map(|bp| probe_acp_models(bp, &["acp"], Some(project_dir)))
+            .unwrap_or_default();
+        let hermes_default_model = hermes_acp.default_model.or_else(|| {
+            std::fs::read_to_string(home.join(".hermes/config.yaml"))
+                .ok()
+                .and_then(|txt| {
+                    Regex::new(r#"(?m)^\s*model\s*:\s*["']?([^\s"'#]+)["']?"#)
+                        .unwrap()
+                        .captures(&txt)
+                        .map(|c| c.get(1).unwrap().as_str().trim().to_string())
+                })
+        });
         let detected = resolved_path.is_some();
         if detected {
             detected_runtimes.push("hermes".to_string());
         }
         let models = if detected {
             dedupe_strings(
-                hermes_default_model
-                    .clone()
+                hermes_acp
+                    .models
                     .into_iter()
-                    .chain(scan_models)
+                    .chain(hermes_default_model.clone())
                     .chain(ollama_prefixed.clone())
                     .collect::<Vec<_>>(),
             )
         } else {
-            dedupe_strings(scan_models)
+            Vec::new()
         };
-        runtimes.insert(
-            "hermes".to_string(),
-            json!({
-                "detected": detected,
-                "ready": detected,
-                "binary": bin,
-                "resolvedPath": resolved_path,
-                "version": version,
-                "defaultModel": if detected { hermes_default_model } else { None },
-                "models": models,
-                "agents": scan_agents,
-                "skills": if detected { skills } else { Vec::new() },
-            }),
-        );
+        let mut obj = json!({
+            "detected": detected,
+            "ready": detected,
+            "binary": bin,
+            "resolvedPath": resolved_path,
+            "version": version,
+            "defaultModel": if detected { hermes_default_model } else { None },
+            "models": models,
+            "agents": scan_agents,
+            "skills": if detected { skills } else { Vec::new() },
+        });
+        if !hermes_acp.efforts.is_empty() {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("efforts".to_string(), json!(hermes_acp.efforts));
+        }
+        runtimes.insert("hermes".to_string(), obj);
     }
 
     // 6. Kiro
@@ -1702,14 +2136,11 @@ pub fn detect_environment(
         let version = probe_version(resolved_path.as_deref());
         let kiro_live = kiro_cli_bin
             .as_ref()
+            .or(bin_info.as_ref())
             .map(|x| probe_kiro_live(&x.1))
-            .unwrap_or(KiroModelsOutput {
-                models: Vec::new(),
-                default_model: None,
-            });
+            .unwrap_or_default();
         let scan = scanned_all.runtimes.get("kiro");
         let kiro_agents = scan.map(|s| s.agents.clone()).unwrap_or_default();
-        let kiro_scan_models = scan.map(|s| s.models.clone()).unwrap_or_default();
         let kiro_cfg_model = read_json(home.join(".kiro/settings/cli.json"))
             .and_then(|c| c.get("model").and_then(|v| v.as_str()).map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty());
@@ -1718,7 +2149,6 @@ pub fn detect_environment(
                 .models
                 .into_iter()
                 .chain(kiro_cfg_model.clone())
-                .chain(kiro_scan_models)
                 .collect::<Vec<_>>(),
         );
         let has_kiro_dir = home.join(".kiro").exists()
@@ -1728,19 +2158,22 @@ pub fn detect_environment(
         if detected {
             detected_runtimes.push("kiro".to_string());
         }
-        runtimes.insert(
-            "kiro".to_string(),
-            json!({
-                "detected": detected,
-                "ready": resolved_path.is_some(),
-                "binary": bin,
-                "resolvedPath": resolved_path,
-                "version": version,
-                "defaultModel": kiro_cfg_model.or(kiro_live.default_model).or_else(|| kiro_models.first().cloned()),
-                "models": kiro_models,
-                "agents": dedupe_strings(kiro_agents),
-            }),
-        );
+        let mut obj = json!({
+            "detected": detected,
+            "ready": resolved_path.is_some(),
+            "binary": bin,
+            "resolvedPath": resolved_path,
+            "version": version,
+            "defaultModel": kiro_cfg_model.or(kiro_live.default_model).or_else(|| kiro_models.first().cloned()),
+            "models": kiro_models,
+            "agents": dedupe_strings(kiro_agents),
+        });
+        if !kiro_live.efforts.is_empty() {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("efforts".to_string(), json!(kiro_live.efforts));
+        }
+        runtimes.insert("kiro".to_string(), obj);
     }
 
     // 7. Openbot & Grokbot
@@ -1750,25 +2183,69 @@ pub fn detect_environment(
         let resolved_path = bin_info.as_ref().map(|x| x.1.clone());
         let version = probe_version(resolved_path.as_deref());
         let scan = scanned_all.runtimes.get(rt_id);
-        let scan_models = dedupe_strings(scan.map(|s| s.models.clone()).unwrap_or_default());
         let scan_agents = dedupe_strings(scan.map(|s| s.agents.clone()).unwrap_or_default());
         let detected = resolved_path.is_some();
         if detected {
             detected_runtimes.push(rt_id.to_string());
         }
-        runtimes.insert(
-            rt_id.to_string(),
-            json!({
-                "detected": detected,
-                "ready": detected,
-                "binary": bin,
-                "resolvedPath": resolved_path,
-                "version": version,
-                "defaultModel": scan_models.first().cloned(),
-                "models": scan_models,
-                "agents": scan_agents,
-            }),
-        );
+        let probed = resolved_path
+            .as_deref()
+            .map(|bp| probe_generic_cli_models(bp, Some(project_dir)))
+            .unwrap_or_default();
+        let mut cfg_models = Vec::new();
+        let mut cfg_default: Option<String> = None;
+        if let Some(cfg) = read_json(home.join(format!(".{rt_id}/config.json"))) {
+            if let Some(m) = cfg
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                cfg_default = Some(m.to_string());
+                cfg_models.push(m.to_string());
+            }
+            if let Some(arr) = cfg.get("models").and_then(|v| v.as_array()) {
+                for x in arr {
+                    if let Some(s) = x.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        cfg_models.push(s.to_string());
+                    }
+                }
+            }
+        }
+        let bot_models = if detected {
+            dedupe_strings(
+                probed
+                    .models
+                    .into_iter()
+                    .chain(cfg_models)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            Vec::new()
+        };
+        let bot_default = if detected {
+            cfg_default
+                .or(probed.default_model)
+                .or_else(|| bot_models.first().cloned())
+        } else {
+            None
+        };
+        let mut obj = json!({
+            "detected": detected,
+            "ready": detected,
+            "binary": bin,
+            "resolvedPath": resolved_path,
+            "version": version,
+            "defaultModel": bot_default,
+            "models": bot_models,
+            "agents": scan_agents,
+        });
+        if !probed.efforts.is_empty() {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("efforts".to_string(), json!(probed.efforts));
+        }
+        runtimes.insert(rt_id.to_string(), obj);
     }
 
     // 8. Portable

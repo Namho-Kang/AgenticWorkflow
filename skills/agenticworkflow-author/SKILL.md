@@ -1,11 +1,11 @@
 ---
 name: agenticworkflow-author
-description: Author, design, edit, and validate AgenticWorkflow YAML files (steps, dynamic variables, parallel tracks, for_each fan-out, verification gates, bounded retry loops, and sub-workflows). Use whenever the user asks to create, write, design, convert, modify, or fix an AgenticWorkflow YAML file.
+description: Author, design, edit, and validate AgenticWorkflow YAML files (steps, dynamic variables & folder/file variableSources, parallel tracks, for_each fan-out, verification gates, bounded retry loops, per-step providers, and sub-workflows). Use whenever the user asks to create, write, design, convert, modify, or fix an AgenticWorkflow YAML file.
 ---
 
 # AgenticWorkflow Authoring Skill
 
-Write clean, valid **AgenticWorkflow** (`kind: AgenticWorkflow`) YAML files that pass strict schema/graph validation and open cleanly in AgenticWorkflow Studio. Use the current `specVersion` from `spec/workflow.schema.json`.
+Write clean, valid **AgenticWorkflow** (`kind: AgenticWorkflow`) YAML files that pass strict schema/graph validation and open cleanly in AgenticWorkflow Studio, Herdr, and Paseo. Use the current `specVersion` from `spec/workflow.schema.json`.
 
 ## 1. Required top-level skeleton
 
@@ -19,12 +19,19 @@ metadata:
   description: Short summary of what this workflow does.
 orchestration: orchestrator # or: dashboard
 workspace:
-  dir: "" # Optional default directory for step inputs/outputs
+  dir: "" # Optional default directory for step inputs/outputs (may include {var}, e.g. features/{feature})
   variables:
-    - ticket_id # Dynamic {ticket_id} placeholders used in filenames
+    - feature    # Dynamic {feature} placeholder used in filenames or dir/path
+    - ticket_id  # Dynamic {ticket_id} placeholder
     - env
+  variableSources:
+    feature:
+      dir: ./features       # Dynamically scans folder/file names into selectable variable options
+      type: dirs            # dirs | files | entries (default: dirs)
+      # pattern: "*"        # Optional glob filter (e.g. "*.md")
+      # stripExtension: false
   variableOptions:
-    env: [dev, staging, prod] # Optional selectable candidate value list per variable
+    env: [dev, staging, prod] # Optional static candidate value list per variable
   assignees:
     - Alice # Optional team roster selectable as step.assignee
 steps:
@@ -35,12 +42,15 @@ steps:
       type: manual
     inputs:
       - name: input_{ticket_id}.md
+        dir: features/{feature} # Optional per-artifact folder override (supports {var})
         required: true
     executor:
       provider: claude-code # Optional per-step host/provider override (omit to use active default)
       agent: orchestrator   # or a specific agent name
       model: orchestrator   # or a concrete model name
       effort: medium        # none | minimal | low | medium | high | xhigh | max | orchestrator
+      # budget:
+      #   timeoutSec: 0     # Omit or 0 for unlimited (default). Set > 0 only when an explicit timeout is needed.
     verification:
       - id: step_one_approval
         type: human
@@ -52,6 +62,7 @@ steps:
             outcome: fail
     outputs:
       - name: output_{ticket_id}.md
+        dir: features/{feature} # Resolves to features/{feature}/output_{ticket_id}.md on disk
     transitions:
       on_pass:
         goto: END
@@ -59,31 +70,51 @@ steps:
       1. Objective
          - Explain clearly what the agent must do in this step.
       2. Inputs to Read
-         - Read `input_{ticket_id}.md`.
+         - Read `input_{ticket_id}.md` in `features/{feature}`.
       3. Required Outputs
-         - Produce `output_{ticket_id}.md`.
+         - Produce `output_{ticket_id}.md` in `features/{feature}`.
 ```
 
 ## 2. Core authoring rules
 
-1. **Step IDs, Names & Assignees**:
+1. **Step IDs, Names, Variables & Assignees**:
    - `id`: unique identifier matching `^[a-zA-Z0-9][a-zA-Z0-9_-]*$` (lowercase snake_case recommended, e.g. `Design Proposal` -> `design_proposal`). Cannot be `END`, `ABORT`, or `HUMAN_ESCALATION`.
    - Do not include step numbers in `name` (use `Implement`, not `1. Implement`).
-   - To assign human/team owners per step, define the team roster in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
-   - To provide selectable candidate lists for variables in Run UIs, add `workspace.variableOptions: { env: [dev, staging, prod] }`. Shared project lists can also be auto-loaded from `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/assignees.txt|json`, or `.agenticWorkflows/variables.txt|json`.
-2. **Orchestration mode & per-step provider (`orchestration`, `executor.provider`)**:
+   - **Dynamic directory/file variable scanning (`workspace.variableSources`)**: When a variable should match existing project subfolders or files (e.g. feature folders under `./features`), declare the variable in `workspace.variables` and configure `workspace.variableSources.<var>: { dir: "./features", type: "dirs" }` (`type`: `dirs` | `files` | `entries`, optional `pattern` and `stripExtension`).
+   - **Static variable choices (`workspace.variableOptions`)**: Add `workspace.variableOptions: { env: [dev, staging, prod] }` for fixed dropdown options. Shared project lists can also be auto-loaded from `agenticworkflow.config.json`, `.agenticWorkflows/config.json`, `.agenticWorkflows/assignees.txt|json`, or `.agenticWorkflows/variables.txt|json`.
+   - **Assignees**: Define team owners in `workspace.assignees: [Alice, Bob]` and set `assignee: Alice` on individual steps.
+2. **Orchestration mode, per-step provider & timeout policy (`orchestration`, `executor`)**:
    - `orchestrator` (default): Allows `agent: orchestrator`, `model: orchestrator`, `effort: orchestrator`, and `type: judge` (AI Review) gates.
    - `dashboard`: Every step MUST specify a concrete `agent`, `model`, and `effort` (no `orchestrator` values), and `type: judge` gates are disallowed.
-   - `executor.provider` (optional): Override the AI runtime/provider for an individual step (e.g., `claude-code`, `codex`, `kiro`, `antigravity`) so implementation and review steps can run on different hosts/providers in the same workflow. Omit to inherit the runner's active default provider. Also supports optional `on_fail.escalate.provider` on retry.
-3. **Inputs & Outputs (`inputs`, `outputs`)**:
-   - Every file `name` MUST include a file extension (e.g. `.md`, `.json`, `.pptx`). Do not use deprecated `type: file/markdown` or `text/markdown`.
-   - Pass outputs from a previous step via `from: steps.<prev_step_id>.outputs.<filename>`.
+   - `executor.provider` (optional): Override the AI runtime/provider for an individual step (e.g., `claude-code`, `codex`, `kiro`, `antigravity`, `opencode`, `hermes`) so implementation and review steps can run on different hosts/providers in the same workflow. Omit to inherit the runner's active default provider. Also supports optional `on_fail.escalate.provider` on retry.
+   - `executor.budget.timeoutSec` (optional): Execution time is **unlimited by default** when `budget.timeoutSec` is omitted or `0`. Never hardcode an arbitrary 5-minute (`300`) timeout unless the user explicitly wants a step timeout.
+3. **Inputs & Outputs — including `{var}` in filenames and folder paths (`inputs`, `outputs`)**:
+   - Every artifact `name` MUST be a **filename with a file extension** (e.g. `design.md`, `FS_-_{pcpb_id}.pptx`, `report_{env}.json`) and **MUST NOT contain `/` path separators** (because downstream steps reference it as `from: steps.<prev_step_id>.outputs.<name>`). Do not use deprecated `type: file/markdown` or `text/markdown`.
+   - **Three valid ways to include `{var}` in `outputs` (and `inputs`)**:
+     1. **In the filename (`name`)**:
+        ```yaml
+        outputs:
+          - name: Design_Proposal_{feature}.md
+        ```
+     2. **In the directory (`dir` on the artifact, or `workspace.dir` for the whole workflow)**:
+        ```yaml
+        outputs:
+          - name: design.md
+            dir: features/{feature} # Saves to features/{feature}/design.md
+        ```
+     3. **In an explicit file path (`path`)**:
+        ```yaml
+        outputs:
+          - name: design.md
+            path: docs/{feature}/design.md
+        ```
+   - Every `{var}` placeholder used in `workspace.dir` or in any input/output `name`, `dir`, or `path` MUST be declared in `workspace.variables`.
+   - Pass outputs from a previous step via `from: steps.<prev_step_id>.outputs.<name>` (using the upstream output's `name`, e.g. `steps.design_step.outputs.design.md`).
    - To modify an existing input file in place, add `mode: update` on the output entry with the exact same `name`.
-   - Code-only steps that produce git commits instead of named files may use `outputs: []`.
+   - **Strict live output existence**: In `live` runs, the runtime verifies that **every** file declared in `step.outputs` actually exists on disk when the step ends; if any declared output file is missing on disk, the step **fails** (never passes). Therefore, only declare files in `outputs` that the step's `instructions` explicitly require writing to disk, and use `outputs: []` for code-only steps that produce git commits instead of named artifact files.
    - Retry-only input slots (filled only by `on_fail.inject`) MUST have `required: false` and NO `from` or `source`.
-   - Every `{var}` placeholder used in filenames must be declared in `workspace.variables`.
 4. **Instructions (`instructions`)**:
-   - Every non-sub-workflow step MUST have non-empty `instructions` (use YAML block scalar `|-`).
+   - Every non-sub-workflow step MUST have non-empty `instructions` (use YAML block scalar `|-`) that clearly state the exact output filenames/paths (including `{var}` placeholders when used) the agent must write to disk before finishing.
    - If a step uses `uses: ./path/to/sub-workflow.yaml` (reusable sub-workflow), omit `executor` and `instructions`, and pass parameters via `with: {}`.
 5. **Parallel tracks & Joins**:
    - Fork concurrently with `transitions.on_pass.parallel: [step_a, step_b]`.
@@ -125,7 +156,7 @@ Before finishing, verify all of the following (and run `awf validate <file> --st
 
 - [ ] `specVersion` (matching `spec/workflow.schema.json`) and `kind: AgenticWorkflow` are set.
 - [ ] Every step has a unique `id`, non-empty `instructions` (unless `uses`), and valid `transitions.on_pass` (`goto`, `parallel`, or conditional list).
-- [ ] Every `from: steps.<id>.outputs.<name>` references an existing step and output name.
+- [ ] Every `from: steps.<id>.outputs.<name>` references an existing step and output `name`.
 - [ ] Every non-terminal `on_fail` loop has `bounds.max >= 1` and `onExhausted.goto`.
-- [ ] Every file `name` has an extension, and every `{var}` is listed in `workspace.variables`.
+- [ ] Every artifact `name` is a filename with an extension (no `/`), folder paths use `dir` / `path` / `workspace.dir`, and every `{var}` used in `workspace.dir` or artifact `name`/`dir`/`path` is listed in `workspace.variables`.
 - [ ] In `dashboard` mode, no step uses `orchestrator` for `agent`/`model`/`effort` and no `type: judge` gate exists.

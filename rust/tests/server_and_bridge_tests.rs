@@ -534,3 +534,312 @@ fn detached_run_human_decision_completes_cleanly() {
     assert!(completed, "detached run did not complete after decision");
     let _ = std::io::stdout().flush();
 }
+
+// ---------------------------------------------------------------------------
+// 4. Regression Tests: Stop Settles Running Steps, Missing Outputs Fail,
+//    External Agent Stop Aborts Without Auto-Retry, and Process-Group Kill
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bridge_stop_settles_running_steps_and_missing_outputs_fail_in_live_mode() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let mut client = BridgeClient::spawn().await;
+
+    let ready = client.next_msg(5).await.expect("webhook.ready");
+    assert_eq!(ready["method"], "webhook.ready");
+
+    let providers_cat = json!([{
+        "id": "claude-code",
+        "name": "Claude",
+        "available": true,
+        "models": ["sonnet"],
+        "efforts": ["medium"]
+    }]);
+
+    // Part A: Agent exits ok:true WITHOUT producing declared output -> MUST fail, never pass!
+    let missing_out_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "missing-output-test", "name": "Missing Output Test" },
+        "steps": [{
+            "id": "s1",
+            "name": "Generate Analysis",
+            "trigger": { "type": "manual" },
+            "executor": { "effort": "medium" },
+            "outputs": [{ "name": "FS_Analysis_001.md" }],
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let r_a = client
+        .call(
+            "run.start",
+            json!({
+                "workspaceKey": "ws_out",
+                "workspaceCwd": root.to_string_lossy(),
+                "doc": missing_out_doc,
+                "mode": "live",
+                "providersCatalog": providers_cat,
+            }),
+        )
+        .await;
+    assert!(r_a["result"]["runId"].is_string());
+
+    let mut final_a: Option<Value> = None;
+    let deadline_a = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline_a {
+        let Some(msg) = client.next_msg(5).await else { break; };
+        if msg.get("method").and_then(|v| v.as_str()) == Some("executor.run_agent") {
+            let rpc_id = msg["id"].clone();
+            // Do NOT write FS_Analysis_001.md on disk!
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "ok": true, "outputText": "I stopped early without writing file", "agentId": "ag_miss" }
+                }))
+                .await;
+        } else if msg.get("method").and_then(|v| v.as_str()) == Some("run.snapshot") {
+            let snap = msg["params"]["snapshot"].clone();
+            if snap["status"] == "failed" || snap["status"] == "completed" {
+                final_a = Some(snap);
+                break;
+            }
+        }
+    }
+    let snap_a = final_a.expect("expected terminal snapshot for missing output run");
+    assert_eq!(snap_a["status"], "failed", "missing output must fail workflow: {snap_a}");
+    assert_eq!(snap_a["stepStatus"]["s1"], "failed", "missing output step must be failed, never passed");
+    let has_missing_log = snap_a["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["msg"].as_str().unwrap_or("").contains("Required output file(s) missing on disk"));
+    assert!(has_missing_log, "expected missing output error in logs: {}", snap_a["logs"]);
+
+    // Part B: Binary output file (.pptx with non-UTF8 bytes) created on disk -> MUST pass!
+    let bin_out_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "binary-output-test", "name": "Binary Output Test" },
+        "steps": [{
+            "id": "s1",
+            "name": "Generate Deck",
+            "trigger": { "type": "manual" },
+            "executor": { "effort": "medium" },
+            "outputs": [{ "name": "FS_Deck_001.pptx" }],
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let _ = client
+        .call(
+            "run.start",
+            json!({
+                "workspaceKey": "ws_bin",
+                "workspaceCwd": root.to_string_lossy(),
+                "doc": bin_out_doc,
+                "mode": "live",
+                "providersCatalog": providers_cat,
+            }),
+        )
+        .await;
+    let mut final_b: Option<Value> = None;
+    let deadline_b = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline_b {
+        let Some(msg) = client.next_msg(5).await else { break; };
+        if msg.get("method").and_then(|v| v.as_str()) == Some("executor.run_agent") {
+            std::fs::write(root.join("FS_Deck_001.pptx"), &[0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x80]).unwrap();
+            let rpc_id = msg["id"].clone();
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "ok": true, "outputText": "wrote pptx", "agentId": "ag_bin" }
+                }))
+                .await;
+        } else if msg.get("method").and_then(|v| v.as_str()) == Some("run.snapshot") {
+            let snap = msg["params"]["snapshot"].clone();
+            if snap["status"] == "completed" || snap["status"] == "failed" {
+                final_b = Some(snap);
+                break;
+            }
+        }
+    }
+    let snap_b = final_b.expect("expected terminal snapshot for binary output run");
+    assert_eq!(snap_b["status"], "completed", "binary output on disk should pass: {snap_b}");
+    assert_eq!(snap_b["stepStatus"]["s1"], "passed");
+
+    // Part C: User clicks Stop (`run.stop`, even with different workspaceKey matched via runId)
+    // -> cancels active call AND settles stepStatus["s1"] from "running" to "idle"!
+    let stop_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "stop-test", "name": "Stop Test" },
+        "steps": [{
+            "id": "s1",
+            "name": "Long Step",
+            "trigger": { "type": "manual" },
+            "executor": { "effort": "medium" },
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let r_c = client
+        .call(
+            "run.start",
+            json!({
+                "workspaceKey": "ws_real_path",
+                "workspaceCwd": root.to_string_lossy(),
+                "doc": stop_doc,
+                "mode": "live",
+                "providersCatalog": providers_cat,
+            }),
+        )
+        .await;
+    let stop_run_id = r_c["result"]["runId"].as_str().unwrap().to_string();
+
+    let mut pending_agent_rpc_id: Option<Value> = None;
+    let deadline_c = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline_c {
+        let Some(msg) = client.next_msg(5).await else { break; };
+        if msg.get("method").and_then(|v| v.as_str()) == Some("executor.run_agent") {
+            pending_agent_rpc_id = Some(msg["id"].clone());
+            break;
+        }
+    }
+    let agent_rpc_id = pending_agent_rpc_id.expect("expected executor.run_agent before stop");
+
+    // Send run.stop with a DIFFERENT workspaceKey ("default") + runId to test runId fallback too!
+    let stop_id = client.next_id;
+    client.next_id += 1;
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": stop_id,
+            "method": "run.stop",
+            "params": { "workspaceKey": "default", "runId": stop_run_id }
+        }))
+        .await;
+
+    let mut saw_cancel_call = false;
+    let mut stop_reply: Option<Value> = None;
+    while Instant::now() < deadline_c && (!saw_cancel_call || stop_reply.is_none()) {
+        let Some(msg) = client.next_msg(5).await else { break; };
+        if msg.get("method").and_then(|v| v.as_str()) == Some("executor.cancel_call") {
+            saw_cancel_call = true;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": agent_rpc_id,
+                    "result": { "ok": false, "error": "Run aborted" }
+                }))
+                .await;
+        } else if msg.get("id").and_then(|v| v.as_i64()) == Some(stop_id) {
+            stop_reply = Some(msg);
+        }
+    }
+    assert!(saw_cancel_call, "run.stop must emit executor.cancel_call");
+    let sr = stop_reply.expect("expected run.stop response");
+    assert_eq!(sr["result"]["ok"], true);
+    assert_eq!(sr["result"]["snapshot"]["status"], "aborted");
+    assert_eq!(
+        sr["result"]["snapshot"]["stepStatus"]["s1"], "idle",
+        "stopped step must settle out of running immediately"
+    );
+
+    // Part D: Agent stopped directly in Paseo UI (`canceledByUser: true`) on a step with retry loop
+    // -> must abort immediately without auto-retrying!
+    let retry_doc = json!({
+        "specVersion": spec_meta().spec_version,
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "ext-cancel-test", "name": "Ext Cancel Test" },
+        "steps": [{
+            "id": "s1",
+            "name": "Retryable Step",
+            "trigger": { "type": "manual" },
+            "executor": { "effort": "medium" },
+            "transitions": {
+                "on_pass": { "goto": "END" },
+                "on_fail": { "goto": "s1", "bounds": { "max": 3 } }
+            }
+        }]
+    });
+    let _ = client
+        .call(
+            "run.start",
+            json!({
+                "workspaceKey": "ws_ext_cancel",
+                "workspaceCwd": root.to_string_lossy(),
+                "doc": retry_doc,
+                "mode": "live",
+                "providersCatalog": providers_cat,
+            }),
+        )
+        .await;
+    let mut agent_calls = 0usize;
+    let mut final_d: Option<Value> = None;
+    let deadline_d = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline_d {
+        let Some(msg) = client.next_msg(5).await else { break; };
+        if msg.get("method").and_then(|v| v.as_str()) == Some("executor.run_agent") {
+            agent_calls += 1;
+            let rpc_id = msg["id"].clone();
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "ok": false,
+                        "canceledByUser": true,
+                        "error": "Agent session stopped (user_canceled)",
+                        "agentId": "ag_stopped"
+                    }
+                }))
+                .await;
+        } else if msg.get("method").and_then(|v| v.as_str()) == Some("run.snapshot") {
+            let snap = msg["params"]["snapshot"].clone();
+            if snap["workspaceKey"] == "ws_ext_cancel"
+                || msg["params"]["workspaceKey"] == "ws_ext_cancel"
+            {
+                if snap["status"] == "aborted" || snap["status"] == "failed" || snap["status"] == "completed" {
+                    final_d = Some(snap);
+                    break;
+                }
+            }
+        }
+    }
+    let snap_d = final_d.expect("expected aborted snapshot on external agent cancel");
+    assert_eq!(agent_calls, 1, "must NOT auto-retry when user stopped the agent");
+    assert_eq!(snap_d["status"], "aborted");
+    assert_eq!(snap_d["stepStatus"]["s1"], "idle", "no step may remain running after abort");
+
+    let BridgeClient { mut child, stdin, .. } = client;
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn streaming_command_abort_kills_process_group_without_hanging_on_grandchild_pipes() {
+    use awf::engine::executors::run_streaming_command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&abort_flag);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        flag_clone.store(true, Ordering::SeqCst);
+    });
+
+    let started = Instant::now();
+    let args = vec!["-c".to_string(), "(sleep 30) & sleep 30".to_string()];
+    let out = run_streaming_command("/bin/sh", &args, "", None, Some(abort_flag), |_, _| {}).await;
+    let elapsed = started.elapsed();
+
+    assert!(out.aborted, "expected command to report aborted=true");
+    assert!(!out.ok, "aborted command must not be ok");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "abort with grandchild holding stdout took too long: {elapsed:?}"
+    );
+}

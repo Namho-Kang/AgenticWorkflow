@@ -799,6 +799,7 @@ pub fn generate_install_plan(
         String::new(),
         "### Execution Rules".to_string(),
         "- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.".to_string(),
+        "- Substitute `{var}` placeholders across `workspace.dir` and every input/output `name`, `dir`, and `path`, and verify every declared `outputs` file exists on disk before marking a step passed (missing output files MUST fail the step).".to_string(),
         "- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.".to_string(),
         "- On `on_fail`, inject failure artifacts into the target step's `required: false` slots and never exceed `bounds.max`.".to_string(),
         "- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).".to_string(),
@@ -924,19 +925,38 @@ pub fn generate_install_plan(
             .map(|a| dedupe_strings(a.iter().filter_map(|x| x.as_str().map(String::from))))
             .unwrap_or_default();
         let var_opts = doc.pointer("/workspace/variableOptions").and_then(|v| v.as_object());
+        let var_srcs = doc
+            .pointer("/workspace/variableSources")
+            .or_else(|| doc.pointer("/workspace/variable_sources"))
+            .and_then(|v| v.as_object());
 
         let format_var_summary = || -> String {
             vars.iter()
                 .map(|v| {
-                    let opts = var_opts
-                        .and_then(|m| m.get(v))
-                        .and_then(|o| o.as_array())
-                        .map(|a| {
-                            let s: Vec<&str> = a.iter().filter_map(|x| x.as_str()).collect();
-                            if s.is_empty() { String::new() } else { format!(" (options: {})", s.join(", ")) }
-                        })
-                        .unwrap_or_default();
-                    format!("`{{{v}}}`{opts}")
+                    let mut notes: Vec<String> = Vec::new();
+                    if let Some(src_obj) = var_srcs.and_then(|m| m.get(v)).and_then(|o| o.as_object()) {
+                        let sdir = src_obj.get("dir").and_then(|d| d.as_str()).unwrap_or("").trim();
+                        if !sdir.is_empty() {
+                            let stype = src_obj
+                                .get("type")
+                                .and_then(|t| t.as_str())
+                                .filter(|t| matches!(*t, "dirs" | "files" | "entries"))
+                                .unwrap_or("dirs");
+                            notes.push(format!("scan {stype} in {sdir}"));
+                        }
+                    }
+                    if let Some(arr) = var_opts.and_then(|m| m.get(v)).and_then(|o| o.as_array()) {
+                        let s: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+                        if !s.is_empty() {
+                            notes.push(format!("options: {}", s.join(", ")));
+                        }
+                    }
+                    let suffix = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", notes.join("; "))
+                    };
+                    format!("`{{{v}}}`{suffix}")
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -1004,7 +1024,7 @@ pub fn generate_install_plan(
             }
             sl.extend([
                 "5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.".to_string(),
-                "6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).".to_string(),
+                "6. Execute this step, write every declared `outputs` file to its resolved path on disk (substituting `{var}` in `name` / `dir` / `path` / `workspace.dir`; missing output files MUST fail the step), and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).".to_string(),
                 "7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.".to_string(),
                 String::new(),
                 "---".to_string(),
@@ -1134,14 +1154,31 @@ pub fn install_skills(
         "all" => supported.iter().map(|s| (*s).to_string()).collect(),
         "auto" => {
             let mut det = Vec::new();
-            if home.join(".claude").exists() { det.push("claude-code".to_string()); }
-            if home.join(".gemini/antigravity-cli").exists() || home.join(".gemini/config").exists() {
+            if home.join(".claude").exists() || crate::engine::edges::find_cli_on_path(&["claude"]).is_some() {
+                det.push("claude-code".to_string());
+            }
+            if home.join(".gemini/antigravity-cli").exists()
+                || home.join(".gemini/config").exists()
+                || crate::engine::edges::find_cli_on_path(&["agy"]).is_some()
+            {
                 det.push("antigravity".to_string());
             }
-            if home.join(".kiro").exists() { det.push("kiro".to_string()); }
-            if home.join(".codex").exists() { det.push("codex".to_string()); }
-            if home.join(".config/opencode").exists() { det.push("opencode".to_string()); }
-            if home.join(".hermes").exists() { det.push("hermes".to_string()); }
+            if home.join(".kiro").exists()
+                || crate::engine::edges::find_cli_on_path(&["kiro-cli", "kiro"]).is_some()
+            {
+                det.push("kiro".to_string());
+            }
+            if home.join(".codex").exists() || crate::engine::edges::find_cli_on_path(&["codex"]).is_some() {
+                det.push("codex".to_string());
+            }
+            if home.join(".config/opencode").exists()
+                || crate::engine::edges::find_cli_on_path(&["opencode"]).is_some()
+            {
+                det.push("opencode".to_string());
+            }
+            if home.join(".hermes").exists() || crate::engine::edges::find_cli_on_path(&["hermes"]).is_some() {
+                det.push("hermes".to_string());
+            }
             det
         }
         csv => {

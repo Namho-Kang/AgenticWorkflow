@@ -1315,6 +1315,37 @@
 
         <div id="kanban-board-container" class="hidden flex-1 min-h-0 overflow-x-auto overflow-y-hidden p-4 sm:p-5 canvas-blueprint relative"></div>
 
+        <!-- Collapsible Step Files (Inputs & Outputs) Drawer -->
+        <div id="step-files-drawer" class="hidden border-t flex flex-col shrink-0 z-20" style="background-color: var(--surface); border-color: var(--line); max-height: 300px;">
+          <div class="px-3.5 py-2 border-b flex items-center justify-between gap-2 text-[11.5px] shrink-0" style="border-color: var(--line);">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-semibold truncate" id="step-files-title" style="color: var(--ink);">Step Files</span>
+              <span id="step-files-counts" class="font-mono text-[10.5px] px-1.5 py-0.5 rounded shrink-0" style="background-color: var(--panel-subtle); color: var(--muted);">In 0 · Out 0</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button id="btn-refresh-step-files" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]">Refresh</button>
+              <button id="btn-close-step-files" type="button" class="st-btn st-btn--subtle px-2 py-0.5 text-[11px]" aria-label="Close step files">✕</button>
+            </div>
+          </div>
+          <div class="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+            <div id="step-files-list" class="overflow-y-auto px-3.5 py-2.5 space-y-2.5 flex-1 min-h-[120px]" style="background-color: var(--surface);"></div>
+            <div id="step-files-preview-pane" class="hidden md:w-[54%] border-t md:border-t-0 md:border-l flex flex-col min-h-[140px]" style="border-color: var(--line); background-color: var(--code-bg);">
+              <div class="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-[11px] shrink-0" style="border-color: var(--line); background-color: var(--surface);">
+                <div class="min-w-0 flex items-center gap-1.5">
+                  <span id="step-files-preview-badge" class="font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0" style="background-color: var(--panel-subtle); color: var(--ink-secondary);">OUT</span>
+                  <span id="step-files-preview-path" class="font-mono text-[10.5px] truncate" style="color: var(--muted);"></span>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button id="btn-copy-preview-path" type="button" class="st-btn st-btn--subtle px-1.5 py-0.5 text-[10.5px]">Copy path</button>
+                  <button id="btn-reload-preview-file" type="button" class="st-btn st-btn--subtle px-1.5 py-0.5 text-[10.5px]">Reload</button>
+                  <button id="btn-close-preview-file" type="button" class="st-btn st-btn--subtle px-1.5 py-0.5 text-[10.5px]" aria-label="Close preview">✕</button>
+                </div>
+              </div>
+              <div id="step-files-preview-body" class="flex-1 overflow-auto px-3 py-2 font-mono text-[11px] whitespace-pre-wrap break-words" style="color: var(--code-ink);"></div>
+            </div>
+          </div>
+        </div>
+
         <!-- Collapsible Execution Log Drawer -->
         <div id="run-log-drawer" class="hidden border-t flex flex-col shrink-0 z-20" style="background-color: var(--surface); border-color: var(--line); max-height: 240px;">
           <div class="px-3.5 py-2 border-b flex items-center justify-between gap-2 text-[11.5px] shrink-0" style="border-color: var(--line);">
@@ -2453,6 +2484,27 @@
           diags.push({ severity: "error", path: "steps", message: "Workflow must have at least one step." });
         }
         const declaredVars = new Set(doc.workspace?.variables || []);
+        const extractSingleBraceTokens = (raw) => {
+          const s = String(raw || "");
+          const found = [];
+          const re = /\{([a-zA-Z0-9_]+)\}/g;
+          let m;
+          while ((m = re.exec(s)) !== null) {
+            const prev = m.index > 0 ? s[m.index - 1] : "";
+            const next = s[m.index + m[0].length] || "";
+            if (prev !== "{" && next !== "}") found.push(m[1]);
+          }
+          return found;
+        };
+        for (const vn of extractSingleBraceTokens(doc.workspace?.dir)) {
+          if (!declaredVars.has(vn)) {
+            diags.push({
+              severity: "warning",
+              path: "workspace.dir",
+              message: `Undeclared variable {${vn}} in workspace.dir "${doc.workspace.dir}".`,
+            });
+          }
+        }
         const ids = new Set();
         const isDash = doc.orchestration === "dashboard";
 
@@ -2495,15 +2547,26 @@
             });
           }
           for (const art of [...(s.inputs || []), ...(s.outputs || [])]) {
-            const m = String(art?.name || "").match(/\{([a-zA-Z0-9_]+)\}/g) || [];
-            for (const tok of m) {
-              const vn = tok.slice(1, -1);
-              if (!declaredVars.has(vn)) {
-                diags.push({
-                  severity: "warning",
-                  path: `steps.${s.id}`,
-                  message: `Undeclared variable {${vn}} in "${art.name}" (step "${s.name || s.id}").`,
-                });
+            const artName = String(art?.name || "");
+            if (artName.includes("/") || artName.includes("\\")) {
+              diags.push({
+                severity: "error",
+                path: `steps.${s.id}`,
+                message: `Artifact name "${artName}" in step "${s.name || s.id}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+              });
+            }
+            const seenVars = new Set();
+            for (const fieldVal of [art?.name, art?.dir, art?.path]) {
+              const valStr = String(fieldVal || "");
+              for (const vn of extractSingleBraceTokens(valStr)) {
+                if (!declaredVars.has(vn) && !seenVars.has(vn)) {
+                  seenVars.add(vn);
+                  diags.push({
+                    severity: "warning",
+                    path: `steps.${s.id}`,
+                    message: `Undeclared variable {${vn}} in "${valStr}" (step "${s.name || s.id}").`,
+                  });
+                }
               }
             }
           }
@@ -3783,6 +3846,7 @@
           "",
           "### Execution Rules",
           "- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.",
+          "- Substitute `{var}` placeholders across `workspace.dir` and every input/output `name`, `dir`, and `path`, and verify every declared `outputs` file exists on disk before marking a step passed (missing output files MUST fail the step).",
           "- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.",
           "- On `on_fail`, inject failure artifacts into the target step's `required: false` slots and never exceed `bounds.max`.",
           "- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).",
@@ -3800,6 +3864,7 @@
         const wfDir = doc?.workspace?.dir || "";
         const vars = getWorkflowVariables(doc);
         const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+        const varSrcs = getWorkflowVariableSources(doc);
         const desc = `Run ONLY step "${step.name || step.id}" (${step.id}) from ${wfName} (${wfId}).`;
         const lines = [
           "---",
@@ -3817,8 +3882,11 @@
         if (vars.length > 0) {
           const varSummary = vars
             .map((v) => {
-              const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
-              return `\`{${v}}\`${opts}`;
+              const notes = [];
+              if (varSrcs[v]?.dir) notes.push(`scan ${varSrcs[v].type || "dirs"} in ${varSrcs[v].dir}`);
+              if (Array.isArray(varOpts[v]) && varOpts[v].length > 0) notes.push(`options: ${varOpts[v].join(", ")}`);
+              const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
+              return `\`{${v}}\`${suffix}`;
             })
             .join(", ");
           lines.push(`3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`);
@@ -3830,7 +3898,7 @@
         }
         lines.push(
           "5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.",
-          "6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
+          "6. Execute this step, write every declared `outputs` file to its resolved path on disk (substituting `{var}` in `name` / `dir` / `path` / `workspace.dir`; missing output files MUST fail the step), and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
           "7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.",
           "",
           "---",
@@ -3846,6 +3914,7 @@
         const wfName = doc?.metadata?.name || wfId;
         const vars = getWorkflowVariables(doc);
         const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+        const varSrcs = getWorkflowVariableSources(doc);
         const lines = [
           "---",
           `description: ${escapeYamlScalar(`Run the full "${wfName}" AgenticWorkflow (${workflowPath}).`)}`,
@@ -3862,8 +3931,11 @@
         if (vars.length > 0) {
           const varSummary = vars
             .map((v) => {
-              const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
-              return `\`{${v}}\`${opts}`;
+              const notes = [];
+              if (varSrcs[v]?.dir) notes.push(`scan ${varSrcs[v].type || "dirs"} in ${varSrcs[v].dir}`);
+              if (Array.isArray(varOpts[v]) && varOpts[v].length > 0) notes.push(`options: ${varOpts[v].join(", ")}`);
+              const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
+              return `\`{${v}}\`${suffix}`;
             })
             .join(", ");
           lines.push(`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`);
@@ -5024,6 +5096,19 @@
             ? wsObj.variables.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
             : [],
         );
+        if (wsObj && typeof wsObj.dir === "string" && wsObj.dir.trim()) {
+          for (const vn of extractSingleBraceVars(wsObj.dir)) {
+            if (!declaredVarSet.has(vn)) {
+              add(
+                "warning",
+                "W_UNDECLARED_VAR",
+                "workspace.dir",
+                `Undeclared variable {${vn}} in workspace.dir "${wsObj.dir}".`,
+              );
+            }
+          }
+        }
+
         if (wsObj && wsObj.variableOptions !== undefined) {
           const vo = wsObj.variableOptions;
           if (!vo || typeof vo !== "object" || Array.isArray(vo)) {
@@ -5385,6 +5470,14 @@
                 );
                 return;
               }
+              if (String(inp.name).includes("/") || String(inp.name).includes("\\")) {
+                add(
+                  "error",
+                  "E_INPUT_PATH_IN_NAME",
+                  `${step.id}.inputs.${inp.name}`,
+                  `Input "${inp.name}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+                );
+              }
               if (!/\.[a-zA-Z0-9]+$/.test(String(inp.name))) {
                 add(
                   "error",
@@ -5402,14 +5495,23 @@
                 );
               }
               inputNames.add(inp.name);
-              for (const vn of extractSingleBraceVars(inp.name)) {
-                if (!declaredVarSet.has(vn)) {
-                  add(
-                    "warning",
-                    "W_UNDECLARED_VAR",
-                    `${step.id}.inputs.${inp.name}`,
-                    `Undeclared variable {${vn}} in "${inp.name}" (step "${step.id}").`,
-                  );
+              const seenInpVars = new Set();
+              for (const [fKey, fVal] of [
+                ["name", inp.name],
+                ["dir", inp.dir],
+                ["path", inp.path],
+              ]) {
+                if (typeof fVal !== "string" || !fVal) continue;
+                for (const vn of extractSingleBraceVars(fVal)) {
+                  if (!declaredVarSet.has(vn) && !seenInpVars.has(vn)) {
+                    seenInpVars.add(vn);
+                    add(
+                      "warning",
+                      "W_UNDECLARED_VAR",
+                      fKey === "name" ? `${step.id}.inputs.${inp.name}` : `${step.id}.inputs.${inp.name}.${fKey}`,
+                      `Undeclared variable {${vn}} in "${fVal}" (step "${step.id}").`,
+                    );
+                  }
                 }
               }
             });
@@ -5488,6 +5590,14 @@
                 );
                 return;
               }
+              if (String(out.name).includes("/") || String(out.name).includes("\\")) {
+                add(
+                  "error",
+                  "E_OUTPUT_PATH_IN_NAME",
+                  `${step.id}.outputs.${out.name}`,
+                  `Output "${out.name}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+                );
+              }
               if (!/\.[a-zA-Z0-9]+$/.test(String(out.name))) {
                 add(
                   "error",
@@ -5505,14 +5615,23 @@
                 );
               }
               outNames.add(out.name);
-              for (const vn of extractSingleBraceVars(out.name)) {
-                if (!declaredVarSet.has(vn)) {
-                  add(
-                    "warning",
-                    "W_UNDECLARED_VAR",
-                    `${step.id}.outputs.${out.name}`,
-                    `Undeclared variable {${vn}} in "${out.name}" (step "${step.id}").`,
-                  );
+              const seenOutVars = new Set();
+              for (const [fKey, fVal] of [
+                ["name", out.name],
+                ["dir", out.dir],
+                ["path", out.path],
+              ]) {
+                if (typeof fVal !== "string" || !fVal) continue;
+                for (const vn of extractSingleBraceVars(fVal)) {
+                  if (!declaredVarSet.has(vn) && !seenOutVars.has(vn)) {
+                    seenOutVars.add(vn);
+                    add(
+                      "warning",
+                      "W_UNDECLARED_VAR",
+                      fKey === "name" ? `${step.id}.outputs.${out.name}` : `${step.id}.outputs.${out.name}.${fKey}`,
+                      `Undeclared variable {${vn}} in "${fVal}" (step "${step.id}").`,
+                    );
+                  }
                 }
               }
             });
@@ -8309,48 +8428,56 @@ steps:
       const isSelected = state.selectedStepId === step.id;
       const isPrimaryStyle = isSelected || (idx === 0 && !state.selectedStepId);
       const playSvg = `<svg class="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M5 3.5L12.5 8L5 12.5V3.5Z"/></svg>`;
+      const inCount = Array.isArray(step?.inputs) ? step.inputs.length : 0;
+      const outCount = Array.isArray(step?.outputs) ? step.outputs.length : 0;
+      const filesBtnHtml =
+        inCount + outCount > 0
+          ? `<button type="button" class="ob-run-btn ob-run-btn--secondary shrink-0" style="width:auto; padding:0 9px; font-size:10.5px;" data-action="inspect-files" data-step-id="${escapeHtml(step.id)}" title="Inspect input (${inCount}) & output (${outCount}) files">Files ${inCount}/${outCount}</button>`
+          : '';
+      const wrapWithFiles = (primaryHtml) =>
+        filesBtnHtml ? `<div class="flex items-center gap-1.5 w-full"><div class="flex-1 min-w-0">${primaryHtml}</div>${filesBtnHtml}</div>` : primaryHtml;
 
       if (status === 'running') {
-        return `<button type="button" class="ob-run-btn ob-run-btn--running" data-action="run-step" data-step-id="${escapeHtml(step.id)}" disabled>
+        return wrapWithFiles(`<button type="button" class="ob-run-btn ob-run-btn--running" data-action="run-step" data-step-id="${escapeHtml(step.id)}" disabled>
           <span class="w-2 h-2 rounded-full bg-sky-400 ob-dot-pulse"></span>
           <span>Running…</span>
-        </button>`;
+        </button>`);
       }
       if (status === 'waiting_human') {
-        return `<div class="grid grid-cols-2 gap-1.5 w-full">
+        return wrapWithFiles(`<div class="grid grid-cols-2 gap-1.5 w-full">
           <button type="button" class="ob-run-btn ob-run-btn--approve" data-action="approve-step" data-step-id="${escapeHtml(step.id)}">✓ Approve</button>
           <button type="button" class="ob-run-btn ob-run-btn--reject" data-action="reject-step" data-step-id="${escapeHtml(step.id)}">✕ Reject</button>
-        </div>`;
+        </div>`);
       }
       if (status === 'escalated') {
-        return `<div class="grid grid-cols-2 gap-1.5 w-full">
+        return wrapWithFiles(`<div class="grid grid-cols-2 gap-1.5 w-full">
           <button type="button" class="ob-run-btn ob-run-btn--approve" data-action="escalate-continue" data-step-id="${escapeHtml(step.id)}">↻ Continue</button>
           <button type="button" class="ob-run-btn ob-run-btn--reject" data-action="escalate-abort" data-step-id="${escapeHtml(step.id)}">✕ Abort</button>
-        </div>`;
+        </div>`);
       }
       const actionMeta = AWF_FLOW_LAYOUT.stepCardRunActionMeta(status);
       if (status === 'passed') {
-        return `<button type="button" class="ob-run-btn ob-run-btn--passed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
+        return wrapWithFiles(`<button type="button" class="ob-run-btn ob-run-btn--passed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
           <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
           ${playSvg}
-        </button>`;
+        </button>`);
       }
       if (status === 'blocked') {
-        return `<button type="button" class="ob-run-btn ob-run-btn--blocked" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
+        return wrapWithFiles(`<button type="button" class="ob-run-btn ob-run-btn--blocked" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
           <span>⚠ Input · Retry</span>
           ${playSvg}
-        </button>`;
+        </button>`);
       }
       if (status === 'failed') {
-        return `<button type="button" class="ob-run-btn ob-run-btn--failed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
+        return wrapWithFiles(`<button type="button" class="ob-run-btn ob-run-btn--failed" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
           <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
           ${playSvg}
-        </button>`;
+        </button>`);
       }
-      return `<button type="button" class="ob-run-btn ${isPrimaryStyle ? 'ob-run-btn--primary' : 'ob-run-btn--secondary'}" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
+      return wrapWithFiles(`<button type="button" class="ob-run-btn ${isPrimaryStyle ? 'ob-run-btn--primary' : 'ob-run-btn--secondary'}" data-action="run-step" data-step-id="${escapeHtml(step.id)}">
         <span>${escapeHtml(actionMeta.label.replace(/\s*▷$/, ''))}</span>
         ${playSvg}
-      </button>`;
+      </button>`);
     }
 
     function renderNativeFlowDiagram(svgMarkup) {
@@ -8388,6 +8515,8 @@ steps:
         const statusClass =
           status === 'running'
             ? 'is-running'
+            : status === 'blocked'
+            ? 'is-blocked'
             : status === 'passed'
             ? 'is-passed'
             : status === 'waiting_human' || status === 'escalated'
@@ -8400,6 +8529,8 @@ steps:
         let badgeHtml = '';
         if (status === 'running') {
           badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-400 shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-sky-400 ob-dot-pulse"></span>Live</span>`;
+        } else if (status === 'blocked') {
+          badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0" style="background-color: var(--warn-soft); color: var(--warn);">⚠ Input</span>`;
         } else if (status === 'waiting_human') {
           badgeHtml = `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-400 shrink-0">Approve?</span>`;
         } else if (status === 'escalated') {
@@ -8480,6 +8611,7 @@ steps:
             e.stopPropagation();
             const act = actionBtn.dataset.action;
             if (act === 'run-step') runFullWorkflow({ startStepId: sid });
+            else if (act === 'inspect-files') openStepFilesDrawer(sid);
             else if (act === 'approve-step') resolveHumanGate(sid, 'approve');
             else if (act === 'reject-step') resolveHumanGate(sid, 'reject');
             else if (act === 'escalate-continue') resolveHumanEscalation(sid, 'continue');
@@ -8782,6 +8914,7 @@ steps:
             e.stopPropagation();
             const act = actionBtn.dataset.action;
             if (act === 'run-step') runFullWorkflow({ startStepId: sid });
+            else if (act === 'inspect-files') openStepFilesDrawer(sid);
             else if (act === 'approve-step') resolveHumanGate(sid, 'approve');
             else if (act === 'reject-step') {
               const localComment = cardEl.querySelector(`.kb-human-input[data-kb-comment-step="${CSS.escape(sid)}"]`)?.value;
@@ -9177,6 +9310,9 @@ steps:
     function highlightStep(stepId, scrollToBuilder = false) {
       state.selectedStepId = stepId;
       if (typeof broadcastStepSelect === 'function') broadcastStepSelect(stepId);
+      if (state.stepFiles?.open && stepId && stepId !== state.stepFiles.stepId) {
+        loadStepFilesInspector(stepId);
+      }
 
       document.querySelectorAll('.vb-step-item').forEach((item) => {
         if (item.dataset.vbStepId === stepId) {
@@ -14853,6 +14989,256 @@ steps:
       drawer.classList.toggle('hidden', !show);
     }
 
+    state.stepFiles = {
+      open: false,
+      stepId: null,
+      data: null,
+      loading: false,
+      preview: null, // { kind, path, displayName, loading, data }
+      seq: 0,
+      previewSeq: 0,
+    };
+
+    function formatWebArtifactBytes(bytes) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function openStepFilesDrawer(stepId = null) {
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+      const targetId = stepId || state.selectedStepId || steps[0]?.id || null;
+      if (!targetId) return;
+      state.stepFiles.open = true;
+      state.stepFiles.stepId = targetId;
+      state.stepFiles.preview = null;
+      const drawer = document.getElementById('step-files-drawer');
+      if (drawer) drawer.classList.remove('hidden');
+      if (state.selectedStepId !== targetId) {
+        highlightStep(targetId, false);
+      }
+      loadStepFilesInspector(targetId);
+    }
+
+    function closeStepFilesDrawer() {
+      state.stepFiles.open = false;
+      state.stepFiles.preview = null;
+      const drawer = document.getElementById('step-files-drawer');
+      if (drawer) drawer.classList.add('hidden');
+      const prevPane = document.getElementById('step-files-preview-pane');
+      if (prevPane) prevPane.classList.add('hidden');
+    }
+
+    function renderStepFilesDrawer() {
+      const drawer = document.getElementById('step-files-drawer');
+      const titleEl = document.getElementById('step-files-title');
+      const countsEl = document.getElementById('step-files-counts');
+      const listEl = document.getElementById('step-files-list');
+      const prevPane = document.getElementById('step-files-preview-pane');
+      const prevBadge = document.getElementById('step-files-preview-badge');
+      const prevPath = document.getElementById('step-files-preview-path');
+      const prevBody = document.getElementById('step-files-preview-body');
+      if (!drawer || !listEl) return;
+
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps : [];
+      const step = steps.find((s) => s && s.id === state.stepFiles.stepId) || null;
+      if (titleEl) titleEl.textContent = step ? `Step Files · ${step.name || step.id}` : 'Step Files';
+      const inLen = Array.isArray(step?.inputs) ? step.inputs.length : 0;
+      const outLen = Array.isArray(step?.outputs) ? step.outputs.length : 0;
+      if (countsEl) countsEl.textContent = `In ${inLen} · Out ${outLen}`;
+
+      if (state.stepFiles.loading && !state.stepFiles.data) {
+        listEl.innerHTML = `<div class="text-[11px]" style="color: var(--muted);">Checking input & output files on disk…</div>`;
+      } else {
+        const data = state.stepFiles.data;
+        const inputs = Array.isArray(data?.inputs) ? data.inputs : [];
+        const outputs = Array.isArray(data?.outputs) ? data.outputs : [];
+        const renderGroup = (kind, items) => {
+          const heading = kind === 'input' ? `Input Files (${items.length})` : `Output Files (${items.length})`;
+          if (items.length === 0) {
+            return `<div><div class="text-[10px] font-semibold uppercase tracking-wide mb-1" style="color: var(--muted);">${heading}</div><div class="text-[11px]" style="color: var(--muted);">No ${kind} files declared.</div></div>`;
+          }
+          const rows = items
+            .map((art, idx) => {
+              const sz = formatWebArtifactBytes(art.sizeBytes);
+              const isSelectedFile = state.stepFiles.preview?.path === art.resolvedPath;
+              const badgeStyle = art.exists
+                ? 'color: #10b981; border-color: rgba(16,185,129,0.4);'
+                : kind === 'input' && art.required === false
+                  ? 'color: var(--muted); border-color: var(--line);'
+                  : 'color: #d97706; border-color: rgba(217,119,6,0.4);';
+              const badgeLabel = art.exists
+                ? sz
+                  ? `✓ ${sz}`
+                  : '✓ Exists'
+                : kind === 'input' && art.required === false
+                  ? '○ Optional'
+                  : '○ Missing';
+              const extraMeta = [
+                art.mode === 'update' ? `<span class="text-[9.5px] font-semibold" style="color: var(--action);">update</span>` : '',
+                art.from ? `<span class="text-[9.5px] truncate" style="color: var(--muted);">← ${escapeHtml(art.from)}</span>` : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+              return `<button type="button" data-artifact-kind="${kind}" data-artifact-idx="${idx}" class="w-full text-left px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 transition-colors" style="background-color: ${isSelectedFile ? 'var(--panel-subtle)' : 'var(--panel)'}; border-color: ${isSelectedFile ? 'var(--action)' : 'var(--line)'};">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="text-[11.5px] font-semibold truncate" style="color: var(--ink);">${escapeHtml(art.displayName || art.name)}</span>
+                    ${extraMeta}
+                  </div>
+                  <div class="font-mono text-[10px] truncate mt-0.5" style="color: var(--muted);" title="${escapeHtml(art.resolvedPath)}">${escapeHtml(art.relativePath || art.resolvedPath)}</div>
+                </div>
+                <span class="shrink-0 font-mono text-[10px] font-semibold px-2 py-0.5 rounded-full border" style="${badgeStyle} background-color: var(--surface);">${escapeHtml(badgeLabel)}</span>
+              </button>`;
+            })
+            .join('');
+          return `<div><div class="text-[10px] font-semibold uppercase tracking-wide mb-1.5" style="color: var(--muted);">${heading}</div><div class="space-y-1.5">${rows}</div></div>`;
+        };
+        listEl.innerHTML = `${renderGroup('input', inputs)}${renderGroup('output', outputs)}`;
+        listEl.querySelectorAll('button[data-artifact-kind]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const k = btn.dataset.artifactKind;
+            const i = Number(btn.dataset.artifactIdx);
+            const list = k === 'input' ? inputs : outputs;
+            const art = list[i];
+            if (art) openWebArtifactPreview(k, art);
+          });
+        });
+      }
+
+      if (prevPane && prevBody) {
+        const pv = state.stepFiles.preview;
+        if (!pv) {
+          prevPane.classList.add('hidden');
+        } else {
+          prevPane.classList.remove('hidden');
+          if (prevBadge) prevBadge.textContent = pv.kind === 'input' ? 'IN' : 'OUT';
+          if (prevPath) {
+            prevPath.textContent = pv.path;
+            prevPath.title = pv.path;
+          }
+          if (pv.loading) {
+            prevBody.textContent = 'Loading file…';
+          } else if (!pv.data?.exists) {
+            prevBody.textContent = `File not found on disk yet.\nExpected path: ${pv.path}`;
+          } else if (pv.data?.isBinary) {
+            const sz = formatWebArtifactBytes(pv.data.sizeBytes);
+            prevBody.textContent = `Binary file (${sz || 'present on disk'}).\nText preview is not available for binary files.\nPath: ${pv.path}`;
+          } else {
+            const header = pv.data?.truncated
+              ? `[Showing first 256 KB of ${formatWebArtifactBytes(pv.data.sizeBytes)}]\n\n`
+              : '';
+            prevBody.textContent = header + (pv.data?.content || '(empty file)');
+          }
+        }
+      }
+    }
+
+    async function loadStepFilesInspector(stepId) {
+      if (!state.currentWorkflow || !stepId) return;
+      const mySeq = ++state.stepFiles.seq;
+      state.stepFiles.stepId = stepId;
+      state.stepFiles.loading = true;
+      renderStepFilesDrawer();
+
+      if (window.location.protocol === 'file:') {
+        // Static file:// fallback: show declared names with variable substitution
+        const step = (state.currentWorkflow.steps || []).find((s) => s && s.id === stepId);
+        const vars = state.runState.varValues || {};
+        const subst = (raw) => String(raw || '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== '' ? vars[k] : m));
+        const mapLocal = (list, isIn) =>
+          (Array.isArray(list) ? list : []).map((a) => {
+            const dn = subst(a?.name || '');
+            const p = subst(a?.path || (a?.dir ? `${a.dir}/${a.name}` : a?.name || ''));
+            return {
+              name: a?.name || '',
+              displayName: dn,
+              resolvedPath: p,
+              relativePath: p,
+              exists: false,
+              required: isIn ? a?.required !== false : null,
+              mode: isIn ? null : a?.mode || 'create',
+              from: a?.from || null,
+            };
+          });
+        state.stepFiles.loading = false;
+        state.stepFiles.data = {
+          ok: true,
+          stepId,
+          inputs: mapLocal(step?.inputs, true),
+          outputs: mapLocal(step?.outputs, false),
+        };
+        renderStepFilesDrawer();
+        return;
+      }
+
+      try {
+        const res = await fetch('./api/artifacts/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            doc: state.currentWorkflow,
+            stepId,
+            workingDir: getActiveWorkingDir(),
+            variables: state.runState.varValues || {},
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (state.stepFiles.seq !== mySeq) return;
+        state.stepFiles.loading = false;
+        state.stepFiles.data = data && data.ok ? data : { ok: false, inputs: [], outputs: [] };
+        renderStepFilesDrawer();
+      } catch (_) {
+        if (state.stepFiles.seq !== mySeq) return;
+        state.stepFiles.loading = false;
+        state.stepFiles.data = { ok: false, inputs: [], outputs: [] };
+        renderStepFilesDrawer();
+      }
+    }
+
+    async function openWebArtifactPreview(kind, art) {
+      const mySeq = ++state.stepFiles.previewSeq;
+      state.stepFiles.preview = {
+        kind,
+        path: art.resolvedPath,
+        displayName: art.displayName || art.name,
+        loading: true,
+        data: null,
+      };
+      renderStepFilesDrawer();
+      if (window.location.protocol === 'file:') {
+        state.stepFiles.preview.loading = false;
+        state.stepFiles.preview.data = { ok: false, exists: false, path: art.resolvedPath };
+        renderStepFilesDrawer();
+        return;
+      }
+      try {
+        const res = await fetch('./api/artifacts/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: art.resolvedPath,
+            workingDir: getActiveWorkingDir(),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (state.stepFiles.previewSeq !== mySeq) return;
+        if (state.stepFiles.preview) {
+          state.stepFiles.preview.loading = false;
+          state.stepFiles.preview.data = data || { ok: false, exists: false, path: art.resolvedPath };
+        }
+        renderStepFilesDrawer();
+      } catch (_) {
+        if (state.stepFiles.previewSeq !== mySeq) return;
+        if (state.stepFiles.preview) {
+          state.stepFiles.preview.loading = false;
+          state.stepFiles.preview.data = { ok: false, exists: false, path: art.resolvedPath };
+        }
+        renderStepFilesDrawer();
+      }
+    }
+
     function appendRunLog(level, stepId, message) {
       const ts = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
       state.runState.logs.push({ ts, level, stepId, message });
@@ -15243,6 +15629,14 @@ steps:
       renderRunLogs();
     }
 
+    function settleActiveWebStepStatuses(nextStatus = 'idle') {
+      for (const [sid, st] of state.runState.stepStatus.entries()) {
+        if (st === 'running' || st === 'blocked' || st === 'waiting_human' || st === 'escalated') {
+          state.runState.stepStatus.set(sid, nextStatus);
+        }
+      }
+    }
+
     function closeLiveRunEventSource() {
       if (state.runState.liveEventSource) {
         try {
@@ -15255,10 +15649,12 @@ steps:
     function resetWorkflowRun(silent = false) {
       state.runState.abortRequested = true;
       closeLiveRunEventSource();
-      if (state.runState.serverRunId && window.location.protocol !== 'file:') {
-        fetch(`./api/runs/${encodeURIComponent(state.runState.serverRunId)}/abort`, { method: 'POST' }).catch(() => {});
+      const abortRunId = state.runState.serverRunId || state.runState.externalRunId;
+      if (abortRunId && abortRunId !== 'studio' && window.location.protocol !== 'file:') {
+        fetch(`./api/runs/${encodeURIComponent(abortRunId)}/abort`, { method: 'POST' }).catch(() => {});
       }
       state.runState.serverRunId = null;
+      state.runState.externalRunId = null;
       state.runState.serverSubRunIds.clear();
       state.runState.runId = null;
       for (const entry of state.runState.pendingHumans.values()) {
@@ -15601,6 +15997,15 @@ steps:
       }
 
       const rootRunId = data.runId;
+      if (state.runState.abortRequested) {
+        fetch(`./api/runs/${encodeURIComponent(rootRunId)}/abort`, { method: 'POST' }).catch(() => {});
+        state.runState.serverRunId = null;
+        state.runState.externalRunId = null;
+        settleActiveWebStepStatuses('idle');
+        state.runState.status = 'idle';
+        refreshFlowCardsStatus();
+        return true;
+      }
       state.runState.serverRunId = rootRunId;
       state.runState.runId = rootRunId;
       state.runState.externalRunId = rootRunId;
@@ -15757,16 +16162,19 @@ steps:
           } else {
             closeLiveRunEventSource();
             state.runState.serverRunId = null;
+            state.runState.externalRunId = null;
             state.runState.serverSubRunIds.clear();
             state.runState.pendingHumans.clear();
             state.runState.pendingEscalations.clear();
+            settleActiveWebStepStatuses('idle');
             state.runState.status = 'done';
             const ok = ev.type === 'run.completed';
             const endLabel = p.terminal || (ok ? 'END' : ev.type === 'run.aborted' ? 'ABORT' : 'FAILED');
+            const endReason = p.reason || p.message || '';
             appendRunLog(
               ok ? 'ok' : 'error',
               '',
-              `=== ${modeTag} workflow finished (${endLabel})${p.durationMs ? ` in ${p.durationMs}ms` : ''}${p.message ? `: ${p.message}` : ''} ===`
+              `=== ${modeTag} workflow finished (${endLabel})${p.durationMs ? ` in ${p.durationMs}ms` : ''}${endReason ? `: ${endReason}` : ''} ===`
             );
             persistCheckpoint(ok ? 'completed' : state.runState.completedSteps.size > 0 ? 'paused' : 'failed');
             if (state.triggers.available && state.triggers.open) probeLiveTriggers();
@@ -15912,12 +16320,13 @@ steps:
       if (state.runState.status === 'running' || state.runState.status === 'paused') {
         state.runState.runSeq = (state.runState.runSeq || 0) + 1;
         state.runState.abortRequested = true;
-        const activeServerRunId = state.runState.serverRunId;
+        const activeAbortRunId = state.runState.serverRunId || state.runState.externalRunId;
         closeLiveRunEventSource();
         state.runState.serverRunId = null;
+        state.runState.externalRunId = null;
         state.runState.serverSubRunIds.clear();
-        if (activeServerRunId && window.location.protocol !== 'file:') {
-          fetch(`./api/runs/${encodeURIComponent(activeServerRunId)}/abort`, { method: 'POST' }).catch(() => {});
+        if (activeAbortRunId && activeAbortRunId !== 'studio' && window.location.protocol !== 'file:') {
+          fetch(`./api/runs/${encodeURIComponent(activeAbortRunId)}/abort`, { method: 'POST' }).catch(() => {});
         }
         for (const entry of state.runState.pendingHumans.values()) {
           if (entry?.resolve) entry.resolve({ outcome: 'abort' });
@@ -15927,6 +16336,7 @@ steps:
           if (entry?.resolve) entry.resolve('abort');
         }
         state.runState.pendingEscalations.clear();
+        settleActiveWebStepStatuses('idle');
         state.runState.status = 'idle';
         if (!startStepId) {
           appendRunLog('warn', '', 'Workflow run stopped by user.');
@@ -15994,6 +16404,24 @@ steps:
       renderRunLogs();
     });
     document.getElementById('btn-close-run-logs')?.addEventListener('click', () => openRunLogDrawer(false));
+    document.getElementById('btn-refresh-step-files')?.addEventListener('click', () => {
+      if (state.stepFiles.stepId) loadStepFilesInspector(state.stepFiles.stepId);
+    });
+    document.getElementById('btn-close-step-files')?.addEventListener('click', () => closeStepFilesDrawer());
+    document.getElementById('btn-close-preview-file')?.addEventListener('click', () => {
+      state.stepFiles.preview = null;
+      renderStepFilesDrawer();
+    });
+    document.getElementById('btn-reload-preview-file')?.addEventListener('click', () => {
+      const pv = state.stepFiles.preview;
+      if (pv) openWebArtifactPreview(pv.kind, { resolvedPath: pv.path, displayName: pv.displayName, name: pv.displayName });
+    });
+    document.getElementById('btn-copy-preview-path')?.addEventListener('click', () => {
+      const pv = state.stepFiles.preview;
+      if (pv?.path && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(pv.path).then(() => showToast('Path copied')).catch(() => {});
+      }
+    });
 
     document.getElementById('btn-collapse-all-steps')?.addEventListener('click', () => {
       const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
@@ -16293,8 +16721,15 @@ steps:
             appendRunLog('warn', sid, `[SSE ${ev.runId}] Retry ${p.attempt || 1}/${p.max || '?'} → ${p.to || ''}`);
           } else if (ev.type === 'run.completed' || ev.type === 'run.failed' || ev.type === 'run.aborted') {
             state.runState.pendingHumans.clear();
+            state.runState.externalRunId = null;
+            settleActiveWebStepStatuses('idle');
             state.runState.status = 'done';
-            appendRunLog(ev.type === 'run.completed' ? 'ok' : 'error', '', `[SSE ${ev.runId}] ${ev.type}`);
+            const reason = p.reason || p.message || '';
+            appendRunLog(
+              ev.type === 'run.completed' ? 'ok' : 'error',
+              '',
+              `[SSE ${ev.runId}] ${ev.type}${reason ? `: ${reason}` : ''}`
+            );
             if (state.triggers.available && state.triggers.open) probeLiveTriggers();
           }
           refreshFlowCardsStatus();

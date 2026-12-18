@@ -2,6 +2,7 @@ use crate::engine::checkpoint::{
     build_rerun_seed_state, create_checkpoint_payload, load_checkpoint, resolve_resume_start_step,
     save_checkpoint, CanonicalCheckpoint,
 };
+use crate::engine::edges::settle_active_step_statuses;
 use crate::engine::executors::{
     CliStepExecutor, HcStepExecutor, StepExecutor, TerminalAttachedEvent,
 };
@@ -288,12 +289,23 @@ impl RunnerCallbacks for DetachedCallbacks {
             "run.completed" => {
                 st.status = "completed".to_string();
                 st.terminal = Some("END".to_string());
+                settle_active_step_statuses(&mut st.step_status, "idle");
+                st.human_prompts.clear();
                 st.resumable = false;
                 cp_status = Some("completed");
             }
             "run.aborted" => {
+                let reason = event
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("reason"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 st.status = "aborted".to_string();
                 st.terminal = Some("ABORT".to_string());
+                st.reason = reason;
+                settle_active_step_statuses(&mut st.step_status, "idle");
+                st.human_prompts.clear();
                 st.resumable = !st.completed_steps.is_empty();
                 cp_status = Some(if st.resumable { "paused" } else { "failed" });
             }
@@ -313,6 +325,8 @@ impl RunnerCallbacks for DetachedCallbacks {
                 st.status = "failed".to_string();
                 st.terminal = term;
                 st.reason = reason;
+                settle_active_step_statuses(&mut st.step_status, "idle");
+                st.human_prompts.clear();
                 st.resumable = !st.completed_steps.is_empty();
                 cp_status = Some(if st.resumable { "paused" } else { "failed" });
             }
@@ -552,6 +566,7 @@ pub async fn run_detached_worker(run_dir: &Path) -> Result<(), String> {
                                             });
                                         }
                                     }
+                                    exec_c.cancel_all().await;
                                 }
                                 "decision" => {
                                     let decision = cmd.get("decision").and_then(|v| v.as_str()).unwrap_or("approve").to_string();

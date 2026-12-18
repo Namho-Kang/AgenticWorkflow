@@ -1,6 +1,6 @@
 use crate::engine::edges::{
-    check_step_artifacts, load_step_outputs_context, merge_runtime_catalog, read_file_disk,
-    resolve_escalated_executor, resolve_inject_payload, resolve_provider_runtime,
+    check_file_disk, check_step_artifacts, load_step_outputs_context, merge_runtime_catalog,
+    read_file_disk, resolve_escalated_executor, resolve_inject_payload, resolve_provider_runtime,
     resolve_subworkflow_candidates, summarize_outputs_context,
 };
 use crate::engine::executors::{
@@ -869,7 +869,7 @@ fn execute_workflow_boxed(
                     &effective_step,
                     &self.effective_cwd,
                     &self.opts.variables,
-                    &read_file_disk,
+                    &check_file_disk,
                     Some(&list_matches_disk),
                     Some(&base_ctx),
                 );
@@ -896,6 +896,7 @@ fn execute_workflow_boxed(
                 let before_sha = Some(before_sha_raw.trim().to_string()).filter(|s| !s.is_empty());
 
                 let mut step_ok = true;
+                let mut manual_override_pass = false;
                 let mut fail_reason = String::new();
                 let mut human_comment = String::new();
                 let mut last_agent_output = String::new();
@@ -1175,7 +1176,10 @@ fn execute_workflow_boxed(
                                             }
                                         }),
                                     };
-                                    let res = exec_i.execute_agent(req, aborted_i, fwd).await;
+                                    let res = exec_i.execute_agent(req, Arc::clone(&aborted_i), fwd).await;
+                                    if res.canceled_by_user {
+                                        aborted_i.store(true, Ordering::SeqCst);
+                                    }
                                     ItemRunOutput {
                                         ok: res.ok,
                                         value: json!({
@@ -1280,6 +1284,18 @@ fn execute_workflow_boxed(
                             .execute_agent(req, Arc::clone(&self.is_aborted), fwd)
                             .await;
                         last_agent_output = res.output_text.clone();
+                        manual_override_pass = res.ok && res.manual_override;
+                        if res.canceled_by_user {
+                            self.is_aborted.store(true, Ordering::SeqCst);
+                            let abort_reason = res
+                                .error
+                                .unwrap_or_else(|| "Agent session stopped by user".to_string());
+                            return GraphStepOutcome {
+                                outcome: "abort".to_string(),
+                                reason: abort_reason,
+                                ..Default::default()
+                            };
+                        }
                         if !res.ok {
                             step_ok = false;
                             fail_reason = res.error.unwrap_or_else(|| "Agent execution failed".to_string());
@@ -1306,22 +1322,28 @@ fn execute_workflow_boxed(
                     &effective_step,
                     &self.effective_cwd,
                     &self.opts.variables,
-                    &read_file_disk,
+                    &check_file_disk,
                     Some(&list_matches_disk),
                     Some(&base_ctx),
                 );
-                if step_ok && self.opts.mode == "live" && !post_check.missing_outputs.is_empty() {
-                    let miss: Vec<&str> = post_check
+                if step_ok
+                    && !manual_override_pass
+                    && self.opts.mode == "live"
+                    && !post_check.missing_outputs.is_empty()
+                {
+                    let miss: Vec<String> = post_check
                         .missing_outputs
                         .iter()
-                        .map(|m| m.name.as_str())
+                        .map(|m| format!("{} ({})", m.name, m.path))
                         .collect();
+                    step_ok = false;
+                    fail_reason = format!("Required output file(s) missing on disk: {}", miss.join(", "));
                     self.emit(
                         Some(&step_id),
                         "step.log",
                         Some(json!({
-                            "level": "warn",
-                            "message": format!("Expected output(s) missing on disk: {}", miss.join(", ")),
+                            "level": "error",
+                            "message": fail_reason,
                         })),
                     )
                     .await;
@@ -1416,6 +1438,13 @@ fn execute_workflow_boxed(
                                 Some(Arc::clone(&self.is_aborted)),
                             )
                             .await;
+                            if res.aborted || self.is_aborted.load(Ordering::SeqCst) {
+                                return GraphStepOutcome {
+                                    outcome: "abort".to_string(),
+                                    reason: "Aborted".to_string(),
+                                    ..Default::default()
+                                };
+                            }
                             let ok = res.ok && res.exit_code == expected_code;
                             verification_results.insert(
                                 gate_id.clone(),
@@ -1529,8 +1558,27 @@ fn execute_workflow_boxed(
                                 .executor
                                 .execute_agent(req, Arc::clone(&self.is_aborted), fwd)
                                 .await;
-                            let parsed = parse_judge_verdict(&j_res.output_text);
-                            (parsed.passed, parsed.reason)
+                            if j_res.canceled_by_user || self.is_aborted.load(Ordering::SeqCst) {
+                                self.is_aborted.store(true, Ordering::SeqCst);
+                                return GraphStepOutcome {
+                                    outcome: "abort".to_string(),
+                                    reason: j_res
+                                        .error
+                                        .unwrap_or_else(|| "Aborted".to_string()),
+                                    ..Default::default()
+                                };
+                            }
+                            if !j_res.ok {
+                                (
+                                    false,
+                                    j_res
+                                        .error
+                                        .unwrap_or_else(|| "Judge execution failed".to_string()),
+                                )
+                            } else {
+                                let parsed = parse_judge_verdict(&j_res.output_text);
+                                (parsed.passed, parsed.reason)
+                            }
                         };
 
                         verification_results.insert(
@@ -1750,7 +1798,7 @@ fn execute_workflow_boxed(
 
         let graph_res: WorkflowGraphResult = execute_workflow_graph(
             &doc,
-            hooks,
+            Arc::clone(&hooks) as Arc<dyn GraphHooks>,
             Some(&entry_step_id),
             opts.initial_completed_steps.clone(),
             opts.initial_retry_counts.clone(),
@@ -1758,6 +1806,10 @@ fn execute_workflow_boxed(
             None,
         )
         .await;
+
+        if opts.depth == 0 && (graph_res.aborted || !graph_res.ok || is_aborted.load(Ordering::SeqCst)) {
+            hooks.executor.cancel_all().await;
+        }
 
         let final_event = if graph_res.aborted {
             "run.aborted"
@@ -1776,6 +1828,7 @@ fn execute_workflow_boxed(
             Some(json!({
                 "terminal": graph_res.terminal,
                 "reason": graph_res.reason,
+                "message": graph_res.reason,
             })),
         )
         .await;

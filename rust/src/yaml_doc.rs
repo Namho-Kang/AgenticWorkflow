@@ -770,6 +770,19 @@ pub fn validate_workflow_doc(
             }
         }
 
+        if let Some(ws_dir) = ws_obj.get("dir").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            for vn in extract_single_brace_vars(ws_dir) {
+                if !declared_vars.contains(&vn) {
+                    add(
+                        "warning",
+                        "W_UNDECLARED_VAR",
+                        "workspace.dir".to_string(),
+                        format!("Undeclared variable {{{vn}}} in workspace.dir \"{ws_dir}\"."),
+                    );
+                }
+            }
+        }
+
         if let Some(vo_val) = ws_obj.get("variableOptions") {
             if let Some(vo_map) = vo_val.as_object() {
                 for (v_key, v_list_val) in vo_map {
@@ -1962,6 +1975,14 @@ fn validate_step_artifacts_and_transitions_first_pass(
                 );
                 continue;
             }
+            if name.contains('/') || name.contains('\\') {
+                add(
+                    "error",
+                    "E_INPUT_PATH_IN_NAME",
+                    format!("{step_id}.inputs.{name}"),
+                    format!("Input \"{name}\" must be a filename without \"/\" (put folder paths or {{var}} directories in \"dir\", \"path\", or \"workspace.dir\")."),
+                );
+            }
             if !ext_re.is_match(name) {
                 add(
                     "error",
@@ -1978,14 +1999,29 @@ fn validate_step_artifacts_and_transitions_first_pass(
                     format!("Duplicate input name \"{name}\" in step \"{step_id}\"."),
                 );
             }
-            for vn in extract_single_brace_vars(name) {
-                if !declared_vars.contains(&vn) {
-                    add(
-                        "warning",
-                        "W_UNDECLARED_VAR",
-                        format!("{step_id}.inputs.{name}"),
-                        format!("Undeclared variable {{{vn}}} in \"{name}\" (step \"{step_id}\")."),
-                    );
+            let mut seen_inp_vars = HashSet::new();
+            for (f_key, f_val) in [
+                ("name", Some(name)),
+                ("dir", inp.get("dir").and_then(|v| v.as_str())),
+                ("path", inp.get("path").and_then(|v| v.as_str())),
+            ] {
+                let Some(val_s) = f_val.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                for vn in extract_single_brace_vars(val_s) {
+                    if !declared_vars.contains(&vn) && seen_inp_vars.insert(vn.clone()) {
+                        let p = if f_key == "name" {
+                            format!("{step_id}.inputs.{name}")
+                        } else {
+                            format!("{step_id}.inputs.{name}.{f_key}")
+                        };
+                        add(
+                            "warning",
+                            "W_UNDECLARED_VAR",
+                            p,
+                            format!("Undeclared variable {{{vn}}} in \"{val_s}\" (step \"{step_id}\")."),
+                        );
+                    }
                 }
             }
         }
@@ -2088,6 +2124,14 @@ fn validate_step_artifacts_and_transitions_first_pass(
                 );
                 continue;
             }
+            if name.contains('/') || name.contains('\\') {
+                add(
+                    "error",
+                    "E_OUTPUT_PATH_IN_NAME",
+                    format!("{step_id}.outputs.{name}"),
+                    format!("Output \"{name}\" must be a filename without \"/\" (put folder paths or {{var}} directories in \"dir\", \"path\", or \"workspace.dir\")."),
+                );
+            }
             if !ext_re.is_match(name) {
                 add(
                     "error",
@@ -2104,14 +2148,29 @@ fn validate_step_artifacts_and_transitions_first_pass(
                     format!("Duplicate output name \"{name}\" in step \"{step_id}\"."),
                 );
             }
-            for vn in extract_single_brace_vars(name) {
-                if !declared_vars.contains(&vn) {
-                    add(
-                        "warning",
-                        "W_UNDECLARED_VAR",
-                        format!("{step_id}.outputs.{name}"),
-                        format!("Undeclared variable {{{vn}}} in \"{name}\" (step \"{step_id}\")."),
-                    );
+            let mut seen_out_vars = HashSet::new();
+            for (f_key, f_val) in [
+                ("name", Some(name)),
+                ("dir", out.get("dir").and_then(|v| v.as_str())),
+                ("path", out.get("path").and_then(|v| v.as_str())),
+            ] {
+                let Some(val_s) = f_val.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                for vn in extract_single_brace_vars(val_s) {
+                    if !declared_vars.contains(&vn) && seen_out_vars.insert(vn.clone()) {
+                        let p = if f_key == "name" {
+                            format!("{step_id}.outputs.{name}")
+                        } else {
+                            format!("{step_id}.outputs.{name}.{f_key}")
+                        };
+                        add(
+                            "warning",
+                            "W_UNDECLARED_VAR",
+                            p,
+                            format!("Undeclared variable {{{vn}}} in \"{val_s}\" (step \"{step_id}\")."),
+                        );
+                    }
                 }
             }
         }

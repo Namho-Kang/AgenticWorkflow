@@ -39,7 +39,11 @@ interface PendingRpc {
 
 interface ActiveAgentCall {
   callId: string;
+  handle?: PaseoAgentHandle;
   cancelled: boolean;
+  sawTurnCompleted: boolean;
+  turnCanceledReason: string | null;
+  turnFailedError: string | null;
   manualDone?: { outcome: "passed" | "failed" };
   wake?: () => void;
 }
@@ -483,6 +487,9 @@ export class AwfBridgeManager {
         const entry = this.activeAgentCalls.get(callId);
         if (entry) {
           entry.cancelled = true;
+          if (entry.handle) {
+            void entry.handle.reload().catch(() => undefined);
+          }
           entry.wake?.();
         }
       } else if (method === "executor.manual_done") {
@@ -491,6 +498,9 @@ export class AwfBridgeManager {
         const entry = this.activeAgentCalls.get(callId);
         if (entry) {
           entry.manualDone = { outcome };
+          if (entry.handle) {
+            void entry.handle.reload().catch(() => undefined);
+          }
           entry.wake?.();
         }
       }
@@ -616,17 +626,36 @@ export class AwfBridgeManager {
       }
     }
 
-    const hasKiroInPaseo = paseoEntries.some((p) => p.id.toLowerCase().includes("kiro"));
-    if (!hasKiroInPaseo && scan.localKiro?.installed) {
-      const kModels = Array.isArray(scan.localKiro.models) ? scan.localKiro.models : [];
+    const kiroLocalModels = Array.isArray(scan.localKiro?.models) ? scan.localKiro.models : [];
+    const kiroScanAgents = Array.isArray(rtMap.kiro?.agents) ? rtMap.kiro.agents : [];
+    const kiroDefault = scan.localKiro?.defaultModel || null;
+    const mergedKiroModels = Array.from(
+      new Set(
+        [...kiroLocalModels, ...(kiroDefault ? [kiroDefault] : [])]
+          .map((m) => String(m || "").trim())
+          .filter(Boolean),
+      ),
+    );
+    const existingKiro = paseoEntries.find((p) => p.id.toLowerCase().includes("kiro"));
+    if (existingKiro) {
+      if (existingKiro.models.length === 0 && mergedKiroModels.length > 0) {
+        existingKiro.models = mergedKiroModels;
+        if (!existingKiro.defaultModel) {
+          existingKiro.defaultModel = kiroDefault || existingKiro.models[0] || null;
+        }
+      }
+      if (kiroScanAgents.length > 0) {
+        existingKiro.agents = Array.from(new Set([...(existingKiro.agents ?? []), ...kiroScanAgents]));
+      }
+    } else if (scan.localKiro?.installed || mergedKiroModels.length > 0) {
       paseoEntries.push({
         id: "kiro",
         name: "Kiro CLI (local)",
-        available: true,
-        models: kModels,
-        efforts: [],
-        agents: rtMap.kiro?.agents || [],
-        defaultModel: scan.localKiro.defaultModel || kModels[0] || "auto",
+        available: Boolean(scan.localKiro?.installed || mergedKiroModels.length > 0),
+        models: mergedKiroModels,
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+        agents: kiroScanAgents,
+        defaultModel: kiroDefault || mergedKiroModels[0] || "auto",
       });
     }
 
@@ -686,100 +715,191 @@ export class AwfBridgeManager {
       return { ok: false, outputText: "", error: "No Paseo API handle bound to workspace" };
     }
 
-    const { providers } = await this.getProvidersAndLists(paseo, cwd);
-    const avail = providers.filter((p) => p.available && p.models.length > 0);
-    const fallbackPool = avail.length > 0 ? avail : providers;
-    const chosenProvider =
-      matchProviderByRequest(reqProvider, fallbackPool) ??
-      avail[0] ??
-      fallbackPool[0];
-    if (!chosenProvider) {
-      return {
-        ok: false,
-        outputText: "",
-        error: "No Paseo agent provider is available. Configure and enable a provider in Paseo settings.",
-      };
-    }
-
-    const isGenericModel = !reqModel || /^(orchestrator|auto|default)$/i.test(reqModel);
-    let chosenModel = chosenProvider.defaultModel || chosenProvider.models[0] || "";
-    if (!isGenericModel && chosenProvider.models.length > 0) {
-      chosenModel =
-        chosenProvider.models.find((m) => m === reqModel) ??
-        chosenProvider.models.find((m) => m.toLowerCase() === reqModel.toLowerCase()) ??
-        chosenProvider.models.find((m) => m.toLowerCase().startsWith(reqModel.toLowerCase())) ??
-        chosenProvider.models.find((m) => m.toLowerCase().includes(reqModel.toLowerCase())) ??
-        chosenModel;
-    } else if (!isGenericModel && !chosenModel) {
-      chosenModel = reqModel;
-    }
-
-    let thinkingOptionId: string | undefined;
-    if (reqEffort && !/^(orchestrator|auto)$/i.test(reqEffort) && chosenProvider.efforts.length > 0) {
-      thinkingOptionId = chosenProvider.efforts.find(
-        (e) => e.toLowerCase() === reqEffort.toLowerCase(),
-      );
-    }
-
-    const agentConfig = {
-      provider: chosenModel ? `${chosenProvider.id}/${chosenModel}` : chosenProvider.id,
-      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    // Register callState BEFORE awaiting provider discovery or agent creation so an early Stop is never lost.
+    const callState: ActiveAgentCall = {
+      callId,
+      cancelled: false,
+      sawTurnCompleted: false,
+      turnCanceledReason: null,
+      turnFailedError: null,
     };
+    this.activeAgentCalls.set(callId, callState);
 
-    let handle: PaseoAgentHandle;
-    if (wsId) {
-      try {
-        handle = await paseo.workspaces.ref(wsId).agents.create({
-          config: agentConfig,
-          title,
-          prompt,
-          labels,
-          metadata,
-        });
-      } catch {
+    let unsubscribeTimeline: (() => void) | null = null;
+    let unsubscribeAgent: (() => void) | null = null;
+    let agentListSub: { release: () => Promise<void> } | null = null;
+
+    try {
+      const { providers } = await this.getProvidersAndLists(paseo, cwd);
+      if (callState.cancelled) {
+        return { ok: false, outputText: "", error: "Run aborted" };
+      }
+      const avail = providers.filter((p) => p.available && p.models.length > 0);
+      const fallbackPool = avail.length > 0 ? avail : providers;
+      const chosenProvider =
+        matchProviderByRequest(reqProvider, fallbackPool) ??
+        avail[0] ??
+        fallbackPool[0];
+      if (!chosenProvider) {
+        return {
+          ok: false,
+          outputText: "",
+          error: "No Paseo agent provider is available. Configure and enable a provider in Paseo settings.",
+        };
+      }
+
+      const isGenericModel = !reqModel || /^(orchestrator|auto|default)$/i.test(reqModel);
+      let chosenModel = chosenProvider.defaultModel || chosenProvider.models[0] || "";
+      if (!isGenericModel && chosenProvider.models.length > 0) {
+        chosenModel =
+          chosenProvider.models.find((m) => m === reqModel) ??
+          chosenProvider.models.find((m) => m.toLowerCase() === reqModel.toLowerCase()) ??
+          chosenProvider.models.find((m) => m.toLowerCase().startsWith(reqModel.toLowerCase())) ??
+          chosenProvider.models.find((m) => m.toLowerCase().includes(reqModel.toLowerCase())) ??
+          chosenModel;
+      } else if (!isGenericModel && !chosenModel) {
+        chosenModel = reqModel;
+      }
+
+      let thinkingOptionId: string | undefined;
+      if (reqEffort && !/^(orchestrator|auto)$/i.test(reqEffort) && chosenProvider.efforts.length > 0) {
+        thinkingOptionId = chosenProvider.efforts.find(
+          (e) => e.toLowerCase() === reqEffort.toLowerCase(),
+        );
+      }
+
+      const agentConfig = {
+        provider: chosenModel ? `${chosenProvider.id}/${chosenModel}` : chosenProvider.id,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      };
+
+      // Create the Paseo agent WITHOUT initialPrompt first so timeline & agent-update subscriptions
+      // are established (`tlSub.ready`) BEFORE `handle.send(prompt)` starts the turn.
+      let handle: PaseoAgentHandle;
+      if (wsId) {
+        try {
+          handle = await paseo.workspaces.ref(wsId).agents.create({
+            config: agentConfig,
+            title,
+            labels,
+            metadata,
+          });
+        } catch {
+          handle = await paseo.agents.create({
+            cwd,
+            config: agentConfig,
+            title,
+            labels,
+            metadata,
+          });
+        }
+      } else {
         handle = await paseo.agents.create({
           cwd,
           config: agentConfig,
           title,
-          prompt,
           labels,
           metadata,
         });
       }
-    } else {
-      handle = await paseo.agents.create({
-        cwd,
-        config: agentConfig,
-        title,
-        prompt,
-        labels,
-        metadata,
+
+      callState.handle = handle;
+      if (callState.cancelled) {
+        void handle.reload().catch(() => undefined);
+        return { ok: false, outputText: "", error: "Run aborted", agentId: handle.id };
+      }
+
+      this.notify("executor.agent_attached", {
+        workspaceKey: wsKey,
+        stepId,
+        recordOnStepCard,
+        agent: {
+          agentId: handle.id,
+          title,
+          provider: chosenProvider.id,
+          model: chosenModel || null,
+        },
       });
-    }
 
-    this.notify("executor.agent_attached", {
-      workspaceKey: wsKey,
-      stepId,
-      recordOnStepCard,
-      agent: {
-        agentId: handle.id,
-        title,
-        provider: chosenProvider.id,
-        model: chosenModel || null,
-      },
-    });
+      // Observe live turn & agent lifecycle events so user Stop / cancel / error in Paseo UI is caught immediately.
+      let timelineReadyPromise: Promise<void> = Promise.resolve();
+      try {
+        const tlSub = handle.timeline.subscribe((ev) => {
+          const inner = (ev as { event?: { type?: string; reason?: string; error?: string } })?.event;
+          if (!inner || typeof inner.type !== "string") return;
+          if (inner.type === "turn_canceled") {
+            callState.turnCanceledReason = inner.reason || "Agent stopped by user";
+            callState.wake?.();
+          } else if (inner.type === "turn_failed") {
+            callState.turnFailedError = inner.error || "Agent turn failed";
+            callState.wake?.();
+          } else if (inner.type === "turn_completed") {
+            callState.sawTurnCompleted = true;
+            callState.wake?.();
+          }
+        });
+        unsubscribeTimeline = typeof tlSub === "function" ? tlSub : null;
+        if (tlSub && typeof (tlSub as { ready?: Promise<void> }).ready?.then === "function") {
+          timelineReadyPromise = (tlSub as { ready: Promise<void> }).ready.catch(() => undefined);
+        }
+      } catch {
+        // fallback to waitForFinish + refresh polling
+      }
 
-    const callState: ActiveAgentCall = { callId, cancelled: false };
-    this.activeAgentCalls.set(callId, callState);
-    const deadline = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : null;
+      try {
+        // Activate `agent_update` stream for `handle.subscribe(...)` on this Paseo client instance.
+        agentListSub = await paseo.agents
+          .list({
+            ...(wsId ? { workspaceId: wsId } : { cwd }),
+            subscribe: {},
+          })
+          .then((r) => r.subscription ?? null)
+          .catch(() => null);
+        unsubscribeAgent = handle.subscribe((upd) => {
+          if (upd.kind === "remove") {
+            callState.turnCanceledReason = "Agent was closed";
+            callState.wake?.();
+          } else if (upd.kind === "upsert") {
+            if (upd.agent.status === "closed" || upd.agent.archivedAt) {
+              callState.turnCanceledReason = "Agent was closed";
+              callState.wake?.();
+            } else if (upd.agent.status === "error") {
+              callState.turnFailedError = upd.agent.lastError || "Paseo agent reported an error";
+              callState.wake?.();
+            }
+          }
+        });
+      } catch {
+        // ignore if unsupported
+      }
 
-    const isDone = () => Boolean(callState.cancelled || callState.manualDone);
-    try {
+      await Promise.race([
+        timelineReadyPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+      if (callState.cancelled) {
+        void handle.reload().catch(() => undefined);
+        return { ok: false, outputText: "", error: "Run aborted", agentId: handle.id };
+      }
+
+      await handle.send(prompt);
+
+      const deadline = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : null;
+
+      const isDone = () =>
+        Boolean(
+          callState.cancelled ||
+            callState.manualDone ||
+            callState.turnCanceledReason ||
+            callState.turnFailedError,
+        );
+
       while (!isDone()) {
         let sliceMs = 10_000;
         if (deadline !== null) {
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) {
+            void handle.reload().catch(() => undefined);
             return {
               ok: false,
               outputText: "",
@@ -820,10 +940,82 @@ export class AwfBridgeManager {
         if ((callState as ActiveAgentCall).cancelled) {
           return { ok: false, outputText: "", error: "Run aborted", agentId: handle.id };
         }
-        if (raced.kind !== "agent") continue;
+        if (callState.turnCanceledReason) {
+          return {
+            ok: false,
+            canceledByUser: true,
+            outputText: "",
+            error: `Agent session stopped (${callState.turnCanceledReason})`,
+            agentId: handle.id,
+          };
+        }
+        if (callState.turnFailedError) {
+          return {
+            ok: false,
+            outputText: "",
+            error: callState.turnFailedError,
+            agentId: handle.id,
+          };
+        }
+        if (raced.kind !== "agent") {
+          if (callState.sawTurnCompleted) {
+            const outputText = await this.extractAssistantOutput(handle, null);
+            return { ok: true, outputText, error: null, agentId: handle.id };
+          }
+          continue;
+        }
 
         const res = raced.res;
         if (res.status === "idle") {
+          // Give any queued `turn_canceled` / `turn_failed` / `turn_completed` stream frame up to 150ms to arrive.
+          if (
+            !callState.sawTurnCompleted &&
+            !callState.turnCanceledReason &&
+            !callState.turnFailedError &&
+            !callState.cancelled
+          ) {
+            const settleWait = sleepAbortable(150);
+            callState.wake = settleWait.wake;
+            await settleWait.promise;
+            callState.wake = undefined;
+          }
+          if (callState.cancelled) {
+            return { ok: false, outputText: "", error: "Run aborted", agentId: handle.id };
+          }
+          if (callState.turnCanceledReason) {
+            return {
+              ok: false,
+              canceledByUser: true,
+              outputText: "",
+              error: `Agent session stopped (${callState.turnCanceledReason})`,
+              agentId: handle.id,
+            };
+          }
+          if (callState.turnFailedError) {
+            return {
+              ok: false,
+              outputText: "",
+              error: callState.turnFailedError,
+              agentId: handle.id,
+            };
+          }
+          if (res.final?.status === "closed" || res.final?.archivedAt) {
+            return {
+              ok: false,
+              canceledByUser: true,
+              outputText: "",
+              error: "Agent session was closed",
+              agentId: handle.id,
+            };
+          }
+          if (res.final?.status === "error") {
+            return {
+              ok: false,
+              outputText: "",
+              error: res.final.lastError || res.error || "Paseo agent reported an error",
+              agentId: handle.id,
+            };
+          }
           const outputText = await this.extractAssistantOutput(handle, res.lastMessage);
           return { ok: true, outputText, error: null, agentId: handle.id };
         }
@@ -847,7 +1039,7 @@ export class AwfBridgeManager {
             callState.wake = sleeper.wake;
             await sleeper.promise;
             callState.wake = undefined;
-            if (callState.cancelled || callState.manualDone) break;
+            if (isDone()) break;
             try {
               const refreshed = await handle.refresh();
               const agent = refreshed?.agent;
@@ -856,13 +1048,16 @@ export class AwfBridgeManager {
                 agent.attentionReason === "permission" ||
                 (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0);
               if (!stillBlocked) {
-                if (agent.status === "idle") {
+                if (callState.turnCanceledReason) break;
+                if (callState.turnFailedError) break;
+                if (agent.status === "idle" && callState.sawTurnCompleted) {
                   const outputText = await this.extractAssistantOutput(handle, null);
                   return { ok: true, outputText, error: null, agentId: handle.id };
                 }
-                if (agent.status === "error" || agent.status === "closed") {
+                if (agent.status === "error" || agent.status === "closed" || agent.archivedAt) {
                   return {
                     ok: false,
+                    canceledByUser: Boolean(agent.status === "closed" || agent.archivedAt),
                     outputText: "",
                     error: agent.lastError || `Agent ended with status "${agent.status}"`,
                     agentId: handle.id,
@@ -883,17 +1078,21 @@ export class AwfBridgeManager {
           continue;
         }
 
-        // Timeout slice elapsed: check refreshed status
+        // Timeout slice elapsed: check refreshed status (only treat idle as done if turn actually completed!)
         try {
           const refreshed = await handle.refresh();
           const agent = refreshed?.agent;
-          if (agent?.status === "idle") {
+          if (callState.turnCanceledReason || callState.turnFailedError) {
+            continue;
+          }
+          if (agent?.status === "idle" && callState.sawTurnCompleted) {
             const outputText = await this.extractAssistantOutput(handle, null);
             return { ok: true, outputText, error: null, agentId: handle.id };
           }
-          if (agent?.status === "error" || agent?.status === "closed") {
+          if (agent?.status === "error" || agent?.status === "closed" || agent?.archivedAt) {
             return {
               ok: false,
+              canceledByUser: Boolean(agent.status === "closed" || agent.archivedAt),
               outputText: "",
               error: agent.lastError || `Agent ended with status "${agent.status}"`,
               agentId: handle.id,
@@ -914,8 +1113,34 @@ export class AwfBridgeManager {
           manualOverride: true,
         };
       }
+      if (callState.turnCanceledReason && !callState.cancelled) {
+        return {
+          ok: false,
+          canceledByUser: true,
+          outputText: "",
+          error: `Agent session stopped (${callState.turnCanceledReason})`,
+          agentId: handle.id,
+        };
+      }
+      if (callState.turnFailedError) {
+        return {
+          ok: false,
+          outputText: "",
+          error: callState.turnFailedError,
+          agentId: handle.id,
+        };
+      }
       return { ok: false, outputText: "", error: "Run aborted", agentId: handle.id };
     } finally {
+      try {
+        unsubscribeTimeline?.();
+      } catch {}
+      try {
+        unsubscribeAgent?.();
+      } catch {}
+      if (agentListSub) {
+        void agentListSub.release().catch(() => undefined);
+      }
       this.activeAgentCalls.delete(callId);
     }
   }
@@ -961,6 +1186,47 @@ export class AwfBridgeManager {
     return { runId: res.runId, snapshot: snap };
   }
 
+  async stopRun(params: {
+    workspaceKey: string;
+    runId?: string;
+  }): Promise<{ ok: boolean; snapshot: RunSnapshot | null }> {
+    const res = await this.call<{ ok: boolean; snapshot?: Record<string, unknown> | null }>(
+      "run.stop",
+      {
+        workspaceKey: params.workspaceKey,
+        runId: params.runId,
+      },
+    );
+    const snap = res.snapshot ? normalizeSnapshot(res.snapshot) : null;
+    if (snap) {
+      this.snapshots.set(params.workspaceKey, snap);
+      this.deliverSnapshotNow(params.workspaceKey, snap);
+      for (const [key, prev] of this.snapshots.entries()) {
+        if (key !== params.workspaceKey && snap.runId && prev.runId === snap.runId) {
+          this.snapshots.set(key, snap);
+          this.deliverSnapshotNow(key, snap);
+        }
+      }
+    }
+    return { ok: Boolean(res.ok), snapshot: snap };
+  }
+
+  async resetRun(workspaceKey: string): Promise<{ ok: boolean; snapshot: RunSnapshot | null }> {
+    const res = await this.call<{ ok: boolean; snapshot?: Record<string, unknown> | null }>(
+      "run.reset",
+      { workspaceKey },
+    );
+    const snap = res.snapshot ? normalizeSnapshot(res.snapshot) : null;
+    if (snap) {
+      this.snapshots.set(workspaceKey, snap);
+      this.deliverSnapshotNow(workspaceKey, snap);
+    } else {
+      this.snapshots.delete(workspaceKey);
+      this.emittedSnapshots.delete(workspaceKey);
+    }
+    return { ok: Boolean(res.ok), snapshot: snap };
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     for (const t of this.flushTimers.values()) clearTimeout(t);
@@ -972,6 +1238,9 @@ export class AwfBridgeManager {
     }
     for (const entry of this.activeAgentCalls.values()) {
       entry.cancelled = true;
+      if (entry.handle) {
+        void entry.handle.reload().catch(() => undefined);
+      }
       entry.wake?.();
     }
     this.activeAgentCalls.clear();

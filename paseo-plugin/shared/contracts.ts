@@ -453,6 +453,7 @@ export const workflowProvidersRpc = defineRpc({
 export const workflowRunRpc = defineRpc({
   name: "workflow.run",
   input: z.object({
+    workspaceKey: z.string().optional(),
     workspaceId: z.string().optional(),
     cwd: z.string().optional(),
     filePath: z.string().optional(),
@@ -477,6 +478,7 @@ export const workflowStopRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    snapshot: RunSnapshotSchema.nullable().optional(),
   }),
 });
 
@@ -598,6 +600,62 @@ export const workflowResolveVariablesRpc = defineRpc({
     baseDir: z.string().optional(),
     options: z.record(z.string(), z.array(z.string())),
     resolvedDirs: z.record(z.string(), z.string()),
+  }),
+});
+
+export const ArtifactFileInfoSchema = z.object({
+  name: z.string(),
+  displayName: z.string(),
+  resolvedPath: z.string(),
+  relativePath: z.string(),
+  exists: z.boolean(),
+  sizeBytes: z.number().nullable().optional(),
+  isBinary: z.boolean().optional(),
+  required: z.boolean().nullable().optional(),
+  mode: z.string().nullable().optional(),
+  from: z.string().nullable().optional(),
+  source: z.string().nullable().optional(),
+  matchedPaths: z.array(z.string()).optional(),
+});
+export type ArtifactFileInfo = z.infer<typeof ArtifactFileInfoSchema>;
+
+export const workflowArtifactsInspectRpc = defineRpc({
+  name: "workflow.artifacts-inspect",
+  input: z.object({
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    doc: WorkflowDocSchema,
+    stepId: z.string(),
+    varValues: z.record(z.string(), z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    stepId: z.string(),
+    stepName: z.string(),
+    cwd: z.string(),
+    inputs: z.array(ArtifactFileInfoSchema),
+    outputs: z.array(ArtifactFileInfoSchema),
+    error: z.string().optional(),
+  }),
+});
+
+export const workflowArtifactReadRpc = defineRpc({
+  name: "workflow.artifact-read",
+  input: z.object({
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    path: z.string(),
+    maxBytes: z.number().int().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    exists: z.boolean(),
+    path: z.string(),
+    sizeBytes: z.number().nullable().optional(),
+    isBinary: z.boolean().optional(),
+    truncated: z.boolean().optional(),
+    content: z.string().nullable().optional(),
+    error: z.string().optional(),
   }),
 });
 

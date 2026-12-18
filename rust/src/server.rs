@@ -4,7 +4,7 @@ use crate::engine::checkpoint::{
 };
 use crate::engine::cron::{format_minute_bucket, matches_cron};
 use crate::engine::edges::{
-    check_step_artifacts, read_file_disk,
+    check_file_disk, check_step_artifacts, settle_active_step_statuses,
 };
 use crate::engine::executors::{
     get_herdr_status, run_shell_gate, run_step_in_herdr_sync, CliStepExecutor, HcStepExecutor,
@@ -96,6 +96,7 @@ struct BroadcastEnvelope {
 
 struct ActiveRunEntry {
     aborted: Arc<AtomicBool>,
+    executor: Arc<dyn StepExecutor>,
 }
 
 struct PendingHumanEntry {
@@ -359,10 +360,12 @@ impl RunnerCallbacks for ServerRunCallbacks {
                 }
                 "run.completed" => {
                     cp.status = "completed".to_string();
+                    settle_active_step_statuses(&mut cp.step_status, "idle");
                     cp.current_step_id = None;
                     should_save = true;
                 }
                 "run.failed" | "run.aborted" => {
+                    settle_active_step_statuses(&mut cp.step_status, "idle");
                     cp.status = if cp.completed_steps.is_empty() {
                         "failed".to_string()
                     } else {
@@ -469,11 +472,21 @@ fn launch_workflow_async(state: Arc<ServerState>, req: LaunchRequest) {
         reason: None,
     });
 
+    let use_hc = req.use_herdr
+        && req.mode == "live"
+        && get_herdr_status(None).pointer("/hc/running").and_then(|v| v.as_bool()) == Some(true);
+    let executor: Arc<dyn StepExecutor> = if use_hc {
+        Arc::new(HcStepExecutor::new())
+    } else {
+        Arc::new(CliStepExecutor)
+    };
+
     let abort_flag = Arc::new(AtomicBool::new(false));
     state.active_runs.lock().unwrap().insert(
         req.run_id.clone(),
         ActiveRunEntry {
             aborted: Arc::clone(&abort_flag),
+            executor: Arc::clone(&executor),
         },
     );
 
@@ -502,15 +515,6 @@ fn launch_workflow_async(state: Arc<ServerState>, req: LaunchRequest) {
         persist_checkpoint: req.persist_checkpoint,
         wait_for_human_gate: req.wait_for_human_gate,
     });
-
-    let use_hc = req.use_herdr
-        && req.mode == "live"
-        && get_herdr_status(None).pointer("/hc/running").and_then(|v| v.as_bool()) == Some(true);
-    let executor: Arc<dyn StepExecutor> = if use_hc {
-        Arc::new(HcStepExecutor::new())
-    } else {
-        Arc::new(CliStepExecutor)
-    };
 
     let run_id_c = req.run_id.clone();
     let base_dir = req
@@ -1287,12 +1291,15 @@ async fn api_run_abort(
     if method != Method::POST {
         return json_resp(StatusCode::METHOD_NOT_ALLOWED, json!({ "error": "Method not allowed" }));
     }
-    let aborted = if let Some(entry) = state.active_runs.lock().unwrap().remove(&run_id) {
+    let (aborted, exec_opt) = if let Some(entry) = state.active_runs.lock().unwrap().remove(&run_id) {
         entry.aborted.store(true, Ordering::SeqCst);
-        true
+        (true, Some(entry.executor))
     } else {
-        false
+        (false, None)
     };
+    if let Some(exec) = exec_opt {
+        exec.cancel_all().await;
+    }
 
     let matching_waiters: Vec<PendingHumanEntry> = {
         let mut map = state.pending_humans.lock().unwrap();
@@ -1410,9 +1417,23 @@ async fn api_fs(State(state): State<Arc<ServerState>>, Query(q): Query<HashMap<S
 
 async fn api_agents(State(state): State<Arc<ServerState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let dir = resolve_checkpoint_dir(q.get("dir").map(String::as_str), &state.root);
-    let res = tokio::task::spawn_blocking(move || scan_all_runtime_agents(Some(&dir), None))
+    let mut res = tokio::task::spawn_blocking(move || scan_all_runtime_agents(Some(&dir), None))
         .await
         .unwrap_or_else(|_| scan_all_runtime_agents(Some(&state.root), None));
+    let (_, kiro_live, kiro_cfg_model) = tokio::task::spawn_blocking(crate::env_detect::probe_kiro_live_cached)
+        .await
+        .unwrap_or_else(|_| (None, crate::env_detect::KiroModelsOutput::default(), None));
+    if !kiro_live.models.is_empty() || kiro_cfg_model.is_some() {
+        if let Some(kiro_entry) = res.runtimes.get_mut("kiro") {
+            kiro_entry.models = crate::engine::expr::dedupe_strings(
+                kiro_live
+                    .models
+                    .into_iter()
+                    .chain(kiro_cfg_model)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
     json_resp(
         StatusCode::OK,
         json!({
@@ -1711,7 +1732,7 @@ async fn api_run_step(
 
     let extra_ctx = build_eval_extra_ctx(&workflow_doc, &vars, None);
     let resolved_prompt = build_step_prompt(&step, Some(&workflow_doc), &vars, &cwd_str, None, &[], Some(&extra_ctx), None);
-    let artifacts = check_step_artifacts(&step, &cwd_str, &vars, &read_file_disk, Some(&list_matches_disk), Some(&extra_ctx));
+    let pre_artifacts = check_step_artifacts(&step, &cwd_str, &vars, &check_file_disk, Some(&list_matches_disk), Some(&extra_ctx));
 
     let mut logs: Vec<String> = Vec::new();
     let mut waiting_human = Value::Null;
@@ -1761,6 +1782,18 @@ async fn api_run_step(
         }
         herdr_res = hr;
     }
+
+    let artifacts = check_step_artifacts(&step, &cwd_str, &vars, &check_file_disk, Some(&list_matches_disk), Some(&extra_ctx));
+    if mode == "live" && step_ok && waiting_human.is_null() && !artifacts.missing_outputs.is_empty() {
+        let miss: Vec<String> = artifacts
+            .missing_outputs
+            .iter()
+            .map(|m| format!("{} ({})", m.name, m.path))
+            .collect();
+        step_ok = false;
+        logs.push(format!("Required output file(s) missing on disk: {}", miss.join(", ")));
+    }
+    let _ = pre_artifacts;
 
     let mut gate_results = Vec::new();
     if let Some(gates) = step.get("verification").and_then(|v| v.as_array()) {
@@ -2027,10 +2060,107 @@ async fn api_resolve_variables(
     )
 }
 
+async fn api_artifacts_inspect(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let Some(doc) = payload.get("doc") else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "Missing workflow doc" }),
+        );
+    };
+    let step_id = payload
+        .get("stepId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if step_id.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "Missing stepId" }),
+        );
+    }
+    let raw_cwd = payload
+        .get("workingDir")
+        .or_else(|| payload.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let base_cwd = match raw_cwd {
+        Some(raw) => {
+            let exp = expand_user_path(raw);
+            if exp.is_absolute() {
+                exp
+            } else {
+                state.root.join(exp)
+            }
+        }
+        None => state.root.clone(),
+    };
+    let vars = payload
+        .get("variables")
+        .or_else(|| payload.get("varValues"))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let res = crate::engine::edges::inspect_step_artifacts(
+        doc,
+        &step_id,
+        &base_cwd.to_string_lossy(),
+        &vars,
+    );
+    json_resp(StatusCode::OK, res)
+}
+
+async fn api_artifacts_read(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let path = payload
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let raw_cwd = payload
+        .get("workingDir")
+        .or_else(|| payload.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let base_cwd = match raw_cwd {
+        Some(raw) => {
+            let exp = expand_user_path(raw);
+            if exp.is_absolute() {
+                exp
+            } else {
+                state.root.join(exp)
+            }
+        }
+        None => state.root.clone(),
+    };
+    let max_bytes = payload
+        .get("maxBytes")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(256 * 1024);
+    let res = crate::engine::edges::read_artifact_preview(
+        path,
+        Some(&base_cwd.to_string_lossy()),
+        max_bytes,
+    );
+    json_resp(StatusCode::OK, res)
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/variables/resolve", post(api_resolve_variables))
+        .route("/api/artifacts/inspect", post(api_artifacts_inspect))
+        .route("/api/artifacts/read", post(api_artifacts_read))
         .route("/api/herdr/status", any(api_herdr_status))
         .route("/api/checkpoint", any(api_checkpoint))
         .route("/api/triggers", any(api_triggers))

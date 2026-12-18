@@ -26,6 +26,7 @@ import {
 } from "react-native";
 import { z } from "zod";
 import {
+  type ArtifactFileInfo,
   type PassEdge,
   type ProviderSummary,
   type RunLogEntry,
@@ -35,6 +36,8 @@ import {
   type WorkflowDoc,
   type WorkflowStep,
   type WorkflowSummary,
+  workflowArtifactReadRpc,
+  workflowArtifactsInspectRpc,
   workflowEventsSub,
   workflowFsListRpc,
   workflowHumanDecisionRpc,
@@ -568,6 +571,8 @@ export function WorkflowCanvasCore({
   const sendHumanDecision = useRpc(workflowHumanDecisionRpc);
   const resolveVariablesRpc = useRpc(workflowResolveVariablesRpc);
   const listFs = useRpc(workflowFsListRpc);
+  const inspectStepArtifactsRpc = useRpc(workflowArtifactsInspectRpc);
+  const readArtifactRpc = useRpc(workflowArtifactReadRpc);
 
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
     fixedFilePath || initialFilePath,
@@ -587,6 +592,11 @@ export function WorkflowCanvasCore({
   const [liveSnapshot, setLiveSnapshot] = useState<RunSnapshot | null>(null);
   const [autoScheduleEnabled, setAutoScheduleEnabled] = useState<boolean>(true);
   const [logsExpanded, setLogsExpanded] = useState<boolean>(!compact);
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState<boolean>(false);
+  const [previewArtifact, setPreviewArtifact] = useState<{
+    kind: "input" | "output";
+    info: ArtifactFileInfo;
+  } | null>(null);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [triggersModalOpen, setTriggersModalOpen] = useState(false);
@@ -883,6 +893,52 @@ export function WorkflowCanvasCore({
     return liveSnapshot;
   }, [liveSnapshot, doc, activeFilePath]);
 
+  const activeFilesStep = useMemo(() => {
+    if (!doc?.steps?.length) return null;
+    if (selectedStepId) {
+      const found = doc.steps.find((s) => s.id === selectedStepId);
+      if (found) return found;
+    }
+    return doc.steps[0] ?? null;
+  }, [doc, selectedStepId]);
+
+  const varValuesSig = useMemo(() => JSON.stringify(varValues), [varValues]);
+  const artifactsQuery = useQuery({
+    queryKey: [
+      "agenticworkflow",
+      "artifacts-inspect",
+      workspaceKey,
+      activeFilesStep?.id ?? "",
+      varValuesSig,
+      activeSnapshot?.updatedAt ?? "",
+    ],
+    queryFn: () =>
+      inspectStepArtifactsRpc({
+        workspaceId,
+        cwd: effectiveCwd,
+        doc: doc!,
+        stepId: activeFilesStep!.id,
+        varValues,
+      }),
+    enabled: Boolean(doc && activeFilesStep && filesDrawerOpen),
+  });
+
+  const artifactPreviewQuery = useQuery({
+    queryKey: [
+      "agenticworkflow",
+      "artifact-read",
+      workspaceKey,
+      previewArtifact?.info.resolvedPath ?? "",
+    ],
+    queryFn: () =>
+      readArtifactRpc({
+        workspaceId,
+        cwd: effectiveCwd,
+        path: previewArtifact!.info.resolvedPath,
+      }),
+    enabled: Boolean(previewArtifact?.info.resolvedPath),
+  });
+
   const isRunning =
     activeSnapshot?.status === "running" || activeSnapshot?.status === "waiting_human";
 
@@ -894,10 +950,14 @@ export function WorkflowCanvasCore({
     return cp.workflowId === doc.metadata?.id || (Boolean(activeFilePath) && cp.filePath === activeFilePath);
   }, [isRunning, activeSnapshot?.resumable, listQuery.data?.resumable, doc, activeFilePath]);
 
+  const stopRequestedDuringStartRef = useRef(false);
+
   const runMutation = useMutation({
     mutationFn: (opts: { startStepId?: string; resume?: boolean }) => {
       if (!doc) throw new Error("No workflow loaded");
+      stopRequestedDuringStartRef.current = false;
       return runWorkflow({
+        workspaceKey,
         workspaceId,
         cwd: effectiveCwd,
         filePath: activeFilePath,
@@ -912,18 +972,35 @@ export function WorkflowCanvasCore({
     onSuccess: (res) => {
       setLiveSnapshot(res.snapshot);
       setLogsExpanded(true);
+      if (stopRequestedDuringStartRef.current) {
+        stopRequestedDuringStartRef.current = false;
+        void stopWorkflow({ runId: res.runId, workspaceKey }).then((stopped) => {
+          if (stopped?.snapshot) setLiveSnapshot(stopped.snapshot);
+        });
+      }
     },
     onError: (err) => {
+      stopRequestedDuringStartRef.current = false;
       toast.error(err instanceof Error ? err.message : "Failed to start workflow run");
     },
   });
 
   const stopMutation = useMutation({
-    mutationFn: () =>
-      stopWorkflow({
+    mutationFn: () => {
+      if (runMutation.isPending) {
+        stopRequestedDuringStartRef.current = true;
+      }
+      return stopWorkflow({
         runId: activeSnapshot?.runId,
         workspaceKey,
-      }),
+      });
+    },
+    onSuccess: (res) => {
+      if (res?.snapshot) {
+        setLiveSnapshot(res.snapshot);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["agenticworkflow", "list"] });
+    },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to stop workflow");
     },
@@ -1202,8 +1279,58 @@ export function WorkflowCanvasCore({
     [compact, theme.colors],
   );
 
+  const formatArtifactSize = (bytes?: number | null): string => {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const openStepFilesDrawer = (stepId: string) => {
+    handleSelectStep(stepId);
+    setFilesDrawerOpen(true);
+  };
+
   const renderStepActions = (step: WorkflowStep, st: StepStatus) => {
     const stepAgent = activeSnapshot?.stepAgents?.[step.id];
+    const inCount = (step.inputs || []).length;
+    const outCount = (step.outputs || []).length;
+    const hasArtifacts = inCount + outCount > 0;
+    const filesBtn = hasArtifacts ? (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`View input and output files for ${step.name || step.id}`}
+        onPress={() => openStepFilesDrawer(step.id)}
+        style={{
+          paddingVertical: 4,
+          paddingHorizontal: 7,
+          borderRadius: 6,
+          backgroundColor:
+            filesDrawerOpen && activeFilesStep?.id === step.id
+              ? theme.colors.accent
+              : theme.colors.surface2,
+          borderWidth: 1,
+          borderColor:
+            filesDrawerOpen && activeFilesStep?.id === step.id
+              ? theme.colors.accent
+              : theme.colors.border,
+          alignItems: "center",
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 10,
+            fontWeight: "600",
+            color:
+              filesDrawerOpen && activeFilesStep?.id === step.id
+                ? theme.colors.accentForeground
+                : theme.colors.foregroundMuted,
+          }}
+        >
+          {`Files ${inCount}/${outCount}`}
+        </Text>
+      </Pressable>
+    ) : null;
     const humanPrompt =
       activeSnapshot?.humanPrompts?.[step.id]?.message ||
       step.verification?.find((v) => v.type === "human")?.message ||
@@ -1305,7 +1432,8 @@ export function WorkflowCanvasCore({
                 ✕ Reject
               </Text>
             </Pressable>
-            {stepAgent?.agentId && (
+            {filesBtn}
+        {stepAgent?.agentId && (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => handleOpenAgent(stepAgent.agentId)}
@@ -1399,6 +1527,7 @@ export function WorkflowCanvasCore({
               </Text>
             </View>
           )}
+          {filesBtn}
           {canMarkManualDone && (
             <Pressable
               accessibilityRole="button"
@@ -1480,6 +1609,7 @@ export function WorkflowCanvasCore({
             {actionMeta.label}
           </Text>
         </Pressable>
+        {filesBtn}
         {stepAgent?.agentId && (
           <Pressable
             accessibilityRole="button"
@@ -2916,6 +3046,230 @@ export function WorkflowCanvasCore({
         )}
       </View>
 
+      {/* Step Input/Output Files Drawer */}
+      {doc && activeFilesStep && (
+        <View
+          style={{
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setFilesDrawerOpen((v) => !v)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: compact ? 10 : 14,
+              paddingVertical: 7,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+              <Icon name="FolderGit2" size={13} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}
+              >
+                {`Step Files · ${activeFilesStep.name || activeFilesStep.id}`}
+              </Text>
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                  borderRadius: 99,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+                  {`In ${(activeFilesStep.inputs || []).length} · Out ${(activeFilesStep.outputs || []).length}`}
+                </Text>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              {filesDrawerOpen && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh step files"
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    void artifactsQuery.refetch();
+                  }}
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+                    {artifactsQuery.isFetching ? "Refreshing…" : "Refresh"}
+                  </Text>
+                </Pressable>
+              )}
+              <Icon
+                name={filesDrawerOpen ? "ChevronDown" : "ChevronUp"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+            </View>
+          </Pressable>
+
+          {filesDrawerOpen && (
+            <ScrollView
+              style={{
+                maxHeight: compact ? 165 : 210,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              }}
+              contentContainerStyle={{ padding: 10, gap: 10 }}
+            >
+              {artifactsQuery.isLoading ? (
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  Checking input & output files on disk…
+                </Text>
+              ) : (
+                (["input", "output"] as const).map((kind) => {
+                  const list =
+                    kind === "input"
+                      ? (artifactsQuery.data?.inputs ?? [])
+                      : (artifactsQuery.data?.outputs ?? []);
+                  return (
+                    <View key={kind} style={{ gap: 5 }}>
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.colors.foregroundMuted,
+                          textTransform: "uppercase",
+                        }}
+                      >
+                        {kind === "input"
+                          ? `Input Files (${list.length})`
+                          : `Output Files (${list.length})`}
+                      </Text>
+                      {list.length === 0 ? (
+                        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                          {kind === "input" ? "No input files declared." : "No output files declared."}
+                        </Text>
+                      ) : (
+                        list.map((art, aIdx) => {
+                          const sz = formatArtifactSize(art.sizeBytes);
+                          const badgeColor = art.exists
+                            ? theme.colors.statusSuccess
+                            : kind === "input" && art.required === false
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.statusWarning;
+                          const badgeText = art.exists
+                            ? sz
+                              ? `✓ ${sz}`
+                              : "✓ Exists"
+                            : kind === "input" && art.required === false
+                              ? "○ Optional"
+                              : "○ Missing";
+                          return (
+                            <Pressable
+                              key={`${kind}-${art.name}-${aIdx}`}
+                              accessibilityRole="button"
+                              onPress={() => setPreviewArtifact({ kind, info: art })}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                paddingHorizontal: 10,
+                                paddingVertical: 7,
+                                borderRadius: 7,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              }}
+                            >
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: "700",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    {art.displayName || art.name}
+                                  </Text>
+                                  {art.mode === "update" && (
+                                    <Text
+                                      style={{
+                                        fontSize: 9,
+                                        fontWeight: "700",
+                                        color: theme.colors.accent,
+                                      }}
+                                    >
+                                      update
+                                    </Text>
+                                  )}
+                                  {art.from ? (
+                                    <Text
+                                      numberOfLines={1}
+                                      style={{
+                                        fontSize: 9,
+                                        color: theme.colors.foregroundMuted,
+                                      }}
+                                    >
+                                      {`← ${art.from}`}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                                <Text
+                                  numberOfLines={1}
+                                  style={{
+                                    fontSize: 10,
+                                    fontFamily: "monospace",
+                                    color: theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  {art.relativePath || art.resolvedPath}
+                                </Text>
+                              </View>
+                              <View
+                                style={{
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: 99,
+                                  backgroundColor: theme.colors.surface2,
+                                  borderWidth: 1,
+                                  borderColor: badgeColor,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: "700",
+                                    color: badgeColor,
+                                  }}
+                                >
+                                  {badgeText}
+                                </Text>
+                              </View>
+                            </Pressable>
+                          );
+                        })
+                      )}
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+          )}
+        </View>
+      )}
+
       {/* Bottom Execution Log Console */}
       <View
         style={{
@@ -3057,6 +3411,139 @@ export function WorkflowCanvasCore({
       </View>
 
       {/* Workflow File Picker Modal */}
+      <Modal
+        open={Boolean(previewArtifact)}
+        onOpenChange={(open) => {
+          if (!open) setPreviewArtifact(null);
+        }}
+        title={
+          previewArtifact
+            ? `${previewArtifact.kind === "input" ? "Input" : "Output"}: ${previewArtifact.info.displayName || previewArtifact.info.name}`
+            : "File Preview"
+        }
+      >
+        <Modal.Content>
+        {previewArtifact && (
+          <View style={{ gap: 10, minHeight: 220, maxHeight: 520 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 7,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text
+                selectable
+                numberOfLines={2}
+                style={{
+                  flex: 1,
+                  fontSize: 11,
+                  fontFamily: "monospace",
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {previewArtifact.info.resolvedPath}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void artifactPreviewQuery.refetch()}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foreground }}>
+                  Reload
+                </Text>
+              </Pressable>
+            </View>
+
+            {artifactPreviewQuery.isLoading ? (
+              <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                Loading file…
+              </Text>
+            ) : !artifactPreviewQuery.data?.exists ? (
+              <View
+                style={{
+                  padding: 14,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface2,
+                  gap: 4,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.statusWarning }}>
+                  File not found on disk yet
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  Expected path: {previewArtifact.info.resolvedPath}
+                </Text>
+              </View>
+            ) : artifactPreviewQuery.data?.isBinary ? (
+              <View
+                style={{
+                  padding: 14,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  gap: 4,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}>
+                  Binary file ({formatArtifactSize(artifactPreviewQuery.data.sizeBytes) || "present on disk"})
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  Text preview is not available for binary files. Path is selectable above.
+                </Text>
+              </View>
+            ) : (
+              <View style={{ flex: 1, minHeight: 180, maxHeight: 420, gap: 6 }}>
+                {artifactPreviewQuery.data?.truncated && (
+                  <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                    Showing first 256 KB ({formatArtifactSize(artifactPreviewQuery.data.sizeBytes)} total).
+                  </Text>
+                )}
+                <ScrollView
+                  style={{
+                    flex: 1,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                  contentContainerStyle={{ padding: 10 }}
+                >
+                  <Text
+                    selectable
+                    style={{
+                      fontSize: 11,
+                      lineHeight: 16,
+                      fontFamily: "monospace",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {artifactPreviewQuery.data?.content || "(empty file)"}
+                  </Text>
+                </ScrollView>
+              </View>
+            )}
+          </View>
+        )}
+        </Modal.Content>
+      </Modal>
       <WorkflowPickerModal
         theme={theme}
         title="Select Workflow"

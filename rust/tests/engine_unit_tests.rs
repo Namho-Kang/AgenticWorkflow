@@ -1246,3 +1246,273 @@ fn resolve_variable_sources_scans_dirs_files_and_validates() {
     let diags_bad = validate_workflow_doc(&doc_bad, None, &reg, None);
     assert!(diags_bad.iter().any(|d| d.code == "E_VARIABLE_SOURCE_TYPE"));
 }
+
+#[test]
+fn probe_kiro_live_parses_chat_list_models_stdout_stderr_and_bullets() {
+    let parsed_table = awf::env_detect::parse_kiro_list_models_output(
+        "Available models:\n* auto                  (default) - Models chosen by task\n│ claude-sonnet-4.5 │ 1.3x credits\n  claude-opus-4.5       2.2x credits\n  1. claude-haiku-4.5   0.4x credits\n",
+    );
+    assert_eq!(parsed_table.default_model.as_deref(), Some("auto"));
+    assert_eq!(
+        parsed_table.models,
+        vec![
+            "auto".to_string(),
+            "claude-sonnet-4.5".to_string(),
+            "claude-opus-4.5".to_string(),
+            "claude-haiku-4.5".to_string(),
+        ]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_kiro = tmp.path().join("kiro-cli");
+        std::fs::write(
+            &fake_kiro,
+            "#!/bin/sh\nif [ \"$1\" = \"chat\" ] && [ \"$2\" = \"--list-models\" ]; then\n  echo \"* claude-sonnet-4.5 (default)\" >&2\n  echo \"  claude-opus-4.5\" >&2\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_kiro).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_kiro, perms).unwrap();
+
+        let live = awf::env_detect::probe_kiro_live(fake_kiro.to_str().unwrap());
+        assert_eq!(live.default_model.as_deref(), Some("claude-sonnet-4.5"));
+        assert_eq!(
+            live.models,
+            vec!["claude-sonnet-4.5".to_string(), "claude-opus-4.5".to_string()]
+        );
+
+        // Agent files must NEVER pollute runtime model lists (agents only)
+        let kiro_agents_dir = tmp.path().join(".kiro/agents");
+        std::fs::create_dir_all(&kiro_agents_dir).unwrap();
+        std::fs::write(
+            kiro_agents_dir.join("analyst.md"),
+            "---\nname: analyst\nmodel: bogus-agent-file-model\n---\nPrompt",
+        )
+        .unwrap();
+        let scanned = awf::env_detect::scan_all_runtime_agents(Some(tmp.path()), Some(tmp.path()));
+        let kiro_scan = scanned.runtimes.get("kiro").unwrap();
+        assert_eq!(kiro_scan.agents, vec!["analyst".to_string()]);
+        assert!(kiro_scan.models.is_empty());
+
+        // ACP protocol model discovery (initialize -> session/new -> availableModels)
+        let fake_acp = tmp.path().join("fake-acp");
+        std::fs::write(
+            &fake_acp,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"initialize\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *\"session/new\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"claude-sonnet-4.5\",\"availableModels\":[{\"modelId\":\"auto\"},{\"modelId\":\"claude-sonnet-4.5\"},{\"modelId\":\"claude-opus-4.5\"}]}}}' ; exit 0 ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        let mut p2 = std::fs::metadata(&fake_acp).unwrap().permissions();
+        p2.set_mode(0o755);
+        std::fs::set_permissions(&fake_acp, p2).unwrap();
+
+        let acp_res = awf::env_detect::probe_acp_models(fake_acp.to_str().unwrap(), &["acp"], Some(tmp.path()));
+        assert_eq!(acp_res.default_model.as_deref(), Some("claude-sonnet-4.5"));
+        assert_eq!(
+            acp_res.models,
+            vec![
+                "auto".to_string(),
+                "claude-sonnet-4.5".to_string(),
+                "claude-opus-4.5".to_string()
+            ]
+        );
+
+        // Codex interactive app-server JSON-RPC handshake (initialize -> initialized -> model/list)
+        let fake_codex = tmp.path().join("fake-codex");
+        std::fs::write(
+            &fake_codex,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"method\\\":\\\"initialize\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}' ;;\n    *\"\\\"method\\\":\\\"model/list\\\"\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"id\":\"gpt-5.4\",\"isDefault\":true,\"supportedReasoningEfforts\":[\"low\",\"medium\",\"high\",\"xhigh\"]},{\"id\":\"gpt-5.4-mini\"}]}}' ; exit 0 ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        let mut p3 = std::fs::metadata(&fake_codex).unwrap().permissions();
+        p3.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, p3).unwrap();
+
+        let codex_res = awf::env_detect::probe_codex_app_server_models(fake_codex.to_str().unwrap(), "0.4");
+        assert_eq!(codex_res.default_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(codex_res.models, vec!["gpt-5.4".to_string(), "gpt-5.4-mini".to_string()]);
+        assert_eq!(
+            codex_res.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string(), "xhigh".to_string()]
+        );
+
+        // Claude interactive control_request handshake (initialize -> control_response)
+        let fake_claude = tmp.path().join("fake-claude");
+        std::fs::write(
+            &fake_claude,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"control_request\"*) echo '{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[{\"value\":\"claude-opus-5-5\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"max\"]},{\"value\":\"claude-sonnet-5-5\"}]}}}' ; exit 0 ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        let mut p4 = std::fs::metadata(&fake_claude).unwrap().permissions();
+        p4.set_mode(0o755);
+        std::fs::set_permissions(&fake_claude, p4).unwrap();
+
+        let (c_models, c_efforts) = awf::env_detect::probe_claude_live(fake_claude.to_str().unwrap());
+        assert_eq!(c_models, vec!["claude-opus-5-5".to_string(), "claude-sonnet-5-5".to_string()]);
+        assert_eq!(
+            c_efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string(), "max".to_string()]
+        );
+    }
+}
+
+#[test]
+fn output_var_in_dir_path_and_embedded_skills_are_up_to_date() {
+    assert!(awf::spec::SKILL_AUTHOR_MD.contains("variableSources"));
+    assert!(awf::spec::SKILL_AUTHOR_MD.contains("dir: features/{feature}"));
+    assert!(awf::spec::SKILL_RUNNER_MD.contains("variableSources"));
+    assert!(awf::spec::SKILL_RUNNER_MD.contains("Never mark a step `passed` if any declared output file is missing on disk"));
+
+    let bad_doc = json!({
+        "specVersion": "0.4",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "var-test", "name": "Var Test" },
+        "workspace": {
+            "variables": ["feature"],
+            "variableSources": { "feature": { "dir": "./features", "type": "dirs" } }
+        },
+        "steps": [{
+            "id": "design",
+            "trigger": { "type": "manual" },
+            "executor": { "agent": "architect", "model": "orchestrator", "effort": "medium" },
+            "instructions": "Write design",
+            "outputs": [
+                { "name": "features/{feature}/design.md" },
+                { "name": "spec.md", "dir": "docs/{missing_var}" }
+            ],
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let reg = awf::spec::load_runtime_registry(None, None).unwrap();
+    let diags = awf::yaml_doc::validate_workflow_doc(&bad_doc, None, &reg, None);
+    assert!(diags.iter().any(|d| d.code == "E_OUTPUT_PATH_IN_NAME"));
+    assert!(diags.iter().any(|d| d.code == "W_UNDECLARED_VAR" && d.path.contains("spec.md.dir")));
+
+    let good_doc = json!({
+        "specVersion": "0.4",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "var-good", "name": "Var Good" },
+        "workspace": {
+            "variables": ["feature"],
+            "variableSources": { "feature": { "dir": "./features", "type": "dirs" } }
+        },
+        "steps": [{
+            "id": "design",
+            "trigger": { "type": "manual" },
+            "executor": { "agent": "architect", "model": "orchestrator", "effort": "medium" },
+            "instructions": "Write design",
+            "outputs": [{ "name": "design.md", "dir": "features/{feature}" }],
+            "transitions": { "on_pass": { "goto": "END" } }
+        }]
+    });
+    let good_diags = awf::yaml_doc::validate_workflow_doc(&good_doc, None, &reg, None);
+    assert!(
+        !good_diags.iter().any(|d| d.severity == "error" || d.code == "W_UNDECLARED_VAR"),
+        "Unexpected diagnostics: {good_diags:?}"
+    );
+    let prof = reg.pointer("/runtimes/claude-code").unwrap();
+    let plan = awf::installer::generate_install_plan(&good_doc, "specVersion: \"0.4\"\n", prof, Some(&reg));
+    let step_cmd = plan.files.iter().find(|f| f.path.contains("wf-var-good-design")).unwrap();
+    assert!(step_cmd.content.contains("scan dirs in ./features"));
+    assert!(step_cmd.content.contains("missing output files MUST fail the step"));
+}
+
+#[test]
+fn inspect_step_artifacts_and_read_artifact_preview_handle_vars_upstream_from_and_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let feat_dir = tmp.path().join("features").join("auth");
+    std::fs::create_dir_all(&feat_dir).unwrap();
+    std::fs::write(feat_dir.join("design.md"), "# Auth Design\n\nDetails here.\n").unwrap();
+    std::fs::write(feat_dir.join("deck_auth.pptx"), b"PK\x03\x04\x00\x00binary-pptx").unwrap();
+
+    let doc = json!({
+        "specVersion": "0.4",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "art-test", "name": "Art Test" },
+        "workspace": {
+            "variables": ["feature"]
+        },
+        "steps": [
+            {
+                "id": "design",
+                "name": "Design",
+                "outputs": [
+                    { "name": "design.md", "dir": "features/{feature}" },
+                    { "name": "deck_{feature}.pptx", "dir": "features/{feature}" }
+                ],
+                "transitions": { "on_pass": { "goto": "review" } }
+            },
+            {
+                "id": "review",
+                "name": "Review",
+                "inputs": [
+                    { "name": "design.md", "from": "steps.design.outputs.design.md" }
+                ],
+                "outputs": [
+                    { "name": "review_{feature}.md", "dir": "features/{feature}" }
+                ],
+                "transitions": { "on_pass": { "goto": "END" } }
+            }
+        ]
+    });
+
+    let mut vars = serde_json::Map::new();
+    vars.insert("feature".into(), json!("auth"));
+
+    let design_info = awf::engine::edges::inspect_step_artifacts(
+        &doc,
+        "design",
+        tmp.path().to_str().unwrap(),
+        &vars,
+    );
+    assert_eq!(design_info["ok"], json!(true));
+    let design_outs = design_info["outputs"].as_array().unwrap();
+    assert_eq!(design_outs.len(), 2);
+    assert_eq!(design_outs[0]["exists"], json!(true));
+    assert_eq!(design_outs[0]["isBinary"], json!(false));
+    assert_eq!(design_outs[0]["relativePath"], json!("features/auth/design.md"));
+    assert_eq!(design_outs[1]["exists"], json!(true));
+    assert_eq!(design_outs[1]["isBinary"], json!(true));
+    assert_eq!(design_outs[1]["displayName"], json!("deck_auth.pptx"));
+
+    let review_info = awf::engine::edges::inspect_step_artifacts(
+        &doc,
+        "review",
+        tmp.path().to_str().unwrap(),
+        &vars,
+    );
+    let rev_ins = review_info["inputs"].as_array().unwrap();
+    let rev_outs = review_info["outputs"].as_array().unwrap();
+    // Inherited upstream producer `dir: features/{feature}` via `from`!
+    assert_eq!(rev_ins[0]["exists"], json!(true));
+    assert_eq!(rev_ins[0]["relativePath"], json!("features/auth/design.md"));
+    assert_eq!(rev_outs[0]["exists"], json!(false));
+    assert_eq!(rev_outs[0]["relativePath"], json!("features/auth/review_auth.md"));
+
+    let text_prev = awf::engine::edges::read_artifact_preview(
+        rev_ins[0]["resolvedPath"].as_str().unwrap(),
+        None,
+        65536,
+    );
+    assert_eq!(text_prev["ok"], json!(true));
+    assert_eq!(text_prev["exists"], json!(true));
+    assert_eq!(text_prev["isBinary"], json!(false));
+    assert!(text_prev["content"].as_str().unwrap().contains("# Auth Design"));
+
+    let bin_prev = awf::engine::edges::read_artifact_preview(
+        design_outs[1]["resolvedPath"].as_str().unwrap(),
+        None,
+        65536,
+    );
+    assert_eq!(bin_prev["exists"], json!(true));
+    assert_eq!(bin_prev["isBinary"], json!(true));
+
+    let miss_prev = awf::engine::edges::read_artifact_preview(
+        rev_outs[0]["resolvedPath"].as_str().unwrap(),
+        None,
+        65536,
+    );
+    assert_eq!(miss_prev["exists"], json!(false));
+}

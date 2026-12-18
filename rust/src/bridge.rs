@@ -3,7 +3,7 @@ use crate::engine::checkpoint::{
     save_checkpoint, CanonicalCheckpoint,
 };
 use crate::engine::cron::{format_minute_bucket, matches_cron};
-use crate::engine::edges::find_cli_on_path;
+use crate::engine::edges::settle_active_step_statuses;
 use crate::engine::executors::{
     AgentExecRequest, AgentExecResult, StepExecutor, StepExecutorCallbacks,
 };
@@ -12,11 +12,11 @@ use crate::engine::runner::{
     HumanGateDecision, HumanGateRequest, RunnerCallbacks, RuntimeEvent, StepEscalationInfo,
     WorkflowRunOptions,
 };
-use crate::env_detect::{probe_kiro_live, scan_all_runtime_agents, scan_workspace_lists};
+use crate::env_detect::{probe_kiro_live_cached, scan_all_runtime_agents, scan_workspace_lists};
 use crate::installer::install_workflow_to_target;
 use crate::triggers::{discover_triggerable_workflows, normalize_webhook_path};
 use crate::yaml_doc::{
-    atomic_write, discover_workflows, expand_user_path, home_dir, normalize_workflow_doc,
+    atomic_write, discover_workflows, expand_user_path, normalize_workflow_doc,
     parse_yaml_to_json, slugify_workflow_id, stringify_yaml, validate_workflow_doc,
 };
 use async_trait::async_trait;
@@ -86,7 +86,6 @@ pub struct BridgeState {
     active_runs: Mutex<HashMap<String, Arc<WorkspaceRunControl>>>,
     last_snapshots: Mutex<HashMap<String, PaseoRunSnapshot>>,
     webhook_base_url: Mutex<Option<String>>,
-    cached_kiro: Mutex<Option<(Instant, Value)>>,
 }
 
 impl BridgeState {
@@ -100,7 +99,6 @@ impl BridgeState {
             active_runs: Mutex::new(HashMap::new()),
             last_snapshots: Mutex::new(HashMap::new()),
             webhook_base_url: Mutex::new(None),
-            cached_kiro: Mutex::new(None),
         })
     }
 
@@ -273,27 +271,37 @@ impl StepExecutor for PaseoBridgeExecutor {
         self.ctrl.active_calls.lock().unwrap().remove(&call_id);
 
         match rpc_res {
-            Ok(v) => AgentExecResult {
-                ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
-                output_text: v
-                    .get("outputText")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                stderr: String::new(),
-                error: v
-                    .get("error")
-                    .and_then(|x| x.as_str())
-                    .map(String::from),
-                terminal_address: v
-                    .get("agentId")
-                    .and_then(|x| x.as_str())
-                    .map(String::from),
-                manual_override: v
-                    .get("manualOverride")
+            Ok(v) => {
+                let canceled_by_user = v
+                    .get("canceledByUser")
                     .and_then(|x| x.as_bool())
-                    .unwrap_or(false),
-            },
+                    .unwrap_or(false);
+                if canceled_by_user {
+                    is_aborted.store(true, Ordering::SeqCst);
+                }
+                AgentExecResult {
+                    ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
+                    output_text: v
+                        .get("outputText")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    stderr: String::new(),
+                    error: v
+                        .get("error")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    terminal_address: v
+                        .get("agentId")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    manual_override: v
+                        .get("manualOverride")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    canceled_by_user,
+                }
+            }
             Err(e) => AgentExecResult {
                 ok: false,
                 error: Some(e),
@@ -470,6 +478,8 @@ impl RunnerCallbacks for PaseoRunnerCallbacks {
                 "run.completed" => {
                     snap.status = "completed".to_string();
                     snap.resumable = false;
+                    settle_active_step_statuses(&mut snap.step_status, "idle");
+                    snap.human_prompts.clear();
                     snap.logs.push(json!({
                         "ts": event.timestamp,
                         "stepId": Value::Null,
@@ -480,6 +490,8 @@ impl RunnerCallbacks for PaseoRunnerCallbacks {
                 }
                 "run.aborted" => {
                     snap.status = "aborted".to_string();
+                    settle_active_step_statuses(&mut snap.step_status, "idle");
+                    snap.human_prompts.clear();
                     let has_done = !self
                         .ctrl
                         .checkpoint_cp_cache
@@ -488,10 +500,40 @@ impl RunnerCallbacks for PaseoRunnerCallbacks {
                         .completed_steps
                         .is_empty();
                     snap.resumable = has_done;
+                    let reason = event
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("reason"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty());
+                    let already_logged = snap
+                        .logs
+                        .last()
+                        .and_then(|l| l.get("msg"))
+                        .and_then(|v| v.as_str())
+                        .map(|m| m.starts_with("Workflow stopped"))
+                        .unwrap_or(false);
+                    if !already_logged {
+                        let msg = match reason {
+                            Some(r) if !r.eq_ignore_ascii_case("aborted") => {
+                                format!("Workflow stopped: {r}")
+                            }
+                            _ => "Workflow stopped.".to_string(),
+                        };
+                        snap.logs.push(json!({
+                            "ts": event.timestamp,
+                            "stepId": Value::Null,
+                            "msg": msg,
+                            "level": "warn",
+                        }));
+                    }
                     save_cp = true;
                 }
                 "run.failed" => {
                     snap.status = "failed".to_string();
+                    settle_active_step_statuses(&mut snap.step_status, "idle");
+                    snap.human_prompts.clear();
                     let has_done = !self
                         .ctrl
                         .checkpoint_cp_cache
@@ -597,6 +639,35 @@ impl RunnerCallbacks for PaseoRunnerCallbacks {
     }
 }
 
+fn abort_workspace_run_ctrl(bridge: &BridgeState, ctrl: &WorkspaceRunControl, reason: &str) {
+    ctrl.aborted.store(true, Ordering::SeqCst);
+    let h_keys: Vec<String> = ctrl.human_waiters.lock().unwrap().keys().cloned().collect();
+    for k in h_keys {
+        if let Some(tx) = ctrl.human_waiters.lock().unwrap().remove(&k) {
+            let _ = tx.send(HumanGateDecision {
+                decision: "abort".to_string(),
+                outcome: Some("abort".to_string()),
+                comment: reason.to_string(),
+            });
+        }
+    }
+    let e_keys: Vec<String> = ctrl.esc_waiters.lock().unwrap().keys().cloned().collect();
+    for k in e_keys {
+        if let Some(tx) = ctrl.esc_waiters.lock().unwrap().remove(&k) {
+            let _ = tx.send(EscalationDecision::Abort {
+                reason: reason.to_string(),
+            });
+        }
+    }
+    let call_ids: Vec<String> = ctrl.active_calls.lock().unwrap().keys().cloned().collect();
+    for cid in call_ids {
+        bridge.send_notification(
+            "executor.cancel_call",
+            json!({ "callId": cid, "reason": reason }),
+        );
+    }
+}
+
 async fn start_workspace_run(bridge: Arc<BridgeState>, params: Value) -> Result<Value, String> {
     let ws_key = params
         .get("workspaceKey")
@@ -661,25 +732,7 @@ async fn start_workspace_run(bridge: Arc<BridgeState>, params: Value) -> Result<
 
     // Abort existing active controller for this workspace
     if let Some(prev) = bridge.active_runs.lock().unwrap().remove(&ws_key) {
-        prev.aborted.store(true, Ordering::SeqCst);
-        let h_keys: Vec<String> = prev.human_waiters.lock().unwrap().keys().cloned().collect();
-        for k in h_keys {
-            if let Some(tx) = prev.human_waiters.lock().unwrap().remove(&k) {
-                let _ = tx.send(HumanGateDecision {
-                    decision: "abort".to_string(),
-                    outcome: Some("abort".to_string()),
-                    comment: "Superseded".to_string(),
-                });
-            }
-        }
-        let e_keys: Vec<String> = prev.esc_waiters.lock().unwrap().keys().cloned().collect();
-        for k in e_keys {
-            if let Some(tx) = prev.esc_waiters.lock().unwrap().remove(&k) {
-                let _ = tx.send(EscalationDecision::Abort {
-                    reason: "Superseded".to_string(),
-                });
-            }
-        }
+        abort_workspace_run_ctrl(&bridge, &prev, "Superseded");
     }
 
     let wf_id = doc
@@ -1095,6 +1148,52 @@ async fn handle_inbound_rpc(
                 "resolvedDirs": resolved.resolved_dirs,
             }))
         }
+        "artifacts.inspect" => {
+            let Some(doc) = params.get("doc") else {
+                return Err("Missing workflow doc".to_string());
+            };
+            let step_id = params
+                .get("stepId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if step_id.is_empty() {
+                return Err("Missing stepId".to_string());
+            }
+            let base_cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(".");
+            let vars = params
+                .get("varValues")
+                .or_else(|| params.get("variables"))
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            Ok(crate::engine::edges::inspect_step_artifacts(
+                doc, step_id, base_cwd, &vars,
+            ))
+        }
+        "artifacts.read" => {
+            let path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let base_cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let max_bytes = params
+                .get("maxBytes")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(256 * 1024);
+            Ok(crate::engine::edges::read_artifact_preview(
+                path, base_cwd, max_bytes,
+            ))
+        }
         "env.scan" => {
             let cwd = PathBuf::from(params.get("cwd").and_then(|v| v.as_str()).unwrap_or("."));
             let cwd_c = cwd.clone();
@@ -1102,41 +1201,17 @@ async fn handle_inbound_rpc(
                 .await
                 .unwrap_or_else(|_| scan_all_runtime_agents(Some(&cwd), None));
 
-            let bridge_c = Arc::clone(&bridge);
-            let kiro_info = {
-                let cached = bridge_c.cached_kiro.lock().unwrap().clone();
-                if let Some((_ts, v)) = cached.filter(|(ts, _)| ts.elapsed() < Duration::from_secs(60)) {
-                    v
-                } else {
-                    let probe = tokio::task::spawn_blocking(move || {
-                        let bin = find_cli_on_path(&["kiro-cli", "kiro"]);
-                        let kiro_cli_bin = find_cli_on_path(&["kiro-cli"]);
-                        let live = kiro_cli_bin
-                            .as_deref()
-                            .map(probe_kiro_live)
-                            .unwrap_or(crate::env_detect::KiroModelsOutput {
-                                models: Vec::new(),
-                                default_model: None,
-                            });
-                        let home = home_dir();
-                        let cfg_model = std::fs::read_to_string(home.join(".kiro/settings/cli.json"))
-                            .ok()
-                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                            .and_then(|c| c.get("model").and_then(|v| v.as_str()).map(|s| s.trim().to_string()))
-                            .filter(|s| !s.is_empty());
-                        json!({
-                            "installed": bin.is_some(),
-                            "bin": bin,
-                            "models": live.models,
-                            "defaultModel": cfg_model.or(live.default_model),
-                        })
-                    })
-                    .await
-                    .unwrap_or_else(|_| json!({ "installed": false, "models": [] }));
-                    *bridge_c.cached_kiro.lock().unwrap() = Some((Instant::now(), probe.clone()));
-                    probe
-                }
-            };
+            let kiro_info = tokio::task::spawn_blocking(move || {
+                let (bin, live, cfg_model) = probe_kiro_live_cached();
+                json!({
+                    "installed": bin.is_some(),
+                    "bin": bin,
+                    "models": live.models,
+                    "defaultModel": cfg_model.or(live.default_model),
+                })
+            })
+            .await
+            .unwrap_or_else(|_| json!({ "installed": false, "models": [] }));
             let ws_lists = scan_workspace_lists(Some(&cwd), None);
             Ok(json!({
                 "workspaceLists": ws_lists,
@@ -1229,53 +1304,90 @@ async fn handle_inbound_rpc(
         "run.start" => start_workspace_run(bridge, params).await,
         "run.stop" => {
             let ws_key = params.get("workspaceKey").and_then(|v| v.as_str()).unwrap_or("default");
-            let req_run_id = params.get("runId").and_then(|v| v.as_str());
-            let ctrl_opt = bridge.active_runs.lock().unwrap().get(ws_key).cloned();
+            let req_run_id = params.get("runId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let ctrl_opt = find_active_run_ctrl(&bridge, ws_key, req_run_id);
             if let Some(ctrl) = ctrl_opt {
-                if req_run_id.map(|r| r == ctrl.run_id).unwrap_or(true) {
-                    ctrl.aborted.store(true, Ordering::SeqCst);
-                    let h_keys: Vec<String> = ctrl.human_waiters.lock().unwrap().keys().cloned().collect();
-                    for k in h_keys {
-                        if let Some(tx) = ctrl.human_waiters.lock().unwrap().remove(&k) {
-                            let _ = tx.send(HumanGateDecision {
-                                decision: "abort".to_string(),
-                                outcome: Some("abort".to_string()),
-                                comment: "Stopped by user".to_string(),
-                            });
-                        }
-                    }
-                    let e_keys: Vec<String> = ctrl.esc_waiters.lock().unwrap().keys().cloned().collect();
-                    for k in e_keys {
-                        if let Some(tx) = ctrl.esc_waiters.lock().unwrap().remove(&k) {
-                            let _ = tx.send(EscalationDecision::Abort {
-                                reason: "Stopped by user".to_string(),
-                            });
-                        }
-                    }
-                    let call_ids: Vec<String> = ctrl.active_calls.lock().unwrap().keys().cloned().collect();
-                    for cid in call_ids {
-                        bridge.send_notification("executor.cancel_call", json!({ "callId": cid, "reason": "Stopped by user" }));
-                    }
-                    let snap = {
-                        let mut s = ctrl.snapshot.lock().unwrap();
-                        s.status = "aborted".to_string();
-                        s.resumable = true;
-                        s.human_prompts.clear();
-                        s.updated_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                        s.clone()
+                abort_workspace_run_ctrl(&bridge, &ctrl, "Stopped by user");
+                let has_done = !ctrl
+                    .checkpoint_cp_cache
+                    .lock()
+                    .unwrap()
+                    .completed_steps
+                    .is_empty();
+                let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let snap = {
+                    let mut s = ctrl.snapshot.lock().unwrap();
+                    s.status = "aborted".to_string();
+                    settle_active_step_statuses(&mut s.step_status, "idle");
+                    s.resumable = has_done;
+                    s.human_prompts.clear();
+                    s.logs.push(json!({
+                        "ts": now_ts,
+                        "stepId": Value::Null,
+                        "msg": "Workflow stopped by user.",
+                        "level": "warn",
+                    }));
+                    s.updated_at = now_ts;
+                    s.clone()
+                };
+                {
+                    let mut cp = ctrl.checkpoint_cp_cache.lock().unwrap();
+                    cp.status = if has_done {
+                        "paused".to_string()
+                    } else {
+                        "failed".to_string()
                     };
-                    bridge.emit_snapshot(ws_key, snap);
-                    return Ok(json!({ "ok": true }));
+                    cp.step_status = snap.step_status.clone();
+                    cp.updated_at = snap.updated_at.clone();
+                    let _ = save_checkpoint(&ctrl.workspace_cwd, &cp);
                 }
+                bridge.emit_snapshot(&ctrl.workspace_key, snap.clone());
+                if ctrl.workspace_key != ws_key {
+                    bridge.emit_snapshot(ws_key, snap.clone());
+                }
+                return Ok(json!({ "ok": true, "snapshot": snap }));
             }
-            Ok(json!({ "ok": false }))
+            Ok(json!({ "ok": false, "snapshot": Value::Null }))
         }
         "run.reset" => {
             let ws_key = params.get("workspaceKey").and_then(|v| v.as_str()).unwrap_or("default");
-            if let Some(ctrl) = bridge.active_runs.lock().unwrap().remove(ws_key) {
-                ctrl.aborted.store(true, Ordering::SeqCst);
+            let req_run_id = params.get("runId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let ctrl_opt = {
+                let mut map = bridge.active_runs.lock().unwrap();
+                if let Some(c) = map.remove(ws_key) {
+                    Some(c)
+                } else {
+                    let found_key = req_run_id
+                        .and_then(|rid| {
+                            map.iter()
+                                .find(|(_, c)| c.run_id == rid)
+                                .map(|(k, _)| k.clone())
+                        })
+                        .or_else(|| {
+                            if map.len() == 1 {
+                                map.keys().next().cloned()
+                            } else {
+                                None
+                            }
+                        });
+                    found_key.and_then(|k| map.remove(&k))
+                }
+            };
+            let alt_key = ctrl_opt.as_ref().map(|c| c.workspace_key.clone());
+            if let Some(ctrl) = ctrl_opt {
+                abort_workspace_run_ctrl(&bridge, &ctrl, "Reset by user");
             }
-            let prev = bridge.last_snapshots.lock().unwrap().get(ws_key).cloned();
+            let prev = bridge
+                .last_snapshots
+                .lock()
+                .unwrap()
+                .get(ws_key)
+                .cloned()
+                .or_else(|| {
+                    alt_key
+                        .as_deref()
+                        .and_then(|k| bridge.last_snapshots.lock().unwrap().get(k).cloned())
+                });
             let clean = prev.map(|p| {
                 let mut reset_steps = Map::new();
                 for k in p.step_status.keys() {
@@ -1300,8 +1412,16 @@ async fn handle_inbound_rpc(
             });
             if let Some(ref snap) = clean {
                 bridge.emit_snapshot(ws_key, snap.clone());
+                if let Some(ref k) = alt_key {
+                    if k != ws_key {
+                        bridge.emit_snapshot(k, snap.clone());
+                    }
+                }
             } else {
                 bridge.last_snapshots.lock().unwrap().remove(ws_key);
+                if let Some(ref k) = alt_key {
+                    bridge.last_snapshots.lock().unwrap().remove(k);
+                }
             }
             Ok(json!({ "ok": true, "snapshot": clean }))
         }
@@ -1318,11 +1438,12 @@ async fn handle_inbound_rpc(
         }
         "run.human_decision" => {
             let ws_key = params.get("workspaceKey").and_then(|v| v.as_str()).unwrap_or("default");
+            let req_run_id = params.get("runId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let step_id = params.get("stepId").and_then(|v| v.as_str()).unwrap_or("");
             let decision = params.get("decision").and_then(|v| v.as_str()).unwrap_or("approve").to_string();
             let comment = params.get("comment").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-            let Some(ctrl) = bridge.active_runs.lock().unwrap().get(ws_key).cloned() else {
+            let Some(ctrl) = find_active_run_ctrl(&bridge, ws_key, req_run_id) else {
                 return Ok(json!({ "ok": false }));
             };
             if let Some(tx) = ctrl.human_waiters.lock().unwrap().remove(step_id) {
@@ -1340,7 +1461,10 @@ async fn handle_inbound_rpc(
                     if snap.human_prompts.is_empty() && snap.status == "waiting_human" {
                         snap.status = "running".to_string();
                     }
-                    bridge.emit_snapshot(ws_key, snap.clone());
+                    bridge.emit_snapshot(&ctrl.workspace_key, snap.clone());
+                    if ctrl.workspace_key != ws_key {
+                        bridge.emit_snapshot(ws_key, snap.clone());
+                    }
                 }
                 if decision == "approve" {
                     let _ = tx.send(EscalationDecision::Retry { comment });
@@ -1359,9 +1483,10 @@ async fn handle_inbound_rpc(
         }
         "run.mark_step_done" => {
             let ws_key = params.get("workspaceKey").and_then(|v| v.as_str()).unwrap_or("default");
+            let req_run_id = params.get("runId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let step_id = params.get("stepId").and_then(|v| v.as_str()).unwrap_or("");
             let outcome = params.get("outcome").and_then(|v| v.as_str()).unwrap_or("passed");
-            let Some(ctrl) = bridge.active_runs.lock().unwrap().get(ws_key).cloned() else {
+            let Some(ctrl) = find_active_run_ctrl(&bridge, ws_key, req_run_id) else {
                 return Ok(json!({ "ok": false }));
             };
             let call_ids: Vec<String> = ctrl
@@ -1385,6 +1510,27 @@ async fn handle_inbound_rpc(
         }
         other => Err(format!("Unknown bridge method: {other}")),
     }
+}
+
+fn find_active_run_ctrl(
+    bridge: &Arc<BridgeState>,
+    ws_key: &str,
+    req_run_id: Option<&str>,
+) -> Option<Arc<WorkspaceRunControl>> {
+    let map = bridge.active_runs.lock().unwrap();
+    map.get(ws_key)
+        .filter(|c| req_run_id.map(|r| r == c.run_id).unwrap_or(true))
+        .cloned()
+        .or_else(|| {
+            req_run_id.and_then(|rid| map.values().find(|c| c.run_id == rid).cloned())
+        })
+        .or_else(|| {
+            if req_run_id.is_none() && map.len() == 1 {
+                map.values().next().cloned()
+            } else {
+                None
+            }
+        })
 }
 
 fn handle_inbound_notification(bridge: &Arc<BridgeState>, method: &str, params: Value) {

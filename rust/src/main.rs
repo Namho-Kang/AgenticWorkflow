@@ -280,6 +280,26 @@ enum YamlAction {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    InspectArtifacts {
+        #[arg(long)]
+        step: String,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long = "doc-json")]
+        doc_json: Option<String>,
+        #[arg(long = "vars-json")]
+        vars_json: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    ReadArtifact {
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long = "max-bytes", default_value_t = 262144)]
+        max_bytes: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -997,6 +1017,50 @@ async fn main() {
             }
             YamlAction::LsDirs { path, cwd } => {
                 let res = awf::env_detect::list_directory_entries(path.as_deref().unwrap_or(""), &cwd);
+                println!("{}", serde_json::to_string(&res).unwrap());
+            }
+            YamlAction::InspectArtifacts {
+                step,
+                file,
+                doc_json,
+                vars_json,
+                cwd,
+            } => {
+                let doc = if let Some(raw) = doc_json {
+                    serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+                } else if let Some(fp) = file {
+                    std::fs::read_to_string(&fp)
+                        .ok()
+                        .and_then(|s| parse_yaml_to_json(&s).ok())
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    let raw = read_stdin_all();
+                    serde_json::from_str::<Value>(&raw)
+                        .or_else(|_| parse_yaml_to_json(&raw))
+                        .unwrap_or_else(|_| json!({}))
+                };
+                let vars = vars_json
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                let res = awf::engine::edges::inspect_step_artifacts(
+                    &doc,
+                    &step,
+                    &cwd.to_string_lossy(),
+                    &vars,
+                );
+                println!("{}", serde_json::to_string(&res).unwrap());
+            }
+            YamlAction::ReadArtifact {
+                path,
+                cwd,
+                max_bytes,
+            } => {
+                let res = awf::engine::edges::read_artifact_preview(
+                    &path,
+                    Some(&cwd.to_string_lossy()),
+                    max_bytes,
+                );
                 println!("{}", serde_json::to_string(&res).unwrap());
             }
         },

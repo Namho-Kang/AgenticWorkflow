@@ -1113,6 +1113,27 @@ export function validateBuilderDoc(doc) {
     diags.push({ severity: "error", path: "steps", message: "Workflow must have at least one step." });
   }
   const declaredVars = new Set(doc.workspace?.variables || []);
+  const extractSingleBraceTokens = (raw) => {
+    const s = String(raw || "");
+    const found = [];
+    const re = /\{([a-zA-Z0-9_]+)\}/g;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const prev = m.index > 0 ? s[m.index - 1] : "";
+      const next = s[m.index + m[0].length] || "";
+      if (prev !== "{" && next !== "}") found.push(m[1]);
+    }
+    return found;
+  };
+  for (const vn of extractSingleBraceTokens(doc.workspace?.dir)) {
+    if (!declaredVars.has(vn)) {
+      diags.push({
+        severity: "warning",
+        path: "workspace.dir",
+        message: `Undeclared variable {${vn}} in workspace.dir "${doc.workspace.dir}".`,
+      });
+    }
+  }
   const ids = new Set();
   const isDash = doc.orchestration === "dashboard";
 
@@ -1155,15 +1176,26 @@ export function validateBuilderDoc(doc) {
       });
     }
     for (const art of [...(s.inputs || []), ...(s.outputs || [])]) {
-      const m = String(art?.name || "").match(/\{([a-zA-Z0-9_]+)\}/g) || [];
-      for (const tok of m) {
-        const vn = tok.slice(1, -1);
-        if (!declaredVars.has(vn)) {
-          diags.push({
-            severity: "warning",
-            path: `steps.${s.id}`,
-            message: `Undeclared variable {${vn}} in "${art.name}" (step "${s.name || s.id}").`,
-          });
+      const artName = String(art?.name || "");
+      if (artName.includes("/") || artName.includes("\\")) {
+        diags.push({
+          severity: "error",
+          path: `steps.${s.id}`,
+          message: `Artifact name "${artName}" in step "${s.name || s.id}" must be a filename without "/" (put folder paths or {var} directories in "dir", "path", or "workspace.dir").`,
+        });
+      }
+      const seenVars = new Set();
+      for (const fieldVal of [art?.name, art?.dir, art?.path]) {
+        const valStr = String(fieldVal || "");
+        for (const vn of extractSingleBraceTokens(valStr)) {
+          if (!declaredVars.has(vn) && !seenVars.has(vn)) {
+            seenVars.add(vn);
+            diags.push({
+              severity: "warning",
+              path: `steps.${s.id}`,
+              message: `Undeclared variable {${vn}} in "${valStr}" (step "${s.name || s.id}").`,
+            });
+          }
         }
       }
     }
@@ -2443,6 +2475,7 @@ export function buildWorkflowOverviewMarkdown(doc, profile, workflowPath, stepRe
     "",
     "### Execution Rules",
     "- Execute steps strictly in workflow order and do not advance until every `verification` gate passes.",
+    "- Substitute `{var}` placeholders across `workspace.dir` and every input/output `name`, `dir`, and `path`, and verify every declared `outputs` file exists on disk before marking a step passed (missing output files MUST fail the step).",
     "- To run a **single step only**, invoke its per-step command above (or ask the agent to run only that step): execute only that step and its verification gates, then stop and report the next transition.",
     "- On `on_fail`, inject failure artifacts into the target step's `required: false` slots and never exceed `bounds.max`.",
     "- When `bounds.max` is reached, immediately follow `onExhausted` (`HUMAN_ESCALATION` or `ABORT`).",
@@ -2460,6 +2493,7 @@ export function buildSingleStepCommandMarkdown(doc, stepResolution, profile, wor
   const wfDir = doc?.workspace?.dir || "";
   const vars = getWorkflowVariables(doc);
   const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+  const varSrcs = getWorkflowVariableSources(doc);
   const desc = `Run ONLY step "${step.name || step.id}" (${step.id}) from ${wfName} (${wfId}).`;
   const lines = [
     "---",
@@ -2477,8 +2511,11 @@ export function buildSingleStepCommandMarkdown(doc, stepResolution, profile, wor
   if (vars.length > 0) {
     const varSummary = vars
       .map((v) => {
-        const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
-        return `\`{${v}}\`${opts}`;
+        const notes = [];
+        if (varSrcs[v]?.dir) notes.push(`scan ${varSrcs[v].type || "dirs"} in ${varSrcs[v].dir}`);
+        if (Array.isArray(varOpts[v]) && varOpts[v].length > 0) notes.push(`options: ${varOpts[v].join(", ")}`);
+        const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
+        return `\`{${v}}\`${suffix}`;
       })
       .join(", ");
     lines.push(`3. Resolve required workspace variables before running: ${varSummary}. Ask the user for any missing variable value.`);
@@ -2490,7 +2527,7 @@ export function buildSingleStepCommandMarkdown(doc, stepResolution, profile, wor
   }
   lines.push(
     "5. Reuse any upstream input files already on disk. If a required input file is missing, report the missing path and ask before fabricating it.",
-    "6. Execute this step, produce its outputs, and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
+    "6. Execute this step, write every declared `outputs` file to its resolved path on disk (substituting `{var}` in `name` / `dir` / `path` / `workspace.dir`; missing output files MUST fail the step), and run ALL declared `verification` gates (`deterministic`, `judge`, `human`).",
     "7. **STOP after this step finishes.** Report pass/fail, produced outputs, and the next `on_pass` / `on_fail` transition target — do **NOT** automatically continue to downstream steps unless the user explicitly asks to run from this step onwards.",
     "",
     "---",
@@ -2506,6 +2543,7 @@ export function buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, ste
   const wfName = doc?.metadata?.name || wfId;
   const vars = getWorkflowVariables(doc);
   const varOpts = normalizeVariableOptions(doc?.workspace?.variableOptions);
+  const varSrcs = getWorkflowVariableSources(doc);
   const lines = [
     "---",
     `description: ${escapeYamlScalar(`Run the full "${wfName}" AgenticWorkflow (${workflowPath}).`)}`,
@@ -2522,8 +2560,11 @@ export function buildFullWorkflowCommandMarkdown(doc, profile, workflowPath, ste
   if (vars.length > 0) {
     const varSummary = vars
       .map((v) => {
-        const opts = Array.isArray(varOpts[v]) && varOpts[v].length > 0 ? ` (options: ${varOpts[v].join(", ")})` : "";
-        return `\`{${v}}\`${opts}`;
+        const notes = [];
+        if (varSrcs[v]?.dir) notes.push(`scan ${varSrcs[v].type || "dirs"} in ${varSrcs[v].dir}`);
+        if (Array.isArray(varOpts[v]) && varOpts[v].length > 0) notes.push(`options: ${varOpts[v].join(", ")}`);
+        const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
+        return `\`{${v}}\`${suffix}`;
       })
       .join(", ");
     lines.push(`- Workspace variables: ${varSummary}. Ask the user for any missing values before starting.`);

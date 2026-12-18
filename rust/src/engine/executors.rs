@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,7 @@ pub struct AgentExecResult {
     pub error: Option<String>,
     pub terminal_address: Option<String>,
     pub manual_override: bool,
+    pub canceled_by_user: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,14 +107,21 @@ pub struct CmdOutput {
     pub aborted: bool,
 }
 
-fn terminate_pid_gracefully(pid_opt: Option<u32>) {
+fn signal_pid_group(pid_opt: Option<u32>, sig: i32) {
     #[cfg(unix)]
     if let Some(pid) = pid_opt {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+        let p = pid as i32;
+        if p > 0 {
+            unsafe {
+                // Signal entire process group first (since we spawn with process_group(0)), then leader PID.
+                if libc::kill(-p, sig) != 0 {
+                    libc::kill(p, sig);
+                }
+            }
         }
     }
-    let _ = pid_opt;
+    #[cfg(not(unix))]
+    let _ = (pid_opt, sig);
 }
 
 pub async fn run_streaming_command<F>(
@@ -135,6 +143,8 @@ where
     if !cwd.trim().is_empty() {
         cmd.current_dir(cwd);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -237,19 +247,48 @@ where
     let status = match exit_status {
         Some(st) => Some(st),
         None => {
-            terminate_pid_gracefully(pid);
-            match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            #[cfg(unix)]
+            signal_pid_group(pid, libc::SIGTERM);
+            #[cfg(not(unix))]
+            signal_pid_group(pid, 15);
+
+            let grace = if aborted {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(1500)
+            };
+            match tokio::time::timeout(grace, child.wait()).await {
                 Ok(Ok(st)) => Some(st),
                 _ => {
+                    #[cfg(unix)]
+                    signal_pid_group(pid, libc::SIGKILL);
                     let _ = child.kill().await;
-                    child.wait().await.ok()
+                    tokio::time::timeout(Duration::from_millis(500), child.wait())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
                 }
             }
         }
     };
 
-    let stdout_str = out_task.await.unwrap_or_default();
-    let stderr_str = err_task.await.unwrap_or_default();
+    // Never block indefinitely if a detached grandchild inherited stdout/stderr pipes.
+    let out_abort = out_task.abort_handle();
+    let err_abort = err_task.abort_handle();
+    let stdout_str = match tokio::time::timeout(Duration::from_millis(600), out_task).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            out_abort.abort();
+            String::new()
+        }
+    };
+    let stderr_str = match tokio::time::timeout(Duration::from_millis(600), err_task).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            err_abort.abort();
+            String::new()
+        }
+    };
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
 
     CmdOutput {
@@ -390,6 +429,7 @@ impl StepExecutor for CliStepExecutor {
                 output_text: out.stdout,
                 stderr: out.stderr,
                 error: Some("Aborted".to_string()),
+                canceled_by_user: true,
                 ..Default::default()
             };
         }
@@ -633,6 +673,7 @@ pub fn resolve_herdr_agent_kind(runtime_id: &str, executor_agent: Option<&str>) 
 
 pub struct HcStepExecutor {
     manual_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    active_terminals: Mutex<HashSet<String>>,
 }
 
 impl Default for HcStepExecutor {
@@ -645,6 +686,7 @@ impl HcStepExecutor {
     pub fn new() -> Self {
         Self {
             manual_waiters: Mutex::new(HashMap::new()),
+            active_terminals: Mutex::new(HashSet::new()),
         }
     }
 
@@ -657,6 +699,34 @@ impl HcStepExecutor {
 impl StepExecutor for HcStepExecutor {
     fn uses_headless_direct(&self) -> bool {
         false
+    }
+
+    async fn cancel_all(&self) {
+        let addrs: Vec<String> = self
+            .active_terminals
+            .lock()
+            .unwrap()
+            .drain()
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+        let Some(hc_bin) = find_hc_binary() else {
+            return;
+        };
+        for addr in addrs {
+            let _ = run_cli_capture(
+                Some(&hc_bin),
+                &[
+                    "interrupt".to_string(),
+                    addr,
+                    "--timeout".to_string(),
+                    "2".to_string(),
+                ],
+                3_500,
+            )
+            .await;
+        }
     }
 
     async fn resolve_terminal(&self, step_id: &str, address: Option<&str>, passed: bool) {
@@ -826,6 +896,10 @@ impl StepExecutor for HcStepExecutor {
             .unwrap_or(0);
 
         // Immediately notify terminal attachment so UI opens tab live
+        self.active_terminals
+            .lock()
+            .unwrap()
+            .insert(term_addr.clone());
         cb.on_terminal_attached(TerminalAttachedEvent {
             call_id: req.call_id.clone(),
             step_id: req.step_id.clone(),
@@ -845,23 +919,27 @@ impl StepExecutor for HcStepExecutor {
         .await;
 
         if let Some(post_prompt) = inv.post_launch_prompt {
-            let _ = run_cli_capture(
-                Some(&hc_bin),
-                &[
-                    "wait".to_string(),
-                    term_addr.clone(),
-                    "--timeout".to_string(),
-                    "15".to_string(),
-                ],
-                20_000,
-            )
-            .await;
-            let _ = run_cli_capture(
-                Some(&hc_bin),
-                &["send".to_string(), term_addr.clone(), post_prompt],
-                15_000,
-            )
-            .await;
+            if !is_aborted.load(Ordering::SeqCst) {
+                let _ = run_cli_capture(
+                    Some(&hc_bin),
+                    &[
+                        "wait".to_string(),
+                        term_addr.clone(),
+                        "--timeout".to_string(),
+                        "15".to_string(),
+                    ],
+                    20_000,
+                )
+                .await;
+            }
+            if !is_aborted.load(Ordering::SeqCst) {
+                let _ = run_cli_capture(
+                    Some(&hc_bin),
+                    &["send".to_string(), term_addr.clone(), post_prompt],
+                    15_000,
+                )
+                .await;
+            }
         }
 
         let (m_tx, mut m_rx) = oneshot::channel::<bool>();
@@ -878,10 +956,12 @@ impl StepExecutor for HcStepExecutor {
         let mut step_ok = false;
         let mut error_msg: Option<String> = None;
         let mut manual_override = false;
+        let mut canceled_by_user = false;
 
         loop {
             if is_aborted.load(Ordering::SeqCst) {
                 error_msg = Some("Aborted".to_string());
+                canceled_by_user = true;
                 break;
             }
             if let Some(dl) = deadline {
@@ -910,6 +990,7 @@ impl StepExecutor for HcStepExecutor {
 
             if is_aborted.load(Ordering::SeqCst) {
                 error_msg = Some("Aborted".to_string());
+                canceled_by_user = true;
                 break;
             }
 
@@ -946,14 +1027,30 @@ impl StepExecutor for HcStepExecutor {
 
             if t_state == "finished" {
                 let exit_code = term.get("exit_code").and_then(|v| v.as_i64());
-                if exit_code == Some(0) || (saw_working && t_turn > initial_turn) {
+                let reason = term.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let reason_low = reason.to_ascii_lowercase();
+                let was_stopped_reason = matches!(
+                    reason_low.as_str(),
+                    "killed" | "signal" | "interrupted" | "aborted" | "cancelled" | "canceled"
+                );
+                // Never mark an explicit non-zero exit code or killed/interrupted session as passed.
+                let finished_cleanly = if was_stopped_reason {
+                    false
+                } else if let Some(code) = exit_code {
+                    code == 0
+                } else {
+                    saw_working && t_turn > initial_turn
+                };
+                if finished_cleanly {
                     step_ok = true;
                 } else {
                     step_ok = false;
+                    if was_stopped_reason || matches!(exit_code, Some(130 | 143)) {
+                        canceled_by_user = true;
+                    }
                     let code_str = exit_code
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "unknown".to_string());
-                    let reason = term.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                     error_msg = Some(if !reason.is_empty() {
                         format!("Herdr session ended ({reason}, exit {code_str})")
                     } else {
@@ -968,9 +1065,15 @@ impl StepExecutor for HcStepExecutor {
                 continue;
             }
 
-            if t_status == "error" {
+            if matches!(
+                t_status,
+                "error" | "failed" | "interrupted" | "cancelled" | "canceled" | "killed"
+            ) {
                 step_ok = false;
-                error_msg = Some("Herdr agent session reported an error.".to_string());
+                if matches!(t_status, "interrupted" | "cancelled" | "canceled" | "killed") {
+                    canceled_by_user = true;
+                }
+                error_msg = Some(format!("Herdr agent session ended with status \"{t_status}\"."));
                 break;
             }
 
@@ -986,13 +1089,19 @@ impl StepExecutor for HcStepExecutor {
                     10_000,
                 )
                 .await;
+                let recheck_state = r_data
+                    .as_ref()
+                    .filter(|_| r_ok)
+                    .and_then(|d| d.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let recheck_status = r_data
                     .as_ref()
                     .filter(|_| r_ok)
                     .and_then(|d| d.get("status"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if recheck_status == "working" {
+                if recheck_state == "finished" || !matches!(recheck_status, "done" | "idle") {
                     continue;
                 }
                 step_ok = true;
@@ -1001,6 +1110,29 @@ impl StepExecutor for HcStepExecutor {
         }
 
         self.manual_waiters.lock().unwrap().remove(&key);
+        let was_active = self.active_terminals.lock().unwrap().remove(&term_addr);
+        if is_aborted.load(Ordering::SeqCst) {
+            if was_active {
+                let _ = run_cli_capture(
+                    Some(&hc_bin),
+                    &[
+                        "interrupt".to_string(),
+                        term_addr.clone(),
+                        "--timeout".to_string(),
+                        "2".to_string(),
+                    ],
+                    3_500,
+                )
+                .await;
+            }
+            return AgentExecResult {
+                ok: false,
+                error: Some("Aborted".to_string()),
+                terminal_address: Some(term_addr),
+                canceled_by_user: true,
+                ..Default::default()
+            };
+        }
 
         let read_args = if req.kind == AgentExecKind::Judge {
             vec![
@@ -1062,6 +1194,7 @@ impl StepExecutor for HcStepExecutor {
             error: full_error,
             terminal_address: Some(term_addr),
             manual_override,
+            canceled_by_user,
         }
     }
 }
