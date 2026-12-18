@@ -318,6 +318,12 @@ enum CheckpointAction {
         #[arg(long)]
         json: Option<String>,
     },
+    Active {
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long)]
+        workflow: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1090,6 +1096,20 @@ async fn main() {
                         std::process::exit(1);
                     }
                 }
+            }
+            CheckpointAction::Active { cwd, workflow } => {
+                let dir = resolve_checkpoint_dir(None, &cwd);
+                let cp = load_checkpoint(&dir, workflow.as_deref());
+                let active_run =
+                    awf::detached::find_latest_active_detached_run(&cwd, workflow.as_deref());
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "activeRun": active_run,
+                        "checkpoint": cp,
+                    })
+                );
             }
         },
         Commands::Install { action } => match action {

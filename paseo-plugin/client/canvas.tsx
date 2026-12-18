@@ -675,22 +675,6 @@ export function WorkflowCanvasCore({
     }
   }, [triggersQuery.data?.autoScheduleEnabled]);
 
-  const runStateQuery = useQuery({
-    queryKey: ["agenticworkflow", "runState", workspaceKey],
-    queryFn: () => fetchRunState({ workspaceKey }),
-  });
-
-  useEffect(() => {
-    const next = runStateQuery.data?.snapshot;
-    if (!next) return;
-    setLiveSnapshot((prev) => {
-      if (prev && prev.updatedAt && next.updatedAt && prev.updatedAt > next.updatedAt) {
-        return prev;
-      }
-      return next;
-    });
-  }, [runStateQuery.data?.snapshot]);
-
   const subInput = useMemo(() => ({ workspaceKey }), [workspaceKey]);
   const subState = useSubscription(workflowEventsSub, subInput, (event) => {
     setLiveSnapshot(event);
@@ -799,6 +783,41 @@ export function WorkflowCanvasCore({
     (effectiveSyncedDraft
       ? effectiveSyncedDraft.filePath
       : (loadQuery.data?.filePath ?? selectedFilePath));
+
+  const runStateQuery = useQuery({
+    queryKey: [
+      "agenticworkflow",
+      "runState",
+      workspaceKey,
+      doc?.metadata?.id ?? "",
+      effectiveCwd ?? "",
+    ],
+    queryFn: () =>
+      fetchRunState({
+        workspaceKey,
+        workspaceId,
+        cwd: effectiveCwd,
+        workflowId: doc?.metadata?.id,
+        filePath: activeFilePath,
+      }),
+  });
+
+  useEffect(() => {
+    const next = runStateQuery.data?.snapshot;
+    if (!next) return;
+    setLiveSnapshot((prev) => {
+      if (
+        prev &&
+        prev.workflowId === next.workflowId &&
+        prev.updatedAt &&
+        next.updatedAt &&
+        prev.updatedAt > next.updatedAt
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [runStateQuery.data?.snapshot]);
 
   const handleSelectStep = useCallback(
     (stepId: string) => {

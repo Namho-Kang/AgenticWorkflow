@@ -579,14 +579,39 @@ export default class AgenticWorkflowCanvas extends View {
       const wfId = doc?.metadata?.id || "";
       const res = await exec(AWF_BIN, [
         "checkpoint",
-        "get",
+        "active",
         "--cwd",
         cwd,
         ...(wfId ? ["--workflow", wfId] : []),
-        "--json",
       ]);
       const parsed = res.code === 0 && res.stdout ? JSON.parse(res.stdout) : null;
+      const activeRun = parsed?.activeRun || null;
       const cp = parsed?.checkpoint || null;
+
+      // 1. Auto-reattach to a still-running detached awf worker after Herdr restart / tab reopen
+      if (activeRun?.runId && activeRun?.stateFile && this.activeDetachedRun?.runId !== activeRun.runId && cx) {
+        const myRunSeq = ++this.runSeq;
+        this.abortRequested = false;
+        const det = {
+          seq: myRunSeq,
+          runId: activeRun.runId,
+          stateFile: activeRun.stateFile,
+          cwd,
+          seenTerminals: new Set(),
+          notifiedEscSteps: new Set(),
+          seedStepStatus: {},
+          seedTerminals: {},
+        };
+        this.activeDetachedRun = det;
+        this.resumableCheckpoint = null;
+        if (activeRun.snapshot) {
+          this.applyDetachedSnapshot(activeRun.snapshot, det, cx);
+        }
+        this.ensureBorderTicker(cx);
+        this.pollDetachedRun(myRunSeq, det, cx);
+        return null;
+      }
+
       if (!cp) {
         this.resumableCheckpoint = null;
         if (cx) cx.notify();
@@ -599,6 +624,32 @@ export default class AgenticWorkflowCanvas extends View {
       const doneSet = new Set(Array.isArray(cp.completedSteps) ? cp.completedSteps : []);
       const hasIncomplete = doc.steps.some((s) => !doneSet.has(s.id));
       this.resumableCheckpoint = matchesWorkflow && isResumableStatus && hasIncomplete ? cp : null;
+
+      // 2. Hydrate saved step progress onto Canvas cards if currently idle & empty
+      if (matchesWorkflow) {
+        const cur = getOrInitSharedState();
+        const curIsIdle = cur.runStatus !== "running" && cur.runStatus !== "paused";
+        const curHasStatus = Object.keys(cur.stepStatus || {}).length > 0;
+        if (curIsIdle && !curHasStatus) {
+          const restoredStatus = {};
+          for (const [sid, val] of Object.entries(cp.stepStatus || {})) {
+            if (val === "passed" || val === "failed") restoredStatus[sid] = val;
+            else if (val === "running" || val === "blocked" || val === "waiting_human") restoredStatus[sid] = "idle";
+          }
+          for (const doneSid of doneSet) {
+            restoredStatus[doneSid] = "passed";
+          }
+          if (Object.keys(restoredStatus).length > 0) {
+            const restoredVars = { ...(cur.varValues || {}), ...(cp.varValues || {}) };
+            updateSharedState({
+              runStatus: cp.status === "completed" ? "done" : "idle",
+              stepStatus: restoredStatus,
+              varValues: restoredVars,
+            });
+            if (cx) this.syncVarInputs(doc, restoredVars, cx, { syncValues: true });
+          }
+        }
+      }
     } catch (_) {
       this.resumableCheckpoint = null;
     }

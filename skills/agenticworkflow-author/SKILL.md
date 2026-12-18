@@ -111,8 +111,13 @@ steps:
    - Every `{var}` placeholder used in `workspace.dir` or in any input/output `name`, `dir`, or `path` MUST be declared in `workspace.variables`.
    - Pass outputs from a previous step via `from: steps.<prev_step_id>.outputs.<name>` (using the upstream output's `name`, e.g. `steps.design_step.outputs.design.md`).
    - To modify an existing input file in place, add `mode: update` on the output entry with the exact same `name`.
-   - **Strict live output existence**: In `live` runs, the runtime verifies that **every** file declared in `step.outputs` actually exists on disk when the step ends; if any declared output file is missing on disk, the step **fails** (never passes). Therefore, only declare files in `outputs` that the step's `instructions` explicitly require writing to disk, and use `outputs: []` for code-only steps that produce git commits instead of named artifact files.
-   - Retry-only input slots (filled only by `on_fail.inject`) MUST have `required: false` and NO `from` or `source`.
+   - **Strict live output & contract verification**: In `live` runs, the runtime verifies that **every** file declared in `step.outputs`:
+     1. Exists as a regular file on disk and is **non-empty** (0-byte files, whitespace-only text files, directories, invalid JSON, and empty JSON `[]` / `{}` / `null` fail unless `allowEmpty: true`).
+     2. Is **freshly written/updated** in this step (a stale untouched file left over from a previous run with identical mtime, size, and content hash fails unless `allowUnchanged: true`).
+     3. Satisfies any declared output contract fields: `minBytes`, `minItems`, `maxItems`, `itemKey`, and `requiredSections` (e.g., `minItems: 3` + `itemKey: hypotheses` guarantees at least 3 hypotheses exist).
+     4. Automatically satisfies any downstream `for_each` step consuming `steps.<step_id>.outputs.<name>` (at least `min_items`, default `1`, and at most `max_items`).
+     Only declare files in `outputs` that the step's `instructions` explicitly require writing to disk, and use `outputs: []` for code-only steps that produce git commits instead of named artifact files.
+   - Retry-only input slots (filled only by `on_fail.inject`) MUST have `required: false` and NO `from` or `source`. Required disk inputs (`required != false` without `source`) are checked before step execution in `live` mode and must exist and be non-empty (unless `allowEmpty: true`).
 4. **Instructions (`instructions`)**:
    - Every non-sub-workflow step MUST have non-empty `instructions` (use YAML block scalar `|-`) that clearly state the exact output filenames/paths (including `{var}` placeholders when used) the agent must write to disk before finishing.
    - If a step uses `uses: ./path/to/sub-workflow.yaml` (reusable sub-workflow), omit `executor` and `instructions`, and pass parameters via `with: {}`.
@@ -138,8 +143,10 @@ steps:
      item_key: "### Use Cases"              # section heading or JSON array key (use "commits" for git commits)
      dependency_field: ""                   # optional, e.g. "depends_on"
      max_concurrency: 3
+     min_items: 1                           # optional (default 1 in live mode; set 0 to allow empty)
+     max_items: 20                          # optional upper bound on item count
    ```
-   - When a step reads `execution.items` from an upstream file, state the exact required heading/key format in the upstream step's `instructions`.
+   - When a step reads `execution.items` from an upstream file, state the exact required heading/key format in the upstream step's `instructions`. In `live` mode, `for_each` fails if fewer than `min_items` (default `1`) or more than `max_items` items are extracted.
 7. **Verification gates (`verification`)**:
    - `deterministic`: `{ id, type: deterministic, command: "npm test", expectExitCode: 0 }`
    - `judge` (`orchestrator` mode only): `{ id, type: judge, rubric: "..." }`

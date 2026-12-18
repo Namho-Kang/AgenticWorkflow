@@ -1119,6 +1119,38 @@ pub fn validate_workflow_doc(
                     );
                 }
             }
+            let min_it = exec_cfg.get("min_items").and_then(|v| v.as_i64());
+            let max_it = exec_cfg.get("max_items").and_then(|v| v.as_i64());
+            if let Some(v) = exec_cfg.get("min_items") {
+                if v.as_i64().map(|n| n < 0).unwrap_or(true) {
+                    add(
+                        "error",
+                        "E_FOREACH_BOUNDS",
+                        format!("{step_id}.execution.min_items"),
+                        "execution.min_items must be an integer >= 0.".to_string(),
+                    );
+                }
+            }
+            if let Some(v) = exec_cfg.get("max_items") {
+                if v.as_i64().map(|n| n < 1).unwrap_or(true) {
+                    add(
+                        "error",
+                        "E_FOREACH_BOUNDS",
+                        format!("{step_id}.execution.max_items"),
+                        "execution.max_items must be an integer >= 1.".to_string(),
+                    );
+                }
+            }
+            if let (Some(mn), Some(mx)) = (min_it, max_it) {
+                if mn > mx {
+                    add(
+                        "error",
+                        "E_FOREACH_BOUNDS",
+                        format!("{step_id}.execution"),
+                        format!("execution.min_items ({mn}) cannot exceed execution.max_items ({mx})."),
+                    );
+                }
+            }
         }
 
         let is_subworkflow = step_obj
@@ -2171,6 +2203,48 @@ fn validate_step_artifacts_and_transitions_first_pass(
                             format!("Undeclared variable {{{vn}}} in \"{val_s}\" (step \"{step_id}\")."),
                         );
                     }
+                }
+            }
+            if let Some(mb) = out.get("minBytes") {
+                if mb.as_i64().map(|n| n < 0).unwrap_or(true) {
+                    add(
+                        "error",
+                        "E_OUTPUT_CONTRACT",
+                        format!("{step_id}.outputs.{name}.minBytes"),
+                        "Output minBytes must be an integer >= 0.".to_string(),
+                    );
+                }
+            }
+            let o_min = out.get("minItems").and_then(|v| v.as_i64());
+            let o_max = out.get("maxItems").and_then(|v| v.as_i64());
+            if let Some(v) = out.get("minItems") {
+                if v.as_i64().map(|n| n < 0).unwrap_or(true) {
+                    add(
+                        "error",
+                        "E_OUTPUT_CONTRACT",
+                        format!("{step_id}.outputs.{name}.minItems"),
+                        "Output minItems must be an integer >= 0.".to_string(),
+                    );
+                }
+            }
+            if let Some(v) = out.get("maxItems") {
+                if v.as_i64().map(|n| n < 1).unwrap_or(true) {
+                    add(
+                        "error",
+                        "E_OUTPUT_CONTRACT",
+                        format!("{step_id}.outputs.{name}.maxItems"),
+                        "Output maxItems must be an integer >= 1.".to_string(),
+                    );
+                }
+            }
+            if let (Some(mn), Some(mx)) = (o_min, o_max) {
+                if mn > mx {
+                    add(
+                        "error",
+                        "E_OUTPUT_CONTRACT",
+                        format!("{step_id}.outputs.{name}"),
+                        format!("Output minItems ({mn}) cannot exceed maxItems ({mx})."),
+                    );
                 }
             }
         }

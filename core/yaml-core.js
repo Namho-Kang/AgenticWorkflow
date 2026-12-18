@@ -909,6 +909,40 @@ export function validateWorkflowDoc(doc, options = {}) {
           "execution.max_concurrency must be an integer >= 1.",
         );
       }
+      if (
+        step.execution.min_items !== undefined &&
+        (!Number.isInteger(step.execution.min_items) || step.execution.min_items < 0)
+      ) {
+        add(
+          "error",
+          "E_FOREACH_BOUNDS",
+          `${step.id}.execution.min_items`,
+          "execution.min_items must be an integer >= 0.",
+        );
+      }
+      if (
+        step.execution.max_items !== undefined &&
+        (!Number.isInteger(step.execution.max_items) || step.execution.max_items < 1)
+      ) {
+        add(
+          "error",
+          "E_FOREACH_BOUNDS",
+          `${step.id}.execution.max_items`,
+          "execution.max_items must be an integer >= 1.",
+        );
+      }
+      if (
+        Number.isInteger(step.execution.min_items) &&
+        Number.isInteger(step.execution.max_items) &&
+        step.execution.min_items > step.execution.max_items
+      ) {
+        add(
+          "error",
+          "E_FOREACH_BOUNDS",
+          `${step.id}.execution`,
+          `execution.min_items (${step.execution.min_items}) cannot exceed execution.max_items (${step.execution.max_items}).`,
+        );
+      }
     }
 
     if (step.trigger?.join && step.trigger.join !== "all" && step.trigger.join !== "any") {
@@ -1168,6 +1202,51 @@ export function validateWorkflowDoc(doc, options = {}) {
             "E_OUTPUT_DUPLICATE",
             `${step.id}.outputs.${out.name}`,
             `Duplicate output name "${out.name}" in step "${step.id}".`,
+          );
+        }
+        if (
+          out.minBytes !== undefined &&
+          (!Number.isInteger(out.minBytes) || out.minBytes < 0)
+        ) {
+          add(
+            "error",
+            "E_OUTPUT_CONTRACT",
+            `${step.id}.outputs.${out.name}.minBytes`,
+            "Output minBytes must be an integer >= 0.",
+          );
+        }
+        if (
+          out.minItems !== undefined &&
+          (!Number.isInteger(out.minItems) || out.minItems < 0)
+        ) {
+          add(
+            "error",
+            "E_OUTPUT_CONTRACT",
+            `${step.id}.outputs.${out.name}.minItems`,
+            "Output minItems must be an integer >= 0.",
+          );
+        }
+        if (
+          out.maxItems !== undefined &&
+          (!Number.isInteger(out.maxItems) || out.maxItems < 1)
+        ) {
+          add(
+            "error",
+            "E_OUTPUT_CONTRACT",
+            `${step.id}.outputs.${out.name}.maxItems`,
+            "Output maxItems must be an integer >= 1.",
+          );
+        }
+        if (
+          Number.isInteger(out.minItems) &&
+          Number.isInteger(out.maxItems) &&
+          out.minItems > out.maxItems
+        ) {
+          add(
+            "error",
+            "E_OUTPUT_CONTRACT",
+            `${step.id}.outputs.${out.name}`,
+            `Output minItems (${out.minItems}) cannot exceed maxItems (${out.maxItems}).`,
           );
         }
         outNames.add(out.name);

@@ -1,7 +1,8 @@
 use crate::engine::edges::{
-    check_file_disk, check_step_artifacts, load_step_outputs_context, merge_runtime_catalog,
-    read_file_disk, resolve_escalated_executor, resolve_inject_payload, resolve_provider_runtime,
-    resolve_subworkflow_candidates, summarize_outputs_context,
+    capture_output_snapshots, check_file_disk, check_step_artifacts, load_step_outputs_context,
+    merge_runtime_catalog, read_file_disk, resolve_escalated_executor, resolve_inject_payload,
+    resolve_provider_runtime, resolve_subworkflow_candidates, summarize_outputs_context,
+    validate_pre_step_inputs, verify_step_outputs_post_run, OutputSnapshot,
 };
 use crate::engine::executors::{
     run_shell_gate, run_streaming_command, AgentExecKind, AgentExecRequest,
@@ -865,41 +866,72 @@ fn execute_workflow_boxed(
                 .await;
 
                 let base_ctx = self.base_extra_ctx();
-                let pre_check = check_step_artifacts(
-                    &effective_step,
-                    &self.effective_cwd,
-                    &self.opts.variables,
-                    &check_file_disk,
-                    Some(&list_matches_disk),
-                    Some(&base_ctx),
-                );
-                if !pre_check.missing_inputs.is_empty() {
-                    let missing_names: Vec<&str> = pre_check
-                        .missing_inputs
-                        .iter()
-                        .map(|m| m.name.as_str())
-                        .collect();
-                    let lvl = if self.opts.mode == "live" { "warn" } else { "info" };
-                    self.emit(
-                        Some(&step_id),
-                        "step.log",
-                        Some(json!({
-                            "level": lvl,
-                            "message": format!("Missing required input(s): {}", missing_names.join(", ")),
-                        })),
-                    )
-                    .await;
-                }
-
-                // Capture pre-step git SHA
-                let (_, before_sha_raw) = run_git_capture(&["rev-parse", "HEAD"], &self.effective_cwd).await;
-                let before_sha = Some(before_sha_raw.trim().to_string()).filter(|s| !s.is_empty());
-
                 let mut step_ok = true;
                 let mut manual_override_pass = false;
                 let mut fail_reason = String::new();
                 let mut human_comment = String::new();
                 let mut last_agent_output = String::new();
+
+                if self.opts.mode == "live" {
+                    if let Err(pre_err) = validate_pre_step_inputs(
+                        &effective_step,
+                        Some(&self.doc),
+                        &self.effective_cwd,
+                        &self.opts.variables,
+                        Some(&base_ctx),
+                    ) {
+                        step_ok = false;
+                        fail_reason = pre_err.clone();
+                        self.emit(
+                            Some(&step_id),
+                            "step.log",
+                            Some(json!({
+                                "level": "error",
+                                "message": pre_err,
+                            })),
+                        )
+                        .await;
+                    }
+                } else {
+                    let pre_check = check_step_artifacts(
+                        &effective_step,
+                        &self.effective_cwd,
+                        &self.opts.variables,
+                        &check_file_disk,
+                        Some(&list_matches_disk),
+                        Some(&base_ctx),
+                    );
+                    if !pre_check.missing_inputs.is_empty() {
+                        let missing_names: Vec<&str> = pre_check
+                            .missing_inputs
+                            .iter()
+                            .map(|m| m.name.as_str())
+                            .collect();
+                        self.emit(
+                            Some(&step_id),
+                            "step.log",
+                            Some(json!({
+                                "level": "info",
+                                "message": format!("Missing required input(s): {}", missing_names.join(", ")),
+                            })),
+                        )
+                        .await;
+                    }
+                }
+
+                // Capture pre-step output fingerprints (for stale-file detection) and git SHA
+                let pre_out_snapshots = if self.opts.mode == "live" && step_ok {
+                    capture_output_snapshots(
+                        &effective_step,
+                        &self.effective_cwd,
+                        &self.opts.variables,
+                        Some(&base_ctx),
+                    )
+                } else {
+                    OutputSnapshot::default()
+                };
+                let (_, before_sha_raw) = run_git_capture(&["rev-parse", "HEAD"], &self.effective_cwd).await;
+                let before_sha = Some(before_sha_raw.trim().to_string()).filter(|s| !s.is_empty());
 
                 let min_dry_ms = if self.opts.depth > 0 {
                     DRY_RUN_MIN_SUBSTEP_MS
@@ -908,7 +940,9 @@ fn execute_workflow_boxed(
                 };
 
                 // Branch 1: Sub-workflow (`step.uses`)
-                if let Some(uses_raw) = effective_step
+                if !step_ok {
+                    // Pre-flight input/placeholder validation failed in live mode; skip step body.
+                } else if let Some(uses_raw) = effective_step
                     .get("uses")
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim())
@@ -1025,17 +1059,58 @@ fn execute_workflow_boxed(
                         None::<&fn(Option<&str>) -> Vec<GitCommit>>,
                         Some(&base_ctx),
                     );
-                    if items.is_empty() {
-                        let items_src = effective_step
-                            .pointer("/execution/items")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                    let items_src = effective_step
+                        .pointer("/execution/items")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let min_items = effective_step
+                        .pointer("/execution/min_items")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(1);
+                    let max_items = effective_step
+                        .pointer("/execution/max_items")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+
+                    if self.opts.mode == "live" && items.len() < min_items {
+                        step_ok = false;
+                        fail_reason = format!(
+                            "[for_each] Expected at least {min_items} item(s) from \"{items_src}\", found {} (set execution.min_items: 0 to allow empty).",
+                            items.len()
+                        );
                         self.emit(
                             Some(&step_id),
                             "step.log",
                             Some(json!({
-                                "level": "warn",
-                                "message": format!("[for_each] No items parsed from \"{items_src}\" — continuing."),
+                                "level": "error",
+                                "message": fail_reason,
+                            })),
+                        )
+                        .await;
+                    } else if self.opts.mode == "live" && max_items.map(|m| items.len() > m).unwrap_or(false) {
+                        let max_v = max_items.unwrap();
+                        step_ok = false;
+                        fail_reason = format!(
+                            "[for_each] Expected at most {max_v} item(s) from \"{items_src}\", found {}.",
+                            items.len()
+                        );
+                        self.emit(
+                            Some(&step_id),
+                            "step.log",
+                            Some(json!({
+                                "level": "error",
+                                "message": fail_reason,
+                            })),
+                        )
+                        .await;
+                    } else if items.is_empty() {
+                        self.emit(
+                            Some(&step_id),
+                            "step.log",
+                            Some(json!({
+                                "level": "info",
+                                "message": format!("[for_each] 0 items parsed from \"{items_src}\" — continuing."),
                             })),
                         )
                         .await;
@@ -1318,35 +1393,27 @@ fn execute_workflow_boxed(
                 } else {
                     Vec::new()
                 };
-                let post_check = check_step_artifacts(
-                    &effective_step,
-                    &self.effective_cwd,
-                    &self.opts.variables,
-                    &check_file_disk,
-                    Some(&list_matches_disk),
-                    Some(&base_ctx),
-                );
-                if step_ok
-                    && !manual_override_pass
-                    && self.opts.mode == "live"
-                    && !post_check.missing_outputs.is_empty()
-                {
-                    let miss: Vec<String> = post_check
-                        .missing_outputs
-                        .iter()
-                        .map(|m| format!("{} ({})", m.name, m.path))
-                        .collect();
-                    step_ok = false;
-                    fail_reason = format!("Required output file(s) missing on disk: {}", miss.join(", "));
-                    self.emit(
-                        Some(&step_id),
-                        "step.log",
-                        Some(json!({
-                            "level": "error",
-                            "message": fail_reason,
-                        })),
-                    )
-                    .await;
+                if step_ok && !manual_override_pass && self.opts.mode == "live" {
+                    if let Err(verify_err) = verify_step_outputs_post_run(
+                        &effective_step,
+                        Some(&self.doc),
+                        &self.effective_cwd,
+                        &self.opts.variables,
+                        Some(&base_ctx),
+                        &pre_out_snapshots,
+                    ) {
+                        step_ok = false;
+                        fail_reason = verify_err;
+                        self.emit(
+                            Some(&step_id),
+                            "step.log",
+                            Some(json!({
+                                "level": "error",
+                                "message": fail_reason,
+                            })),
+                        )
+                        .await;
+                    }
                 }
 
                 let out_ctx = load_step_outputs_context(

@@ -114,6 +114,15 @@ fn parse_markdown_for_each(
     item_key: Option<&str>,
     dep_field: Option<&str>,
 ) -> Vec<ForEachItem> {
+    parse_markdown_for_each_impl(raw_text, item_key, dep_field, false)
+}
+
+fn parse_markdown_for_each_impl(
+    raw_text: &str,
+    item_key: Option<&str>,
+    dep_field: Option<&str>,
+    strict_item_key: bool,
+) -> Vec<ForEachItem> {
     let all_lines: Vec<String> = raw_text
         .replace("\r\n", "\n")
         .split('\n')
@@ -151,6 +160,8 @@ fn parse_markdown_for_each(
                 }
             }
             lines = all_lines[fi + 1..end_idx].to_vec();
+        } else if strict_item_key {
+            return Vec::new();
         }
     }
 
@@ -235,7 +246,11 @@ fn parse_markdown_for_each(
             .collect();
     }
 
-    // Strategy 3: fallback non-empty non-heading non-hr lines
+    // Strategy 3: fallback non-empty non-heading non-hr lines (skipped in strict mode when no
+    // structured sub-headings or list bullets were found, so prose like "None." doesn't count as 1 item)
+    if strict_item_key {
+        return Vec::new();
+    }
     let hr_re = Regex::new(r"^[-=]{3,}$").unwrap();
     lines
         .into_iter()
@@ -244,6 +259,32 @@ fn parse_markdown_for_each(
         .enumerate()
         .map(|(i, l)| clean_section_item(&l, "", i, dep_field))
         .collect()
+}
+
+/// Extract structured items from raw JSON or Markdown artifact text.
+/// Used both by `for_each` fan-out and by post-step output contract verification (`minItems` / `maxItems`).
+pub fn extract_items_from_content(
+    raw_text: &str,
+    item_key: Option<&str>,
+    dep_field: Option<&str>,
+    strict_item_key: bool,
+) -> Vec<ForEachItem> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(parsed) => {
+                return extract_from_json_value_impl(parsed, item_key, dep_field, strict_item_key);
+            }
+            Err(_) => {
+                // Corrupt JSON should never silently fall back to Markdown line splitting.
+                return Vec::new();
+            }
+        }
+    }
+    parse_markdown_for_each_impl(raw_text, item_key, dep_field, strict_item_key)
 }
 
 pub fn normalize_json_for_each_array(
@@ -527,6 +568,15 @@ fn extract_from_json_value(
     item_key: Option<&str>,
     dep_field: Option<&str>,
 ) -> Vec<ForEachItem> {
+    extract_from_json_value_impl(parsed, item_key, dep_field, false)
+}
+
+fn extract_from_json_value_impl(
+    parsed: Value,
+    item_key: Option<&str>,
+    dep_field: Option<&str>,
+    strict_item_key: bool,
+) -> Vec<ForEachItem> {
     if let Some(arr) = parsed.as_array() {
         return normalize_json_for_each_array(arr, dep_field);
     }
@@ -537,6 +587,9 @@ fn extract_from_json_value(
                 if let Some(arr) = sub.as_array() {
                     return normalize_json_for_each_array(arr, dep_field);
                 }
+            }
+            if strict_item_key {
+                return Vec::new();
             }
         }
         for val in obj.values() {

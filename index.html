@@ -5353,6 +5353,40 @@
                 "execution.max_concurrency must be an integer >= 1.",
               );
             }
+            if (
+              step.execution.min_items !== undefined &&
+              (!Number.isInteger(step.execution.min_items) || step.execution.min_items < 0)
+            ) {
+              add(
+                "error",
+                "E_FOREACH_BOUNDS",
+                `${step.id}.execution.min_items`,
+                "execution.min_items must be an integer >= 0.",
+              );
+            }
+            if (
+              step.execution.max_items !== undefined &&
+              (!Number.isInteger(step.execution.max_items) || step.execution.max_items < 1)
+            ) {
+              add(
+                "error",
+                "E_FOREACH_BOUNDS",
+                `${step.id}.execution.max_items`,
+                "execution.max_items must be an integer >= 1.",
+              );
+            }
+            if (
+              Number.isInteger(step.execution.min_items) &&
+              Number.isInteger(step.execution.max_items) &&
+              step.execution.min_items > step.execution.max_items
+            ) {
+              add(
+                "error",
+                "E_FOREACH_BOUNDS",
+                `${step.id}.execution`,
+                `execution.min_items (${step.execution.min_items}) cannot exceed execution.max_items (${step.execution.max_items}).`,
+              );
+            }
           }
 
           if (step.trigger?.join && step.trigger.join !== "all" && step.trigger.join !== "any") {
@@ -5612,6 +5646,51 @@
                   "E_OUTPUT_DUPLICATE",
                   `${step.id}.outputs.${out.name}`,
                   `Duplicate output name "${out.name}" in step "${step.id}".`,
+                );
+              }
+              if (
+                out.minBytes !== undefined &&
+                (!Number.isInteger(out.minBytes) || out.minBytes < 0)
+              ) {
+                add(
+                  "error",
+                  "E_OUTPUT_CONTRACT",
+                  `${step.id}.outputs.${out.name}.minBytes`,
+                  "Output minBytes must be an integer >= 0.",
+                );
+              }
+              if (
+                out.minItems !== undefined &&
+                (!Number.isInteger(out.minItems) || out.minItems < 0)
+              ) {
+                add(
+                  "error",
+                  "E_OUTPUT_CONTRACT",
+                  `${step.id}.outputs.${out.name}.minItems`,
+                  "Output minItems must be an integer >= 0.",
+                );
+              }
+              if (
+                out.maxItems !== undefined &&
+                (!Number.isInteger(out.maxItems) || out.maxItems < 1)
+              ) {
+                add(
+                  "error",
+                  "E_OUTPUT_CONTRACT",
+                  `${step.id}.outputs.${out.name}.maxItems`,
+                  "Output maxItems must be an integer >= 1.",
+                );
+              }
+              if (
+                Number.isInteger(out.minItems) &&
+                Number.isInteger(out.maxItems) &&
+                out.minItems > out.maxItems
+              ) {
+                add(
+                  "error",
+                  "E_OUTPUT_CONTRACT",
+                  `${step.id}.outputs.${out.name}`,
+                  `Output minItems (${out.minItems}) cannot exceed maxItems (${out.maxItems}).`,
                 );
               }
               outNames.add(out.name);
@@ -15539,20 +15618,39 @@ steps:
       const wfId = getActiveWorkflowId();
       const dir = getActiveWorkingDir();
       let cp = null;
+      let activeRun = null;
 
       if (window.location.protocol !== 'file:') {
         try {
           const qs = new URLSearchParams({ workflowId: wfId });
           if (dir) qs.set('dir', dir);
-          const res = await fetch(`./api/checkpoint?${qs.toString()}`, { cache: 'no-store' });
+          const res = await fetch(`./api/runs/active?${qs.toString()}`, { cache: 'no-store' });
           if (res.ok) {
             const data = await res.json();
-            if (data && data.checkpoint && typeof data.checkpoint === 'object') {
+            if (data?.activeRun && data.activeRun.runId) {
+              activeRun = data.activeRun;
+            }
+            if (data?.checkpoint && typeof data.checkpoint === 'object') {
               cp = normalizeLocalCheckpoint(data.checkpoint);
             }
           }
         } catch (_) {
-          // Static host fallback handled below
+          // Fallback to /api/checkpoint below
+        }
+        if (!cp && !activeRun) {
+          try {
+            const qs = new URLSearchParams({ workflowId: wfId });
+            if (dir) qs.set('dir', dir);
+            const res = await fetch(`./api/checkpoint?${qs.toString()}`, { cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json();
+              if (data && data.checkpoint && typeof data.checkpoint === 'object') {
+                cp = normalizeLocalCheckpoint(data.checkpoint);
+              }
+            }
+          } catch (_) {
+            // Static host fallback handled below
+          }
         }
       }
       if (!cp) {
@@ -15560,6 +15658,41 @@ steps:
       }
 
       if (reqSeq !== checkpointProbeSeq) return null;
+      const steps = doc.steps.filter((s) => s && s.id);
+
+      // 1. Auto-reattach if a live run for this workflow is still executing on awf serve
+      if (activeRun?.runId && state.runState.serverRunId !== activeRun.runId) {
+        if (cp) {
+          restoreRunStateFromCheckpoint(cp, steps);
+        }
+        state.runState.resumableCheckpoint = null;
+        state.runState.serverRunId = activeRun.runId;
+        state.runState.runId = activeRun.runId;
+        state.runState.externalRunId = activeRun.runId;
+        state.runState.mode = activeRun.mode === 'live' ? 'live' : 'dry-run';
+        state.runState.status = 'running';
+        state.runState.abortRequested = false;
+        openRunLogDrawer(true);
+        appendRunLog('info', '', `=== Reattached to running workflow "${doc.metadata?.name || wfId}" (runId=${activeRun.runId}) ===`);
+        attachToServerRunEventStream(activeRun.runId, state.runState.mode, steps);
+        refreshFlowCardsStatus();
+        return null;
+      }
+
+      // 2. Otherwise hydrate persisted step progress onto Canvas cards if idle
+      if (
+        cp &&
+        state.runState.status === 'idle' &&
+        state.runState.stepStatus.size === 0 &&
+        ((Array.isArray(cp.completedSteps) && cp.completedSteps.length > 0) ||
+          (cp.stepStatus && Object.keys(cp.stepStatus).length > 0))
+      ) {
+        restoreRunStateFromCheckpoint(cp, steps);
+        settleActiveWebStepStatuses('idle');
+        state.runState.status = cp.status === 'completed' ? 'done' : 'idle';
+        refreshFlowCardsStatus();
+      }
+
       state.runState.resumableCheckpoint = isCheckpointResumable(cp, state.currentWorkflow) ? cp : null;
       updateResumeWorkflowButton();
       return state.runState.resumableCheckpoint;
@@ -15925,104 +16058,14 @@ steps:
       return seed;
     }
 
-    async function runWorkflowOnServer({ resume = false, checkpoint = null, startStepId = null, runMode = 'live' } = {}) {
-      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
-      if (steps.length === 0) {
-        showToast('No steps to run', true);
-        return true;
-      }
-      const stepIds = new Set(steps.map((s) => s.id));
-      const wfId = getActiveWorkflowId();
-      const wfName = state.currentWorkflow?.metadata?.name || wfId;
-      const workingDir = getActiveWorkingDir();
-
-      closeLiveRunEventSource();
-      state.runState.resumableCheckpoint = null;
-      let rerunSeed = null;
-      if (resume && checkpoint) {
-        restoreRunStateFromCheckpoint(checkpoint, steps);
-      } else if (startStepId) {
-        rerunSeed = prepareRerunSeed(startStepId);
-      } else {
-        resetWorkflowRun(true);
-      }
-
-      openRunLogDrawer(true);
-      state.runState.status = 'running';
-      state.runState.abortRequested = false;
-      state.runState.serverSubRunIds.clear();
-      refreshFlowCardsStatus();
-
-      let data;
-      try {
-        const res = await fetch('./api/workflows/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            doc: state.currentWorkflow,
-            workflowId: wfId,
-            mode: runMode === 'live' ? 'live' : 'dry-run',
-            variables: state.runState.varValues || {},
-            runtimeId: state.targetRuntime || 'portable',
-            workingDir,
-            startStepId: startStepId || undefined,
-            initialCompletedSteps: rerunSeed?.isPartialRerun ? rerunSeed.completedSteps : undefined,
-            initialRetryCounts: rerunSeed?.isPartialRerun ? rerunSeed.retryCounts : undefined,
-            initialStepRunCounts: rerunSeed?.isPartialRerun ? rerunSeed.stepRunCounts : undefined,
-            resume: Boolean(resume),
-            checkpoint: resume ? checkpoint : null,
-          }),
-        });
-        if (!res.ok && (res.status === 404 || res.status === 405) && runMode !== 'live') {
-          state.runState.status = 'idle';
-          state.runState.serverRunId = null;
-          refreshFlowCardsStatus();
-          return false;
-        }
-        data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok === false || !data.runId) {
-          throw new Error(data.error || `Server returned HTTP ${res.status}`);
-        }
-      } catch (err) {
-        state.runState.status = 'idle';
-        state.runState.serverRunId = null;
-        if (runMode !== 'live') {
-          refreshFlowCardsStatus();
-          return false;
-        }
-        appendRunLog('error', '', `[Backend] Failed to start server run: ${err.message}`);
-        refreshFlowCardsStatus();
-        showToast(`Local awf server unavailable: ${err.message}`, true);
-        return true;
-      }
-
-      const rootRunId = data.runId;
-      if (state.runState.abortRequested) {
-        fetch(`./api/runs/${encodeURIComponent(rootRunId)}/abort`, { method: 'POST' }).catch(() => {});
-        state.runState.serverRunId = null;
-        state.runState.externalRunId = null;
-        settleActiveWebStepStatuses('idle');
-        state.runState.status = 'idle';
-        refreshFlowCardsStatus();
-        return true;
-      }
-      state.runState.serverRunId = rootRunId;
-      state.runState.runId = rootRunId;
-      state.runState.externalRunId = rootRunId;
-      const modeTag = runMode === 'live' ? 'Live' : 'Dry Run';
-      appendRunLog(
-        'info',
-        '',
-        `=== ${resume ? 'Resuming' : 'Starting'} ${modeTag} workflow "${wfName}" on awf backend (runId=${rootRunId}${resume ? `, ${state.runState.completedSteps.size}/${steps.length} done` : ''}) ===`
-      );
-      persistCheckpoint('running');
-      refreshFlowCardsStatus();
-
+    function attachToServerRunEventStream(rootRunId, runMode, steps) {
       if (typeof EventSource === 'undefined') {
         appendRunLog('warn', '', 'Browser does not support EventSource; status updates unavailable.');
-        return true;
+        return;
       }
-
+      closeLiveRunEventSource();
+      const stepIds = new Set((steps || []).map((s) => s.id));
+      const modeTag = runMode === 'live' ? 'Live' : 'Dry Run';
       const seenSeqByRun = new Map();
       const es = new EventSource(`./api/events?runId=${encodeURIComponent(rootRunId)}`);
       state.runState.liveEventSource = es;
@@ -16138,6 +16181,9 @@ steps:
             state.runState.stepStatus.set(sid, 'passed');
             state.runState.completedSteps.add(sid);
             state.runState.pendingHumans.delete(sid);
+            if (state.stepFiles?.open && state.stepFiles.stepId === sid) {
+              loadStepFilesInspector(sid);
+            }
           }
           appendRunLog('ok', isRootEvent ? sid : '', `${subPrefix}Step "${sid}" passed${p.durationMs ? ` (${p.durationMs}ms)` : ''}`);
           if (isRootEvent) persistCheckpoint('running');
@@ -16145,6 +16191,9 @@ steps:
           if (isRootEvent && isKnownStep) {
             state.runState.stepStatus.set(sid, 'failed');
             state.runState.pendingHumans.delete(sid);
+            if (state.stepFiles?.open && state.stepFiles.stepId === sid) {
+              loadStepFilesInspector(sid);
+            }
           }
           appendRunLog(
             'error',
@@ -16202,6 +16251,101 @@ steps:
           closeLiveRunEventSource();
         }
       };
+    }
+
+    async function runWorkflowOnServer({ resume = false, checkpoint = null, startStepId = null, runMode = 'live' } = {}) {
+      const steps = Array.isArray(state.currentWorkflow?.steps) ? state.currentWorkflow.steps.filter((s) => s && s.id) : [];
+      if (steps.length === 0) {
+        showToast('No steps to run', true);
+        return true;
+      }
+      const stepIds = new Set(steps.map((s) => s.id));
+      const wfId = getActiveWorkflowId();
+      const wfName = state.currentWorkflow?.metadata?.name || wfId;
+      const workingDir = getActiveWorkingDir();
+
+      closeLiveRunEventSource();
+      state.runState.resumableCheckpoint = null;
+      let rerunSeed = null;
+      if (resume && checkpoint) {
+        restoreRunStateFromCheckpoint(checkpoint, steps);
+      } else if (startStepId) {
+        rerunSeed = prepareRerunSeed(startStepId);
+      } else {
+        resetWorkflowRun(true);
+      }
+
+      openRunLogDrawer(true);
+      state.runState.status = 'running';
+      state.runState.abortRequested = false;
+      state.runState.serverSubRunIds.clear();
+      refreshFlowCardsStatus();
+
+      let data;
+      try {
+        const res = await fetch('./api/workflows/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            doc: state.currentWorkflow,
+            workflowId: wfId,
+            mode: runMode === 'live' ? 'live' : 'dry-run',
+            variables: state.runState.varValues || {},
+            runtimeId: state.targetRuntime || 'portable',
+            workingDir,
+            startStepId: startStepId || undefined,
+            initialCompletedSteps: rerunSeed?.isPartialRerun ? rerunSeed.completedSteps : undefined,
+            initialRetryCounts: rerunSeed?.isPartialRerun ? rerunSeed.retryCounts : undefined,
+            initialStepRunCounts: rerunSeed?.isPartialRerun ? rerunSeed.stepRunCounts : undefined,
+            resume: Boolean(resume),
+            checkpoint: resume ? checkpoint : null,
+          }),
+        });
+        if (!res.ok && (res.status === 404 || res.status === 405) && runMode !== 'live') {
+          state.runState.status = 'idle';
+          state.runState.serverRunId = null;
+          refreshFlowCardsStatus();
+          return false;
+        }
+        data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false || !data.runId) {
+          throw new Error(data.error || `Server returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        state.runState.status = 'idle';
+        state.runState.serverRunId = null;
+        if (runMode !== 'live') {
+          refreshFlowCardsStatus();
+          return false;
+        }
+        appendRunLog('error', '', `[Backend] Failed to start server run: ${err.message}`);
+        refreshFlowCardsStatus();
+        showToast(`Local awf server unavailable: ${err.message}`, true);
+        return true;
+      }
+
+      const rootRunId = data.runId;
+      if (state.runState.abortRequested) {
+        fetch(`./api/runs/${encodeURIComponent(rootRunId)}/abort`, { method: 'POST' }).catch(() => {});
+        state.runState.serverRunId = null;
+        state.runState.externalRunId = null;
+        settleActiveWebStepStatuses('idle');
+        state.runState.status = 'idle';
+        refreshFlowCardsStatus();
+        return true;
+      }
+      state.runState.serverRunId = rootRunId;
+      state.runState.runId = rootRunId;
+      state.runState.externalRunId = rootRunId;
+      const modeTag = runMode === 'live' ? 'Live' : 'Dry Run';
+      appendRunLog(
+        'info',
+        '',
+        `=== ${resume ? 'Resuming' : 'Starting'} ${modeTag} workflow "${wfName}" on awf backend (runId=${rootRunId}${resume ? `, ${state.runState.completedSteps.size}/${steps.length} done` : ''}) ===`
+      );
+      persistCheckpoint('running');
+      refreshFlowCardsStatus();
+      attachToServerRunEventStream(rootRunId, runMode, steps);
       return true;
     }
 

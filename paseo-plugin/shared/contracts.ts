@@ -511,6 +511,10 @@ export const workflowRunStateRpc = defineRpc({
   name: "workflow.run-state",
   input: z.object({
     workspaceKey: z.string(),
+    workspaceId: z.string().optional(),
+    cwd: z.string().optional(),
+    workflowId: z.string().optional(),
+    filePath: z.string().optional(),
   }),
   output: z.object({
     snapshot: RunSnapshotSchema.nullable(),

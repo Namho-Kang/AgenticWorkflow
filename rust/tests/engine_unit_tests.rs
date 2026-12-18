@@ -1363,7 +1363,9 @@ fn output_var_in_dir_path_and_embedded_skills_are_up_to_date() {
     assert!(awf::spec::SKILL_AUTHOR_MD.contains("variableSources"));
     assert!(awf::spec::SKILL_AUTHOR_MD.contains("dir: features/{feature}"));
     assert!(awf::spec::SKILL_RUNNER_MD.contains("variableSources"));
-    assert!(awf::spec::SKILL_RUNNER_MD.contains("Never mark a step `passed` if any declared output file is missing on disk"));
+    assert!(awf::spec::SKILL_AUTHOR_MD.contains("minItems"));
+    assert!(awf::spec::SKILL_RUNNER_MD.contains("allowUnchanged"));
+    assert!(awf::spec::SKILL_RUNNER_MD.contains("Never mark a step `passed` if any check above fails"));
 
     let bad_doc = json!({
         "specVersion": "0.4",
@@ -1515,4 +1517,340 @@ fn inspect_step_artifacts_and_read_artifact_preview_handle_vars_upstream_from_an
         65536,
     );
     assert_eq!(miss_prev["exists"], json!(false));
+}
+
+#[test]
+fn edge_empty_whitespace_and_invalid_json_outputs_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    let vars = serde_json::Map::new();
+    let empty_snap = awf::engine::edges::OutputSnapshot::default();
+
+    // 1. 0-byte file -> FAIL
+    std::fs::write(tmp.path().join("empty.md"), "").unwrap();
+    let step_empty = json!({ "id": "s1", "outputs": [{ "name": "empty.md" }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_empty, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("empty (0 bytes)"), "got: {err}");
+
+    // 2. allowEmpty: true -> PASS
+    let step_allow = json!({ "id": "s1", "outputs": [{ "name": "empty.md", "allowEmpty": true }] });
+    assert!(awf::engine::edges::verify_step_outputs_post_run(&step_allow, None, cwd, &vars, None, &empty_snap).is_ok());
+
+    // 3. Whitespace-only file -> FAIL
+    std::fs::write(tmp.path().join("ws.md"), "   \n\t\n  ").unwrap();
+    let step_ws = json!({ "id": "s2", "outputs": [{ "name": "ws.md" }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_ws, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("whitespace"), "got: {err}");
+
+    // 4. Invalid JSON -> FAIL
+    std::fs::write(tmp.path().join("bad.json"), "{ not valid json").unwrap();
+    let step_bad = json!({ "id": "s3", "outputs": [{ "name": "bad.json" }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_bad, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("invalid JSON"), "got: {err}");
+
+    // 5. Empty JSON array [] -> FAIL
+    std::fs::write(tmp.path().join("arr.json"), "[]").unwrap();
+    let step_arr = json!({ "id": "s4", "outputs": [{ "name": "arr.json" }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_arr, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("JSON file is empty"), "got: {err}");
+
+    // 6. Directory at output path -> FAIL
+    std::fs::create_dir(tmp.path().join("dir.md")).unwrap();
+    let step_dir = json!({ "id": "s5", "outputs": [{ "name": "dir.md" }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_dir, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("directory"), "got: {err}");
+
+    // 7. minBytes enforcement
+    std::fs::write(tmp.path().join("short.md"), "hi").unwrap();
+    let step_minb = json!({ "id": "s6", "outputs": [{ "name": "short.md", "minBytes": 50 }] });
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step_minb, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("minBytes 50"), "got: {err}");
+}
+
+#[test]
+fn edge_stale_file_from_previous_run_fails_until_updated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    let vars = serde_json::Map::new();
+    let out_path = tmp.path().join("hypotheses.md");
+    std::fs::write(&out_path, "## Hypotheses\n- H1: old run\n").unwrap();
+
+    let step = json!({ "id": "hyp", "outputs": [{ "name": "hypotheses.md" }] });
+    let pre_snap = awf::engine::edges::capture_output_snapshots(&step, cwd, &vars, None);
+
+    // Step finishes without touching the file -> stale FAIL!
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &pre_snap)
+        .unwrap_err();
+    assert!(err.contains("stale file from a previous run"), "got: {err}");
+
+    // allowUnchanged: true -> PASS
+    let step_allow = json!({
+        "id": "hyp",
+        "outputs": [{ "name": "hypotheses.md", "allowUnchanged": true }]
+    });
+    assert!(awf::engine::edges::verify_step_outputs_post_run(&step_allow, None, cwd, &vars, None, &pre_snap).is_ok());
+
+    // Step writes updated content -> PASS
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    std::fs::write(&out_path, "## Hypotheses\n- H1: new run\n- H2: new run\n").unwrap();
+    assert!(awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &pre_snap).is_ok());
+}
+
+#[test]
+fn edge_structured_item_count_hypotheses_min_and_max() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    let vars = serde_json::Map::new();
+    let empty_snap = awf::engine::edges::OutputSnapshot::default();
+    let path = tmp.path().join("hypotheses.md");
+
+    let step = json!({
+        "id": "generate_hypotheses",
+        "outputs": [{
+            "name": "hypotheses.md",
+            "itemKey": "Hypotheses",
+            "minItems": 3,
+            "maxItems": 4,
+            "requiredSections": ["## Hypotheses", "## Evidence"]
+        }]
+    });
+
+    // 0 hypotheses (prose only, no items) -> FAIL
+    std::fs::write(&path, "## Hypotheses\nNo hypotheses generated.\n## Evidence\nNone.\n").unwrap();
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("at least 3 structured item(s)"), "got: {err}");
+    assert!(err.contains("found 0"), "got: {err}");
+
+    // 1 hypothesis when 3 required -> FAIL
+    std::fs::write(&path, "## Hypotheses\n- H1: only one\n## Evidence\nSome data\n").unwrap();
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("at least 3 structured item(s)"), "got: {err}");
+    assert!(err.contains("found 1"), "got: {err}");
+
+    // 3 hypotheses but missing required section -> FAIL
+    std::fs::write(&path, "## Hypotheses\n- H1: a\n- H2: b\n- H3: c\n").unwrap();
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("missing required section"), "got: {err}");
+
+    // 3 hypotheses + required sections -> PASS
+    std::fs::write(&path, "## Hypotheses\n- H1: a\n- H2: b\n- H3: c\n## Evidence\nLogs\n").unwrap();
+    assert!(awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &empty_snap).is_ok());
+
+    // 5 hypotheses when maxItems is 4 -> FAIL
+    std::fs::write(&path, "## Hypotheses\n- H1: a\n- H2: b\n- H3: c\n- H4: d\n- H5: e\n## Evidence\nLogs\n").unwrap();
+    let err = awf::engine::edges::verify_step_outputs_post_run(&step, None, cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("at most 4 structured item(s)"), "got: {err}");
+}
+
+#[test]
+fn edge_downstream_foreach_contract_enforced_at_producer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    let vars = serde_json::Map::new();
+    let empty_snap = awf::engine::edges::OutputSnapshot::default();
+    let path = tmp.path().join("hypotheses.json");
+
+    let doc = json!({
+        "steps": [
+            {
+                "id": "propose",
+                "outputs": [{ "name": "hypotheses.json" }]
+            },
+            {
+                "id": "validate_each",
+                "execution": {
+                    "mode": "for_each",
+                    "items": "steps.propose.outputs.hypotheses.json",
+                    "item_key": "hypotheses",
+                    "min_items": 3
+                }
+            }
+        ]
+    });
+    let step = &doc["steps"][0];
+
+    // Only 1 hypothesis in JSON -> fails right at `propose` because downstream `validate_each` needs 3!
+    std::fs::write(&path, r#"{"hypotheses": [{"id": "H1", "title": "Only one"}]}"#).unwrap();
+    let err = awf::engine::edges::verify_step_outputs_post_run(step, Some(&doc), cwd, &vars, None, &empty_snap)
+        .unwrap_err();
+    assert!(err.contains("downstream for_each step \"validate_each\""), "got: {err}");
+    assert!(err.contains("requires at least 3 item(s)"), "got: {err}");
+
+    // 3 hypotheses -> PASS
+    std::fs::write(
+        &path,
+        r#"{"hypotheses": [{"id": "H1"}, {"id": "H2"}, {"id": "H3"}]}"#,
+    )
+    .unwrap();
+    assert!(awf::engine::edges::verify_step_outputs_post_run(step, Some(&doc), cwd, &vars, None, &empty_snap).is_ok());
+}
+
+#[test]
+fn edge_pre_step_unresolved_var_and_missing_or_empty_required_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    let vars = serde_json::Map::new();
+
+    // 1. Unresolved {feature} placeholder -> FAIL before agent starts
+    let step_var = json!({
+        "id": "design",
+        "outputs": [{ "name": "design.md", "dir": "features/{feature}" }]
+    });
+    let err = awf::engine::edges::validate_pre_step_inputs(&step_var, None, cwd, &vars, None)
+        .unwrap_err();
+    assert!(err.contains("unresolved variable placeholder"), "got: {err}");
+    assert!(err.contains("{feature}"), "got: {err}");
+
+    // 2. Missing required input -> FAIL
+    let step_miss = json!({
+        "id": "review",
+        "inputs": [{ "name": "spec.md", "required": true }]
+    });
+    let err = awf::engine::edges::validate_pre_step_inputs(&step_miss, None, cwd, &vars, None)
+        .unwrap_err();
+    assert!(err.contains("does not exist"), "got: {err}");
+
+    // 3. Empty required input -> FAIL
+    std::fs::write(tmp.path().join("spec.md"), "   \n").unwrap();
+    let err = awf::engine::edges::validate_pre_step_inputs(&step_miss, None, cwd, &vars, None)
+        .unwrap_err();
+    assert!(err.contains("whitespace"), "got: {err}");
+
+    // 4. Optional input (required: false) or allowEmpty: true -> PASS
+    let step_opt = json!({
+        "id": "review",
+        "inputs": [
+            { "name": "missing_retry_feedback.md", "required": false },
+            { "name": "spec.md", "required": true, "allowEmpty": true }
+        ]
+    });
+    assert!(awf::engine::edges::validate_pre_step_inputs(&step_opt, None, cwd, &vars, None).is_ok());
+}
+
+#[tokio::test]
+async fn edge_live_runner_foreach_zero_items_fails_unless_min_items_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+    std::fs::write(tmp.path().join("items.json"), r#"{"hypotheses": []}"#).unwrap();
+
+    let make_doc = |min_items: Option<u64>| {
+        let mut exec = json!({
+            "mode": "for_each",
+            "items": "items.json",
+            "item_key": "hypotheses",
+            "max_concurrency": 2
+        });
+        if let Some(m) = min_items {
+            exec["min_items"] = json!(m);
+        }
+        json!({
+            "specVersion": "1.2",
+            "kind": "AgenticWorkflow",
+            "metadata": { "id": "fe_test", "name": "ForEach Test" },
+            "steps": [
+                {
+                    "id": "check_hyps",
+                    "name": "Check Hypotheses",
+                    "trigger": { "type": "manual" },
+                    "execution": exec,
+                    "executor": { "agent": "orchestrator", "model": "orchestrator", "effort": "low" },
+                    "instructions": "Check each hypothesis",
+                    "transitions": { "on_pass": { "goto": "END" } }
+                }
+            ]
+        })
+    };
+
+    struct DummyCb;
+    #[async_trait::async_trait]
+    impl awf::engine::runner::RunnerCallbacks for DummyCb {
+        async fn on_event(
+            &self,
+            _: awf::engine::runner::RuntimeEvent,
+            _: bool,
+            _: Option<&str>,
+        ) {
+        }
+    }
+
+    // Default (min_items = 1) in live mode -> 0 items MUST FAIL
+    let mut opts = awf::engine::runner::WorkflowRunOptions::default();
+    opts.mode = "live".to_string();
+    opts.cwd = Some(cwd.to_string());
+    let exec_arc: Arc<dyn awf::engine::executors::StepExecutor> =
+        Arc::new(awf::engine::executors::CliStepExecutor);
+    let cb_arc: Arc<dyn awf::engine::runner::RunnerCallbacks> = Arc::new(DummyCb);
+    let res_fail = awf::engine::runner::execute_workflow(
+        make_doc(None),
+        opts,
+        exec_arc.clone(),
+        cb_arc.clone(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    assert!(!res_fail.ok, "0 items in live for_each must fail by default");
+
+    // Explicit min_items: 0 -> 0 items PASSES
+    let mut opts_ok = awf::engine::runner::WorkflowRunOptions::default();
+    opts_ok.mode = "live".to_string();
+    opts_ok.cwd = Some(cwd.to_string());
+    let res_ok = awf::engine::runner::execute_workflow(
+        make_doc(Some(0)),
+        opts_ok,
+        exec_arc,
+        cb_arc,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    assert!(res_ok.ok, "min_items: 0 should allow 0 items to pass");
+}
+
+#[test]
+fn edge_validator_rejects_invalid_output_and_foreach_bounds() {
+    let bad_doc = json!({
+        "specVersion": "1.2",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "bad_bounds", "name": "Bad Bounds" },
+        "steps": [
+            {
+                "id": "s1",
+                "name": "Step 1",
+                "trigger": { "type": "manual" },
+                "executor": { "agent": "orchestrator", "model": "orchestrator", "effort": "low" },
+                "instructions": "Produce output",
+                "outputs": [
+                    { "name": "out.md", "minItems": 5, "maxItems": 2, "minBytes": -1 }
+                ],
+                "transitions": { "on_pass": { "goto": "s2" } }
+            },
+            {
+                "id": "s2",
+                "name": "Step 2",
+                "trigger": { "type": "after_step", "from": "s1" },
+                "execution": {
+                    "mode": "for_each",
+                    "items": "steps.s1.outputs.out.md",
+                    "min_items": 4,
+                    "max_items": 2
+                },
+                "executor": { "agent": "orchestrator", "model": "orchestrator", "effort": "low" },
+                "instructions": "Consume",
+                "transitions": { "on_pass": { "goto": "END" } }
+            }
+        ]
+    });
+    let issues = awf::yaml_doc::validate_workflow_doc(&bad_doc, None, &json!({}), None);
+    let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
+    assert!(codes.contains(&"E_OUTPUT_CONTRACT"), "issues: {:?}", issues);
+    assert!(codes.contains(&"E_FOREACH_BOUNDS"), "issues: {:?}", issues);
 }

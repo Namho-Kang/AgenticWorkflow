@@ -614,7 +614,7 @@ async fn bridge_stop_settles_running_steps_and_missing_outputs_fail_in_live_mode
         .as_array()
         .unwrap()
         .iter()
-        .any(|l| l["msg"].as_str().unwrap_or("").contains("Required output file(s) missing on disk"));
+        .any(|l| l["msg"].as_str().unwrap_or("").contains("missing required output file on disk"));
     assert!(has_missing_log, "expected missing output error in logs: {}", snap_a["logs"]);
 
     // Part B: Binary output file (.pptx with non-UTF8 bytes) created on disk -> MUST pass!
@@ -842,4 +842,47 @@ async fn streaming_command_abort_kills_process_group_without_hanging_on_grandchi
         elapsed < Duration::from_secs(3),
         "abort with grandchild holding stdout took too long: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn bridge_run_state_restores_disk_checkpoint_after_restart() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Pre-populate a saved checkpoint on disk (simulating a previous run before restart)
+    let cp = awf::engine::checkpoint::create_checkpoint_payload(&json!({
+        "runId": "run_prev_1",
+        "workflowId": "persist-wf",
+        "filePath": root.join(".agenticWorkflows/persist-wf.yaml").to_string_lossy(),
+        "mode": "live",
+        "status": "paused",
+        "varValues": { "feature": "billing" },
+        "stepStatus": { "s1": "passed", "s2": "running" },
+        "completedSteps": ["s1"],
+        "currentStepId": "s2"
+    }));
+    awf::engine::checkpoint::save_checkpoint(root, &cp).unwrap();
+
+    // Fresh bridge process (empty in-memory active_runs / last_snapshots)
+    let mut client = BridgeClient::spawn().await;
+    let st = client
+        .call(
+            "run.state",
+            json!({
+                "workspaceKey": "ws_fresh",
+                "cwd": root.to_string_lossy(),
+                "workflowId": "persist-wf",
+            }),
+        )
+        .await;
+    let snap = &st["result"]["snapshot"];
+    assert_eq!(snap["workflowId"], "persist-wf");
+    assert_eq!(snap["stepStatus"]["s1"], "passed");
+    assert_eq!(snap["stepStatus"]["s2"], "idle", "stale running step must be settled to idle after restart");
+    assert_eq!(snap["varValues"]["feature"], "billing");
+    assert_eq!(snap["resumable"], true);
+
+    let BridgeClient { mut child, stdin, .. } = client;
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }

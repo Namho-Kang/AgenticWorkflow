@@ -1256,7 +1256,11 @@ fn peek_file_is_binary(path: &std::path::Path) -> bool {
     if slice.contains(&0) {
         return true;
     }
-    // Trim up to 3 trailing bytes in case a multi-byte UTF-8 char straddles the 4096-byte boundary.
+    // Only trim up to 3 trailing bytes if we hit the buffer boundary (n == buf.len())
+    // where a multi-byte UTF-8 sequence could be split mid-character.
+    if n < buf.len() {
+        return std::str::from_utf8(slice).is_err();
+    }
     for trim in 0..=3usize.min(n) {
         if std::str::from_utf8(&slice[..n - trim]).is_ok() {
             return false;
@@ -1562,4 +1566,707 @@ pub fn read_artifact_preview(abs_path: &str, cwd: Option<&str>, max_bytes: usize
         "truncated": truncated,
         "content": content,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Strict Live Step Input/Output & Contract Verification (SSOT)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub exists: bool,
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+    pub content_hash: u64,
+}
+
+impl FileFingerprint {
+    pub fn missing() -> Self {
+        Self {
+            exists: false,
+            len: 0,
+            modified_ns: None,
+            content_hash: 0,
+        }
+    }
+
+    pub fn is_unchanged_from(&self, prev: &FileFingerprint) -> bool {
+        prev.exists
+            && self.exists
+            && self.len == prev.len
+            && self.content_hash == prev.content_hash
+            && self.modified_ns == prev.modified_ns
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OutputSnapshot {
+    pub exact: std::collections::HashMap<String, FileFingerprint>,
+    pub wildcard: std::collections::HashMap<String, std::collections::HashMap<String, FileFingerprint>>,
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn fingerprint_path(path: &std::path::Path) -> FileFingerprint {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return FileFingerprint::missing();
+    };
+    if !meta.is_file() {
+        return FileFingerprint::missing();
+    }
+    let len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+
+    use std::io::{Read, Seek, SeekFrom};
+    let mut hash: u64 = 0xcbf29ce484222325;
+    hash = fnv1a_64_update(hash, &len.to_le_bytes());
+    if let Ok(mut f) = std::fs::File::open(path) {
+        if len <= 4 * 1024 * 1024 {
+            let mut buf = [0u8; 16384];
+            while let Ok(n) = f.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                hash = fnv1a_64_update(hash, &buf[..n]);
+            }
+        } else {
+            let mut head = vec![0u8; 65536];
+            if let Ok(n) = f.read(&mut head) {
+                hash = fnv1a_64_update(hash, &head[..n]);
+            }
+            if f.seek(SeekFrom::End(-65536)).is_ok() {
+                let mut tail = vec![0u8; 65536];
+                if let Ok(n) = f.read(&mut tail) {
+                    hash = fnv1a_64_update(hash, &tail[..n]);
+                }
+            }
+        }
+    }
+
+    FileFingerprint {
+        exists: true,
+        len,
+        modified_ns,
+        content_hash: hash,
+    }
+}
+
+pub fn find_unresolved_var_placeholders(path_str: &str) -> Vec<String> {
+    let expr_re = Regex::new(r"\$\{\{[^}]*\}\}").unwrap();
+    let stripped = expr_re.replace_all(path_str, "");
+    let var_re = Regex::new(r"\{([a-zA-Z_][a-zA-Z0-9_.-]*)\}").unwrap();
+    let mut found = Vec::new();
+    for caps in var_re.captures_iter(&stripped) {
+        let token = caps.get(0).unwrap().as_str().to_string();
+        if !found.contains(&token) {
+            found.push(token);
+        }
+    }
+    found
+}
+
+fn resolve_effective_input_artifact(inp: &Value, doc: Option<&Value>) -> Value {
+    let mut effective_art = inp.clone();
+    let has_own_loc = inp
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || inp
+            .get("dir")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    if has_own_loc {
+        return effective_art;
+    }
+    let Some(from_str) = inp.get("from").and_then(|v| v.as_str()).map(|s| s.trim()) else {
+        return effective_art;
+    };
+    let Some(steps) = doc.and_then(|d| d.get("steps")).and_then(|v| v.as_array()) else {
+        return effective_art;
+    };
+    let from_re = Regex::new(r"^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$").unwrap();
+    if let Some(caps) = from_re.captures(from_str) {
+        let prod_step_id = caps.get(1).unwrap().as_str();
+        let prod_out_name = caps.get(2).unwrap().as_str();
+        if let Some(prod_step) = steps
+            .iter()
+            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(prod_step_id))
+        {
+            if let Some(prod_out) = prod_step
+                .get("outputs")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find(|o| {
+                        o.get("name").and_then(|v| v.as_str()) == Some(prod_out_name)
+                    })
+                })
+            {
+                if let Some(obj) = effective_art.as_object_mut() {
+                    if let Some(p) = prod_out.get("path").cloned() {
+                        obj.insert("path".to_string(), p);
+                    }
+                    if let Some(d) = prod_out.get("dir").cloned() {
+                        obj.insert("dir".to_string(), d);
+                    }
+                }
+            }
+        }
+    }
+    effective_art
+}
+
+fn expand_wildcard_paths(resolved_template: &str) -> Vec<String> {
+    let dir = get_dir_name(resolved_template);
+    let base = crate::engine::expr::get_base_name(resolved_template);
+    let matches = crate::engine::runner::list_matches_disk(dir, base);
+    matches
+        .into_iter()
+        .map(|m| {
+            if m.contains('/') || std::path::Path::new(&m).is_absolute() {
+                m
+            } else {
+                join_path(dir, &m)
+            }
+        })
+        .collect()
+}
+
+/// Snapshot pre-execution fingerprints of all declared step outputs so post-run verification
+/// can detect stale untouched files left over from a previous run.
+pub fn capture_output_snapshots(
+    step: &Value,
+    cwd: &str,
+    var_values: &Map<String, Value>,
+    extra_ctx: Option<&Value>,
+) -> OutputSnapshot {
+    let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
+    let mut snap = OutputSnapshot::default();
+    for out in to_arr(step.get("outputs")) {
+        let resolved = resolve_artifact_path(&out, eff_cwd, var_values, extra_ctx);
+        if resolved.contains('*') {
+            let mut map = std::collections::HashMap::new();
+            for p in expand_wildcard_paths(&resolved) {
+                map.insert(p.clone(), fingerprint_path(std::path::Path::new(&p)));
+            }
+            snap.wildcard.insert(resolved, map);
+        } else {
+            snap.exact
+                .insert(resolved.clone(), fingerprint_path(std::path::Path::new(&resolved)));
+        }
+    }
+    snap
+}
+
+fn check_file_content_non_empty(
+    path: &std::path::Path,
+    allow_empty: bool,
+    min_bytes: Option<u64>,
+) -> Result<(u64, Option<String>), String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Err("file does not exist on disk".to_string());
+    };
+    if meta.is_dir() {
+        return Err("expected a regular file, but path is a directory".to_string());
+    }
+    if !meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+    let len = meta.len();
+    if let Some(mb) = min_bytes {
+        if len < mb {
+            return Err(format!("file is too small ({len} bytes < minBytes {mb})"));
+        }
+    }
+    if len == 0 {
+        if allow_empty {
+            return Ok((0, Some(String::new())));
+        }
+        return Err("file exists but is empty (0 bytes)".to_string());
+    }
+    if peek_file_is_binary(path) {
+        return Ok((len, None));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            // Non-UTF-8 binary payload (e.g. .pptx/.pdf/.png whose binary bytes start after 4KB)
+            return Ok((len, None));
+        }
+        Err(e) => return Err(format!("failed to read file content: {e}")),
+    };
+    if !allow_empty && text.trim().is_empty() {
+        return Err(format!("file exists ({len} bytes) but contains only whitespace"));
+    }
+    let is_json_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if is_json_ext {
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("invalid JSON: {e}"))?;
+        if !allow_empty {
+            let is_empty_json = parsed.is_null()
+                || parsed.as_array().map(|a| a.is_empty()).unwrap_or(false)
+                || parsed.as_object().map(|o| o.is_empty()).unwrap_or(false);
+            if is_empty_json {
+                return Err(format!("JSON file is empty ({parsed})"));
+            }
+        }
+    }
+    Ok((len, Some(text)))
+}
+
+/// Strict pre-step validation for `live` mode:
+/// 1. Rejects unresolved `{var}` placeholders in any input/output path before spawning an agent.
+/// 2. Rejects missing or empty required disk inputs (unless `required: false` or `allowEmpty: true`).
+pub fn validate_pre_step_inputs(
+    step: &Value,
+    doc: Option<&Value>,
+    cwd: &str,
+    var_values: &Map<String, Value>,
+    extra_ctx: Option<&Value>,
+) -> Result<(), String> {
+    let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
+    let step_id = step.get("id").and_then(|v| v.as_str()).unwrap_or("step");
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Check unresolved `{var}` placeholders in inputs and outputs
+    for (kind, arr) in [
+        ("input", to_arr(step.get("inputs"))),
+        ("output", to_arr(step.get("outputs"))),
+    ] {
+        for art in arr {
+            let eff = if kind == "input" {
+                resolve_effective_input_artifact(&art, doc)
+            } else {
+                art.clone()
+            };
+            let resolved = resolve_artifact_path(&eff, eff_cwd, var_values, extra_ctx);
+            let unresolved = find_unresolved_var_placeholders(&resolved);
+            if !unresolved.is_empty() {
+                let name = art.get("name").and_then(|v| v.as_str()).unwrap_or(&resolved);
+                errors.push(format!(
+                    "{kind} \"{name}\" has unresolved variable placeholder(s) {} in path \"{resolved}\"",
+                    unresolved.join(", ")
+                ));
+            }
+        }
+    }
+
+    // 2. Check required disk inputs exist and are non-empty
+    for inp in to_arr(step.get("inputs")) {
+        let required = inp.get("required").and_then(|v| v.as_bool()) != Some(false);
+        if !required {
+            continue;
+        }
+        let has_dynamic_source = inp
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_dynamic_source {
+            continue;
+        }
+        let allow_empty = inp
+            .get("allowEmpty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let eff = resolve_effective_input_artifact(&inp, doc);
+        let resolved = resolve_artifact_path(&eff, eff_cwd, var_values, extra_ctx);
+        if !find_unresolved_var_placeholders(&resolved).is_empty() {
+            continue; // Already reported above
+        }
+        let name = inp.get("name").and_then(|v| v.as_str()).unwrap_or(&resolved);
+        if resolved.contains('*') {
+            let matches = expand_wildcard_paths(&resolved);
+            if matches.is_empty() {
+                errors.push(format!(
+                    "required input \"{name}\" matched 0 files for pattern \"{resolved}\""
+                ));
+            } else if !allow_empty {
+                let any_non_empty = matches
+                    .iter()
+                    .any(|p| check_file_content_non_empty(std::path::Path::new(p), false, None).is_ok());
+                if !any_non_empty {
+                    errors.push(format!(
+                        "required input \"{name}\" matched {} file(s) for \"{resolved}\" but all are empty/invalid",
+                        matches.len()
+                    ));
+                }
+            }
+        } else {
+            let p = std::path::Path::new(&resolved);
+            if let Err(reason) = check_file_content_non_empty(p, allow_empty, None) {
+                errors.push(format!(
+                    "required input \"{name}\" ({resolved}): {reason}"
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Step \"{step_id}\" pre-flight input check failed:\n- {}",
+            errors.join("\n- ")
+        ))
+    }
+}
+
+/// Strict post-step output verification for `live` mode:
+/// - Existence & regular file check
+/// - Freshness check against pre-step snapshots (catches stale files left over from a previous run)
+/// - Non-empty / non-whitespace / valid non-empty JSON / `minBytes` check
+/// - `requiredSections` check
+/// - Explicit `minItems` / `maxItems` structured item count check
+/// - Automatic downstream `for_each` consumer item count check (fails early at the producing step)
+pub fn verify_step_outputs_post_run(
+    step: &Value,
+    doc: Option<&Value>,
+    cwd: &str,
+    var_values: &Map<String, Value>,
+    extra_ctx: Option<&Value>,
+    pre_snapshots: &OutputSnapshot,
+) -> Result<(), String> {
+    let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
+    let step_id = step.get("id").and_then(|v| v.as_str()).unwrap_or("step");
+    let outputs = to_arr(step.get("outputs"));
+    if outputs.is_empty() {
+        return Ok(());
+    }
+
+    // Discover downstream `for_each` steps referencing `steps.<step_id>.outputs.<out_name>`
+    struct DownstreamForEach {
+        step_id: String,
+        target_out_name: String,
+        min_items: usize,
+        max_items: Option<usize>,
+        item_key: Option<String>,
+        dep_field: Option<String>,
+    }
+    let mut downstream_consumers: Vec<DownstreamForEach> = Vec::new();
+    let items_ref_re = Regex::new(r"^steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9._\-{}*]+)$").unwrap();
+    if let Some(steps) = doc.and_then(|d| d.get("steps")).and_then(|v| v.as_array()) {
+        for ds in steps {
+            let ds_mode = ds
+                .pointer("/execution/mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if ds_mode != "for_each" {
+                continue;
+            }
+            let Some(items_expr) = ds.pointer("/execution/items").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(caps) = items_ref_re.captures(items_expr.trim()) else {
+                continue;
+            };
+            if caps.get(1).unwrap().as_str() != step_id {
+                continue;
+            }
+            let ds_id = ds
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("for_each_step")
+                .to_string();
+            let target_out_name = caps.get(2).unwrap().as_str().to_string();
+            let min_items = ds
+                .pointer("/execution/min_items")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(1);
+            let max_items = ds
+                .pointer("/execution/max_items")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let item_key = ds
+                .pointer("/execution/item_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let dep_field = ds
+                .pointer("/execution/dependency_field")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            downstream_consumers.push(DownstreamForEach {
+                step_id: ds_id,
+                target_out_name,
+                min_items,
+                max_items,
+                item_key,
+                dep_field,
+            });
+        }
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+
+    for out in &outputs {
+        let raw_name = out.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let sub_name = substitute_vars(raw_name, var_values, extra_ctx);
+        let display_name = if sub_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            sub_name.clone()
+        };
+        let resolved = resolve_artifact_path(out, eff_cwd, var_values, extra_ctx);
+
+        let allow_empty = out
+            .get("allowEmpty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let allow_unchanged = out
+            .get("allowUnchanged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let min_bytes = out.get("minBytes").and_then(|v| v.as_u64());
+        let min_items = out
+            .get("minItems")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let max_items = out
+            .get("maxItems")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let item_key = out
+            .get("itemKey")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let required_sections: Vec<String> = out
+            .get("requiredSections")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(|x| x.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if resolved.contains('*') {
+            let matches = expand_wildcard_paths(&resolved);
+            if matches.is_empty() {
+                errors.push(format!(
+                    "output \"{display_name}\" matched 0 files for pattern \"{resolved}\""
+                ));
+                continue;
+            }
+            if !allow_unchanged {
+                if let Some(prev_map) = pre_snapshots.wildcard.get(&resolved) {
+                    let any_fresh = matches.iter().any(|p| {
+                        let cur = fingerprint_path(std::path::Path::new(p));
+                        match prev_map.get(p) {
+                            Some(prev) => !cur.is_unchanged_from(prev),
+                            None => cur.exists,
+                        }
+                    });
+                    if !any_fresh {
+                        errors.push(format!(
+                            "output \"{display_name}\" ({resolved}): all {} matched file(s) are stale and unchanged from before this step ran (set allowUnchanged: true to permit)",
+                            matches.len()
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let mut total_items = 0usize;
+            for p in &matches {
+                match check_file_content_non_empty(std::path::Path::new(p), allow_empty, min_bytes) {
+                    Ok((_, Some(txt))) => {
+                        if let Some(ik) = item_key {
+                            total_items += crate::engine::foreach::extract_items_from_content(
+                                &txt,
+                                Some(ik),
+                                None,
+                                true,
+                            )
+                            .len();
+                        } else {
+                            total_items += 1;
+                        }
+                    }
+                    Ok((_, None)) => {
+                        total_items += 1;
+                    }
+                    Err(reason) => {
+                        errors.push(format!("output \"{display_name}\" ({p}): {reason}"));
+                    }
+                }
+            }
+            if let Some(min) = min_items {
+                if total_items < min {
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): expected at least {min} item(s), found {total_items}"
+                    ));
+                }
+            }
+            if let Some(max) = max_items {
+                if total_items > max {
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): expected at most {max} item(s), found {total_items}"
+                    ));
+                }
+            }
+            continue;
+        }
+
+        // Exact file path
+        let path = std::path::Path::new(&resolved);
+        if !path.is_file() {
+            let detail = if path.is_dir() {
+                "expected a file, but found a directory"
+            } else {
+                "missing required output file on disk"
+            };
+            errors.push(format!("output \"{display_name}\" ({resolved}): {detail}"));
+            continue;
+        }
+
+        // Stale file check against pre-execution snapshot
+        if !allow_unchanged {
+            if let Some(prev) = pre_snapshots.exact.get(&resolved) {
+                let cur = fingerprint_path(path);
+                if cur.is_unchanged_from(prev) {
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): stale file from a previous run (unchanged mtime/size/content; set allowUnchanged: true to permit)"
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // Non-empty / valid JSON / minBytes check
+        let text_opt = match check_file_content_non_empty(path, allow_empty, min_bytes) {
+            Ok((_, txt)) => txt,
+            Err(reason) => {
+                errors.push(format!("output \"{display_name}\" ({resolved}): {reason}"));
+                continue;
+            }
+        };
+
+        let Some(text) = text_opt else {
+            // Binary file: cannot check text sections/items unless required
+            if !required_sections.is_empty() || min_items.is_some() || max_items.is_some() {
+                errors.push(format!(
+                    "output \"{display_name}\" ({resolved}): binary file cannot satisfy requiredSections/minItems/maxItems"
+                ));
+            }
+            continue;
+        };
+
+        // requiredSections check
+        if !required_sections.is_empty() {
+            let lower_text = text.to_ascii_lowercase();
+            let missing_secs: Vec<&String> = required_sections
+                .iter()
+                .filter(|sec| !lower_text.contains(&sec.to_ascii_lowercase()))
+                .collect();
+            if !missing_secs.is_empty() {
+                errors.push(format!(
+                    "output \"{display_name}\" ({resolved}): missing required section(s): {}",
+                    missing_secs
+                        .iter()
+                        .map(|s| format!("\"{s}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+
+        // Explicit minItems / maxItems contract check
+        if min_items.is_some() || max_items.is_some() {
+            let extracted = crate::engine::foreach::extract_items_from_content(
+                &text,
+                item_key,
+                None,
+                true,
+            );
+            let count = extracted.len();
+            if let Some(min) = min_items {
+                if count < min {
+                    let key_hint = item_key
+                        .map(|k| format!(" under \"{k}\""))
+                        .unwrap_or_default();
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): expected at least {min} structured item(s){key_hint}, found {count}"
+                    ));
+                }
+            }
+            if let Some(max) = max_items {
+                if count > max {
+                    let key_hint = item_key
+                        .map(|k| format!(" under \"{k}\""))
+                        .unwrap_or_default();
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): expected at most {max} structured item(s){key_hint}, found {count}"
+                    ));
+                }
+            }
+        }
+
+        // Automatic downstream for_each contract check
+        for ds in &downstream_consumers {
+            let target_sub = substitute_vars(&ds.target_out_name, var_values, extra_ctx);
+            let matches_out = raw_name == ds.target_out_name
+                || sub_name == target_sub
+                || strip_extension(raw_name) == strip_extension(&ds.target_out_name)
+                || strip_extension(&sub_name) == strip_extension(&target_sub);
+            if !matches_out {
+                continue;
+            }
+            let effective_key = ds.item_key.as_deref().or(item_key);
+            let extracted = crate::engine::foreach::extract_items_from_content(
+                &text,
+                effective_key,
+                ds.dep_field.as_deref(),
+                effective_key.is_some(),
+            );
+            let count = extracted.len();
+            if count < ds.min_items {
+                let key_hint = effective_key
+                    .map(|k| format!(" under \"{k}\""))
+                    .unwrap_or_default();
+                errors.push(format!(
+                    "output \"{display_name}\" ({resolved}): downstream for_each step \"{}\" requires at least {} item(s){key_hint}, found {count}",
+                    ds.step_id, ds.min_items
+                ));
+            }
+            if let Some(max) = ds.max_items {
+                if count > max {
+                    let key_hint = effective_key
+                        .map(|k| format!(" under \"{k}\""))
+                        .unwrap_or_default();
+                    errors.push(format!(
+                        "output \"{display_name}\" ({resolved}): downstream for_each step \"{}\" allows at most {max} item(s){key_hint}, found {count}",
+                        ds.step_id
+                    ));
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Step \"{step_id}\" output verification failed:\n- {}",
+            errors.join("\n- ")
+        ))
+    }
 }

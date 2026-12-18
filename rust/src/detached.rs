@@ -141,18 +141,93 @@ pub fn launch_detached_run(spec: DetachedRunSpec) -> Result<Value, String> {
         }
     }
 
-    child_cmd
+    let child = child_cmd
         .spawn()
         .map_err(|e| format!("Failed spawning detached worker: {e}"))?;
+    let _ = atomic_write(&run_dir.join("pid"), &child.id().to_string());
 
     Ok(json!({
         "ok": true,
         "runId": spec.run_id,
+        "pid": child.id(),
         "runDir": run_dir.to_string_lossy(),
         "stateFile": state_file.to_string_lossy(),
         "eventsFile": events_file.to_string_lossy(),
         "cmdDir": cmd_dir.to_string_lossy(),
     }))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Find the most recently updated detached run in `<cwd>/.agenticWorkflows/.runs/` that is still
+/// running or waiting for human input and whose worker PID is alive.
+pub fn find_latest_active_detached_run(cwd: &Path, workflow_id: Option<&str>) -> Option<Value> {
+    let runs_dir = runs_dir_for_cwd(cwd);
+    let entries = std::fs::read_dir(&runs_dir).ok()?;
+    let mut best: Option<(String, Value)> = None;
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let state_file = dir.join("state.json");
+        let Ok(raw) = std::fs::read_to_string(&state_file) else {
+            continue;
+        };
+        let Ok(snap) = serde_json::from_str::<DetachedStateSnapshot>(&raw) else {
+            continue;
+        };
+        if !matches!(snap.status.as_str(), "running" | "waiting_human") {
+            continue;
+        }
+        if let Some(wf) = workflow_id.filter(|s| !s.trim().is_empty()) {
+            if snap.workflow_id != wf {
+                continue;
+            }
+        }
+        let pid_opt = std::fs::read_to_string(dir.join("pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if let Some(pid) = pid_opt {
+            if !is_pid_alive(pid) {
+                continue;
+            }
+        }
+        let key = snap.updated_at.clone();
+        let candidate = json!({
+            "runId": snap.run_id,
+            "workflowId": snap.workflow_id,
+            "filePath": snap.file_path,
+            "mode": snap.mode,
+            "status": snap.status,
+            "pid": pid_opt,
+            "stateFile": state_file.to_string_lossy(),
+            "snapshot": serde_json::to_value(&snap).unwrap_or(Value::Null),
+        });
+        let replace = match &best {
+            None => true,
+            Some((prev_ts, _)) => key > *prev_ts,
+        };
+        if replace {
+            best = Some((key, candidate));
+        }
+    }
+
+    best.map(|(_, v)| v)
 }
 
 pub fn write_detached_command(cwd: &Path, run_id: &str, payload: &Value) -> Result<Value, String> {

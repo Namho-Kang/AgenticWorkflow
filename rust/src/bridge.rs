@@ -1427,13 +1427,76 @@ async fn handle_inbound_rpc(
         }
         "run.state" => {
             let ws_key = params.get("workspaceKey").and_then(|v| v.as_str()).unwrap_or("default");
-            let snap = bridge
-                .active_runs
-                .lock()
-                .unwrap()
-                .get(ws_key)
-                .map(|c| c.snapshot.lock().unwrap().clone())
-                .or_else(|| bridge.last_snapshots.lock().unwrap().get(ws_key).cloned());
+            let req_wf_id = params
+                .get("workflowId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let req_cwd = params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+
+            let in_mem = {
+                let active_hit = {
+                    let map = bridge.active_runs.lock().unwrap();
+                    map.get(ws_key).cloned().or_else(|| {
+                        req_wf_id.and_then(|wf| {
+                            map.values()
+                                .find(|c| c.snapshot.lock().unwrap().workflow_id == wf)
+                                .cloned()
+                        })
+                    })
+                };
+                active_hit
+                    .map(|c| c.snapshot.lock().unwrap().clone())
+                    .or_else(|| bridge.last_snapshots.lock().unwrap().get(ws_key).cloned())
+            };
+
+            // Fallback to persisted disk checkpoint so step progress survives plugin/daemon restarts.
+            let snap = in_mem.or_else(|| {
+                let cwd_path = req_cwd
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        bridge
+                            .tracked_workspaces
+                            .lock()
+                            .unwrap()
+                            .get(ws_key)
+                            .map(|tw| tw.cwd.clone())
+                    })?;
+                let cp_dir = crate::engine::checkpoint::resolve_checkpoint_dir(None, &cwd_path);
+                let cp = load_checkpoint(&cp_dir, req_wf_id)?;
+                let mut step_status = cp.step_status.clone();
+                // Any step left "running" from before a restart is no longer running in memory.
+                settle_active_step_statuses(&mut step_status, "idle");
+                for done_sid in &cp.completed_steps {
+                    step_status.insert(done_sid.clone(), Value::String("passed".to_string()));
+                }
+                let status = match cp.status.as_str() {
+                    "completed" => "completed".to_string(),
+                    "failed" => "failed".to_string(),
+                    _ => "aborted".to_string(),
+                };
+                let resumable = status != "completed" && !cp.completed_steps.is_empty();
+                Some(PaseoRunSnapshot {
+                    run_id: cp.run_id,
+                    workflow_id: cp.workflow_id,
+                    file_path: cp.file_path,
+                    mode: cp.mode,
+                    status,
+                    selected_provider: None,
+                    step_status,
+                    step_agents: cp.step_agents,
+                    step_escalation: cp.step_escalation,
+                    human_prompts: Map::new(),
+                    logs: Vec::new(),
+                    var_values: cp.var_values,
+                    resumable,
+                    updated_at: cp.updated_at,
+                })
+            });
             Ok(json!({ "snapshot": snap }))
         }
         "run.human_decision" => {

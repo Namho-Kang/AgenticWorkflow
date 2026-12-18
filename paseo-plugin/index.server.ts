@@ -235,11 +235,30 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(workflowRunStateRpc, async (input) => {
+  server.handle(workflowRunStateRpc, async (input, ctx) => {
     const cached = bridge.getSnapshot(input.workspaceKey);
-    if (cached) return { snapshot: cached };
+    if (
+      cached &&
+      (!input.workflowId ||
+        !cached.workflowId ||
+        cached.workflowId === input.workflowId ||
+        cached.status === "running" ||
+        cached.status === "waiting_human")
+    ) {
+      return { snapshot: cached };
+    }
+    const cwd =
+      input.workspaceId || input.cwd
+        ? await resolveWorkspaceCwd(ctx.paseo, {
+            workspaceId: input.workspaceId,
+            cwd: input.cwd,
+          })
+        : undefined;
     return bridge.call<{ snapshot: RunSnapshot | null }>("run.state", {
       workspaceKey: input.workspaceKey,
+      cwd,
+      workflowId: input.workflowId,
+      filePath: input.filePath,
     });
   });
 

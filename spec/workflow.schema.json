@@ -216,6 +216,11 @@
         "required": {
           "type": "boolean",
           "default": true
+        },
+        "allowEmpty": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow a 0-byte or whitespace-only input file without failing pre-step validation."
         }
       }
     },
@@ -320,7 +325,41 @@
           "type": "string",
           "description": "Optional save directory override for this output (defaults to workspace.dir)."
         },
-        "path": { "type": "string" }
+        "path": { "type": "string" },
+        "allowEmpty": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow an empty (0-byte / whitespace-only / empty JSON) output file. Default false (fails in live mode)."
+        },
+        "allowUnchanged": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow an already-existing output file from a previous run to remain untouched. Default false (stale files fail in live mode)."
+        },
+        "minBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional minimum byte size required for this output file."
+        },
+        "minItems": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional minimum number of structured items (JSON array entries, Markdown headings/bullets under itemKey) required in this output."
+        },
+        "maxItems": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional maximum number of structured items allowed in this output."
+        },
+        "itemKey": {
+          "type": "string",
+          "description": "Optional JSON key or Markdown section heading under which minItems/maxItems are counted (e.g., 'hypotheses' or '### Hypotheses')."
+        },
+        "requiredSections": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional list of required headings or markers that must appear in this output file."
+        }
       }
     },
     "executionConfig": {
@@ -348,6 +387,16 @@
           "type": "integer",
           "minimum": 1,
           "description": "Maximum number of parallel item executions at once."
+        },
+        "min_items": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Minimum number of items required for for_each (default 1 in live mode; set 0 to allow empty lists)."
+        },
+        "max_items": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional maximum number of items allowed for for_each."
         }
       }
     },

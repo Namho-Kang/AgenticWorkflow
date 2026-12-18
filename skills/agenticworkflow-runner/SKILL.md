@@ -79,16 +79,21 @@ Users may invoke a single step directly via chat (e.g., *"run only step `review`
 1. Extract work items from `execution.items`:
    - `steps.<id>.outputs.<file>`: Read that file and extract discrete items under section/field `execution.item_key` (e.g. `### Use Cases`, `### TEST Use Case`, JSON array key `tasks`).
    - `steps.<id>.commits`: Collect git commits created during step `<id>` (`git rev-list <start_sha>..HEAD`).
-2. Spawn **1 independent subagent session per item**, passing the step prompt plus that single assigned item.
-3. Respect `execution.max_concurrency` (default `3`).
-4. If `execution.dependency_field` is set (e.g. `depends_on`), run independent items in parallel and wait for prerequisite items to finish before starting dependent ones.
-5. If parallel sessions edit repository files, isolate each session in its own branch or git worktree and merge cleanly before advancing.
+2. Enforce item count bounds in `live` mode: fail if `items.length < (execution.min_items ?? 1)` (never silently pass on 0 items unless `min_items: 0` is explicitly set) or if `execution.max_items` is exceeded.
+3. Spawn **1 independent subagent session per item**, passing the step prompt plus that single assigned item.
+4. Respect `execution.max_concurrency` (default `3`).
+5. If `execution.dependency_field` is set (e.g. `depends_on`), run independent items in parallel and wait for prerequisite items to finish before starting dependent ones. Fail cleanly on circular/unsatisfied dependencies.
+6. If parallel sessions edit repository files, isolate each session in its own branch or git worktree and merge cleanly before advancing.
 
-### Outputs (`outputs`) — strict file existence verification
-- Resolve every declared output's target path on disk (`out.path`, or `(out.dir || workspace.dir)/out.name`, with all `{var}` placeholders substituted).
-- After the step executor finishes in `live` mode, **verify that every declared output file actually exists on disk** (check file existence directly so binary artifacts like `.pptx`, `.pdf`, `.png` are recognized alongside UTF-8 text files).
-- **Never mark a step `passed` if any declared output file is missing on disk.** If any declared output file was not created, mark the step **failed** (`step.failed`) with the missing path(s) and follow `transitions.on_fail` (or abort if no `on_fail` is defined).
-- If `mode: update`, verify the updated target file exists on disk.
+### Pre-flight inputs & Outputs (`inputs`, `outputs`) — strict live verification
+- **Pre-flight (`live` mode)**: Before spawning a step executor, reject any unresolved `{var}` placeholders in input/output paths, and verify every required disk input (`required != false` without `source`) exists as a regular file and is non-empty (unless `allowEmpty: true`).
+- **Pre-step snapshot (`live` mode)**: Snapshot existing declared output files (`mtime`, byte length, content hash) before running the step so untouched stale files from a previous run can be detected.
+- **Post-step verification (`live` mode)**: Resolve every declared output's target path on disk (`out.path`, or `(out.dir || workspace.dir)/out.name`, with all `{var}` placeholders substituted), and verify ALL of the following before marking the step `passed`:
+  1. **Existence & regular file**: File exists on disk as a regular file (binary artifacts like `.pptx`, `.pdf`, `.png` are recognized alongside UTF-8 text files; directories and broken symlinks fail).
+  2. **Freshness**: Unless `allowUnchanged: true`, an output that already existed before the step ran MUST have been updated (identical `mtime` + size + content hash fails as a stale file from a previous run).
+  3. **Non-empty & valid format**: Unless `allowEmpty: true`, 0-byte files, whitespace-only text files, invalid JSON, and empty JSON (`null`, `[]`, `{}`) fail. Enforce `minBytes` if set.
+  4. **Content & item contracts**: Enforce `requiredSections`, `minItems`, and `maxItems` (using `itemKey` when set) on the output artifact, AND automatically enforce any downstream `for_each` step's `min_items` (default `1`) / `max_items` when it consumes `steps.<step_id>.outputs.<name>`.
+- **Never mark a step `passed` if any check above fails.** Mark the step **failed** (`step.failed`) with the exact failure reason(s) and follow `transitions.on_fail` (or abort if no `on_fail` is defined).
 - Steps with `outputs: []` produce workspace/git changes rather than a named artifact file.
 
 ## 3. Verification gates (`verification`)

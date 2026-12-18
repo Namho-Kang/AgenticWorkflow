@@ -4,7 +4,8 @@ use crate::engine::checkpoint::{
 };
 use crate::engine::cron::{format_minute_bucket, matches_cron};
 use crate::engine::edges::{
-    check_file_disk, check_step_artifacts, settle_active_step_statuses,
+    capture_output_snapshots, check_file_disk, check_step_artifacts, settle_active_step_statuses,
+    validate_pre_step_inputs, verify_step_outputs_post_run, OutputSnapshot,
 };
 use crate::engine::executors::{
     get_herdr_status, run_shell_gate, run_step_in_herdr_sync, CliStepExecutor, HcStepExecutor,
@@ -97,6 +98,9 @@ struct BroadcastEnvelope {
 struct ActiveRunEntry {
     aborted: Arc<AtomicBool>,
     executor: Arc<dyn StepExecutor>,
+    workflow_id: String,
+    mode: String,
+    started_at: String,
 }
 
 struct PendingHumanEntry {
@@ -487,6 +491,9 @@ fn launch_workflow_async(state: Arc<ServerState>, req: LaunchRequest) {
         ActiveRunEntry {
             aborted: Arc::clone(&abort_flag),
             executor: Arc::clone(&executor),
+            workflow_id: workflow_id.clone(),
+            mode: req.mode.clone(),
+            started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         },
     );
 
@@ -1732,14 +1739,32 @@ async fn api_run_step(
 
     let extra_ctx = build_eval_extra_ctx(&workflow_doc, &vars, None);
     let resolved_prompt = build_step_prompt(&step, Some(&workflow_doc), &vars, &cwd_str, None, &[], Some(&extra_ctx), None);
-    let pre_artifacts = check_step_artifacts(&step, &cwd_str, &vars, &check_file_disk, Some(&list_matches_disk), Some(&extra_ctx));
 
     let mut logs: Vec<String> = Vec::new();
     let mut waiting_human = Value::Null;
     let mut step_ok = true;
     let mut herdr_res = Value::Null;
 
-    if mode == "live" && payload.get("useHerdr").and_then(|v| v.as_bool()) == Some(true) {
+    if mode == "live" {
+        if let Err(pre_err) = validate_pre_step_inputs(
+            &step,
+            Some(&workflow_doc),
+            &cwd_str,
+            &vars,
+            Some(&extra_ctx),
+        ) {
+            step_ok = false;
+            logs.push(pre_err);
+        }
+    }
+
+    let pre_out_snapshots = if mode == "live" && step_ok {
+        capture_output_snapshots(&step, &cwd_str, &vars, Some(&extra_ctx))
+    } else {
+        OutputSnapshot::default()
+    };
+
+    if mode == "live" && step_ok && payload.get("useHerdr").and_then(|v| v.as_bool()) == Some(true) {
         let sess = payload.get("herdrSession").and_then(|v| v.as_str()).map(String::from);
         let ws_id = payload.get("herdrWorkspaceId").and_then(|v| v.as_str()).map(String::from);
         let step_c = step.clone();
@@ -1784,16 +1809,19 @@ async fn api_run_step(
     }
 
     let artifacts = check_step_artifacts(&step, &cwd_str, &vars, &check_file_disk, Some(&list_matches_disk), Some(&extra_ctx));
-    if mode == "live" && step_ok && waiting_human.is_null() && !artifacts.missing_outputs.is_empty() {
-        let miss: Vec<String> = artifacts
-            .missing_outputs
-            .iter()
-            .map(|m| format!("{} ({})", m.name, m.path))
-            .collect();
-        step_ok = false;
-        logs.push(format!("Required output file(s) missing on disk: {}", miss.join(", ")));
+    if mode == "live" && step_ok && waiting_human.is_null() {
+        if let Err(verify_err) = verify_step_outputs_post_run(
+            &step,
+            Some(&workflow_doc),
+            &cwd_str,
+            &vars,
+            Some(&extra_ctx),
+            &pre_out_snapshots,
+        ) {
+            step_ok = false;
+            logs.push(verify_err);
+        }
     }
-    let _ = pre_artifacts;
 
     let mut gate_results = Vec::new();
     if let Some(gates) = step.get("verification").and_then(|v| v.as_array()) {
@@ -2155,12 +2183,81 @@ async fn api_artifacts_read(
     json_resp(StatusCode::OK, res)
 }
 
+async fn api_runs_active(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let wf_id = query
+        .get("workflowId")
+        .or_else(|| query.get("workflow"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let dir_param = query
+        .get("dir")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cp_cwd = match dir_param {
+        Some(raw) => {
+            let exp = expand_user_path(&raw);
+            if exp.is_absolute() {
+                exp
+            } else {
+                state.root.join(exp)
+            }
+        }
+        None => state.root.clone(),
+    };
+
+    let active_run: Option<Value> = {
+        let map = state.active_runs.lock().unwrap();
+        let mut best: Option<(String, Value)> = None;
+        for (rid, entry) in map.iter() {
+            if entry.aborted.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(ref want_wf) = wf_id {
+                if &entry.workflow_id != want_wf {
+                    continue;
+                }
+            }
+            let cand = json!({
+                "runId": rid,
+                "workflowId": entry.workflow_id,
+                "mode": entry.mode,
+                "status": "running",
+                "startedAt": entry.started_at,
+            });
+            let replace = match &best {
+                None => true,
+                Some((prev_ts, _)) => entry.started_at > *prev_ts,
+            };
+            if replace {
+                best = Some((entry.started_at.clone(), cand));
+            }
+        }
+        best.map(|(_, v)| v)
+    };
+
+    let cp_dir = resolve_checkpoint_dir(None, &cp_cwd);
+    let checkpoint = load_checkpoint(&cp_dir, wf_id.as_deref());
+
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "activeRun": active_run,
+            "checkpoint": checkpoint,
+        }),
+    )
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/variables/resolve", post(api_resolve_variables))
         .route("/api/artifacts/inspect", post(api_artifacts_inspect))
         .route("/api/artifacts/read", post(api_artifacts_read))
+        .route("/api/runs/active", get(api_runs_active))
         .route("/api/herdr/status", any(api_herdr_status))
         .route("/api/checkpoint", any(api_checkpoint))
         .route("/api/triggers", any(api_triggers))
