@@ -515,9 +515,23 @@ pub fn substitute_vars(
                         }
                     }
                 }
+                if val_opt.is_none() {
+                    if let Some(ec) = extra_ctx {
+                        if let Some(v) = ec.get(var_key) {
+                            if !v.is_null() && v.as_str() != Some("") {
+                                val_opt = Some(v.clone());
+                            }
+                        }
+                    }
+                }
                 if val_opt.is_none() && var_key.contains('.') {
                     let segs: Vec<&str> = var_key.split('.').collect();
                     val_opt = resolve_dotted_segments(&var_val_obj, &segs);
+                    if val_opt.is_none() {
+                        if let Some(ec) = extra_ctx {
+                            val_opt = resolve_dotted_segments(ec, &segs);
+                        }
+                    }
                 }
                 if let Some(val) = val_opt {
                     if !val.is_null() && val.as_str() != Some("") {

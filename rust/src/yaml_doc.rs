@@ -2040,7 +2040,15 @@ fn validate_step_artifacts_and_transitions_first_pass(
                 let Some(val_s) = f_val.filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                let is_fe_step = step_obj
+                    .get("execution")
+                    .and_then(|e| e.get("mode"))
+                    .and_then(|v| v.as_str())
+                    == Some("for_each");
                 for vn in extract_single_brace_vars(val_s) {
+                    if is_fe_step && crate::engine::edges::is_item_placeholder_token(&vn) {
+                        continue;
+                    }
                     if !declared_vars.contains(&vn) && seen_inp_vars.insert(vn.clone()) {
                         let p = if f_key == "name" {
                             format!("{step_id}.inputs.{name}")
@@ -2189,7 +2197,15 @@ fn validate_step_artifacts_and_transitions_first_pass(
                 let Some(val_s) = f_val.filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                let is_fe_step = step_obj
+                    .get("execution")
+                    .and_then(|e| e.get("mode"))
+                    .and_then(|v| v.as_str())
+                    == Some("for_each");
                 for vn in extract_single_brace_vars(val_s) {
+                    if is_fe_step && crate::engine::edges::is_item_placeholder_token(&vn) {
+                        continue;
+                    }
                     if !declared_vars.contains(&vn) && seen_out_vars.insert(vn.clone()) {
                         let p = if f_key == "name" {
                             format!("{step_id}.outputs.{name}")

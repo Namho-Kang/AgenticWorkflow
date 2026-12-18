@@ -1,8 +1,9 @@
 use crate::engine::edges::{
-    capture_output_snapshots, check_file_disk, check_step_artifacts, load_step_outputs_context,
-    merge_runtime_catalog, read_file_disk, resolve_escalated_executor, resolve_inject_payload,
-    resolve_provider_runtime, resolve_subworkflow_candidates, summarize_outputs_context,
-    validate_pre_step_inputs, verify_step_outputs_post_run, OutputSnapshot,
+    artifact_uses_item_placeholder, capture_output_snapshots, check_file_disk,
+    check_step_artifacts, load_step_outputs_context, merge_runtime_catalog, read_file_disk,
+    resolve_escalated_executor, resolve_inject_payload, resolve_provider_runtime,
+    resolve_subworkflow_candidates, summarize_outputs_context, validate_pre_step_inputs,
+    verify_step_outputs_post_run, OutputSnapshot,
 };
 use crate::engine::executors::{
     run_shell_gate, run_streaming_command, AgentExecKind, AgentExecRequest,
@@ -275,6 +276,172 @@ async fn capture_step_commits(cwd: &str, before_sha: Option<&str>) -> Vec<GitCom
 
 pub fn list_matches_disk(dir: &str, pattern: &str) -> Vec<String> {
     crate::engine::edges::list_wildcard_matches(dir, pattern)
+}
+
+fn list_git_commits_sync(cwd: &str) -> Vec<GitCommit> {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["log", "--format=%H%x09%s", "-n", "50"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_git_log_commits(&stdout)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subworkflow_once(
+    uses_raw: &str,
+    effective_step: &Value,
+    step_id: &str,
+    workflow_id: &str,
+    effective_cwd: &str,
+    base_opts: &WorkflowRunOptions,
+    vars: &Map<String, Value>,
+    extra_ctx: &Value,
+    retry_context: Option<&RetryContext>,
+    item_tag: Option<&str>,
+    executor: Arc<dyn StepExecutor>,
+    cb: Arc<dyn RunnerCallbacks>,
+    seq_counter: Arc<AtomicUsize>,
+    is_aborted: Arc<AtomicBool>,
+) -> (bool, String) {
+    let sub_uses = substitute_vars(uses_raw, vars, Some(extra_ctx));
+    let candidates = resolve_subworkflow_candidates(
+        &sub_uses,
+        base_opts.base_dir.as_deref().unwrap_or(""),
+        effective_cwd,
+        base_opts.repo_root.as_deref().unwrap_or(""),
+    );
+    let Some(sub_file) = candidates.into_iter().find(|p| Path::new(p).is_file()) else {
+        let msg = format!("Sub-workflow not found: \"{sub_uses}\"");
+        emit_ev(
+            &cb,
+            base_opts,
+            workflow_id,
+            &seq_counter,
+            Some(step_id),
+            "step.log",
+            Some(json!({ "level": "error", "message": msg })),
+        )
+        .await;
+        return (false, msg);
+    };
+
+    let sub_doc = match std::fs::read_to_string(&sub_file)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| parse_yaml_to_json(&raw))
+    {
+        Ok(doc) => doc,
+        Err(e) => {
+            let msg = format!("Failed loading sub-workflow {sub_file}: {e}");
+            emit_ev(
+                &cb,
+                base_opts,
+                workflow_id,
+                &seq_counter,
+                Some(step_id),
+                "step.log",
+                Some(json!({ "level": "error", "message": msg })),
+            )
+            .await;
+            return (false, msg);
+        }
+    };
+
+    let mut sub_vars = vars.clone();
+    if let Some(with_map) = effective_step.get("with").and_then(|v| v.as_object()) {
+        for (k, v) in with_map {
+            let v_str = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let resolved = substitute_vars(&v_str, vars, Some(extra_ctx));
+            sub_vars.insert(k.clone(), Value::String(resolved));
+        }
+    }
+    if let Some(rc) = retry_context {
+        if let Some(ref reason) = rc.reason {
+            if !reason.trim().is_empty() {
+                sub_vars.insert("retry_reason".to_string(), Value::String(reason.clone()));
+            }
+        }
+        if let Some(attempt) = rc.attempt {
+            if attempt > 0 {
+                sub_vars.insert(
+                    "retry_attempt".to_string(),
+                    Value::String(attempt.to_string()),
+                );
+            }
+        }
+        for inj in &rc.injected_files {
+            if !inj.snippet.trim().is_empty() {
+                sub_vars.insert(inj.slot.clone(), Value::String(inj.snippet.clone()));
+            }
+        }
+    }
+
+    let sub_run_id = make_run_id("sub");
+    let tag_prefix = item_tag
+        .map(|t| format!("[Sub-workflow {t}]"))
+        .unwrap_or_else(|| "[Sub-workflow]".to_string());
+    emit_ev(
+        &cb,
+        base_opts,
+        workflow_id,
+        &seq_counter,
+        Some(step_id),
+        "step.log",
+        Some(json!({
+            "level": "info",
+            "message": format!("{tag_prefix} Entering {sub_uses} ({sub_file}, runId={sub_run_id})"),
+        })),
+    )
+    .await;
+
+    let mut sub_opts = base_opts.clone();
+    sub_opts.run_id = sub_run_id;
+    sub_opts.cwd = Some(effective_cwd.to_string());
+    sub_opts.base_dir = Path::new(&sub_file)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string());
+    sub_opts.variables = sub_vars;
+    if let Some(step_prov) = effective_step
+        .pointer("/executor/provider")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        sub_opts.runtime_id = Some(step_prov.to_string());
+    }
+    sub_opts.start_step_id = None;
+    sub_opts.initial_completed_steps = Vec::new();
+    sub_opts.initial_retry_counts = HashMap::new();
+    sub_opts.initial_step_run_counts = HashMap::new();
+    sub_opts.depth = base_opts.depth + 1;
+    sub_opts.track_on_card = false;
+    sub_opts.parent_run_id = Some(
+        base_opts
+            .parent_run_id
+            .clone()
+            .unwrap_or_else(|| base_opts.run_id.clone()),
+    );
+
+    let sub_res = execute_workflow_boxed(sub_doc, sub_opts, executor, cb, is_aborted).await;
+    if !sub_res.ok {
+        let reason = if sub_res.reason.is_empty() {
+            format!("Sub-workflow {sub_uses} exited {}", sub_res.terminal)
+        } else {
+            sub_res.reason
+        };
+        (false, reason)
+    } else {
+        (true, String::new())
+    }
 }
 
 pub async fn execute_workflow(
@@ -939,116 +1106,25 @@ fn execute_workflow_boxed(
                     DRY_RUN_MIN_STEP_MS
                 };
 
-                // Branch 1: Sub-workflow (`step.uses`)
-                if !step_ok {
-                    // Pre-flight input/placeholder validation failed in live mode; skip step body.
-                } else if let Some(uses_raw) = effective_step
+                let uses_opt: Option<String> = effective_step
                     .get("uses")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let sub_uses = substitute_vars(uses_raw, &self.opts.variables, Some(&base_ctx));
-                    let candidates = resolve_subworkflow_candidates(
-                        &sub_uses,
-                        self.opts.base_dir.as_deref().unwrap_or(""),
-                        &self.effective_cwd,
-                        self.opts.repo_root.as_deref().unwrap_or(""),
-                    );
-                    let found_path = candidates
-                        .into_iter()
-                        .find(|p| Path::new(p).is_file());
-                    if let Some(sub_file) = found_path {
-                        match std::fs::read_to_string(&sub_file)
-                            .map_err(|e| e.to_string())
-                            .and_then(|raw| parse_yaml_to_json(&raw))
-                        {
-                            Err(e) => {
-                                step_ok = false;
-                                fail_reason = format!("Failed loading sub-workflow {sub_file}: {e}");
-                            }
-                            Ok(sub_doc) => {
-                                let mut sub_vars = self.opts.variables.clone();
-                                if let Some(with_map) =
-                                    effective_step.get("with").and_then(|v| v.as_object())
-                                {
-                                    for (k, v) in with_map {
-                                        let v_str = match v {
-                                            Value::String(s) => s.clone(),
-                                            other => other.to_string(),
-                                        };
-                                        let resolved = substitute_vars(
-                                            &v_str,
-                                            &self.opts.variables,
-                                            Some(&base_ctx),
-                                        );
-                                        sub_vars.insert(k.clone(), Value::String(resolved));
-                                    }
-                                }
-                                let sub_run_id = make_run_id("sub");
-                                self.emit(
-                                    Some(&step_id),
-                                    "step.log",
-                                    Some(json!({
-                                        "level": "info",
-                                        "message": format!("[Sub-workflow] Entering {sub_uses} ({sub_file}, runId={sub_run_id})"),
-                                    })),
-                                )
-                                .await;
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
 
-                                let mut sub_opts = self.opts.clone();
-                                sub_opts.run_id = sub_run_id;
-                                sub_opts.base_dir = Path::new(&sub_file)
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string());
-                                sub_opts.variables = sub_vars;
-                                sub_opts.start_step_id = None;
-                                sub_opts.initial_completed_steps = Vec::new();
-                                sub_opts.initial_retry_counts = HashMap::new();
-                                sub_opts.initial_step_run_counts = HashMap::new();
-                                sub_opts.depth = self.opts.depth + 1;
-                                sub_opts.track_on_card = false;
-                                sub_opts.parent_run_id = Some(
-                                    self.opts
-                                        .parent_run_id
-                                        .clone()
-                                        .unwrap_or_else(|| self.opts.run_id.clone()),
-                                );
-
-                                let sub_res = execute_workflow_boxed(
-                                    sub_doc,
-                                    sub_opts,
-                                    Arc::clone(&self.executor),
-                                    Arc::clone(&self.cb),
-                                    Arc::clone(&self.is_aborted),
-                                )
-                                .await;
-                                if !sub_res.ok {
-                                    step_ok = false;
-                                    fail_reason = if sub_res.reason.is_empty() {
-                                        format!("Sub-workflow {sub_uses} exited {}", sub_res.terminal)
-                                    } else {
-                                        sub_res.reason
-                                    };
-                                }
-                            }
-                        }
-                    } else {
-                        step_ok = false;
-                        fail_reason = format!("Sub-workflow not found: \"{sub_uses}\"");
-                        self.emit(
-                            Some(&step_id),
-                            "step.log",
-                            Some(json!({ "level": "error", "message": fail_reason })),
-                        )
-                        .await;
-                    }
+                // Branch 1: Pre-flight failed
+                if !step_ok {
+                    // Pre-flight input/placeholder validation failed in live mode; skip step body.
                 } else if effective_step
                     .pointer("/execution/mode")
                     .and_then(|v| v.as_str())
                     == Some("for_each")
                 {
-                    // Branch 2: `for_each` fan-out
+                    // Branch 2: `for_each` fan-out (supports BOTH normal agent steps AND `uses:` sub-workflows per item!)
+                    let cwd_for_commits = self.effective_cwd.clone();
+                    let list_commits_fn = move |_prod_id: Option<&str>| -> Vec<GitCommit> {
+                        list_git_commits_sync(&cwd_for_commits)
+                    };
                     let items = parse_for_each_items(
                         &effective_step,
                         Some(&self.doc),
@@ -1056,7 +1132,7 @@ fn execute_workflow_boxed(
                         &self.opts.variables,
                         &read_file_disk,
                         Some(&list_matches_disk),
-                        None::<&fn(Option<&str>) -> Vec<GitCommit>>,
+                        Some(&list_commits_fn),
                         Some(&base_ctx),
                     );
                     let items_src = effective_step
@@ -1124,17 +1200,27 @@ fn execute_workflow_boxed(
                             .map(|n| n as usize)
                             .unwrap_or(3)
                             .max(1);
+                        let mode_hint = if let Some(ref u) = uses_opt {
+                            format!(", sub-workflow={u}")
+                        } else {
+                            String::new()
+                        };
                         self.emit(
                             Some(&step_id),
                             "step.log",
                             Some(json!({
                                 "level": "info",
-                                "message": format!("[for_each] Dispatching {} item(s) (max_concurrency={max_conc})", items.len()),
+                                "message": format!("[for_each] Dispatching {} item(s) (max_concurrency={max_conc}{mode_hint})", items.len()),
                             })),
                         )
                         .await;
 
                         let is_live = self.opts.mode == "live";
+                        let has_item_outputs = effective_step
+                            .get("outputs")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().any(artifact_uses_item_placeholder))
+                            .unwrap_or(false);
                         let eff_step_c = effective_step.clone();
                         let doc_c = self.doc.clone();
                         let vars_c = self.opts.variables.clone();
@@ -1150,6 +1236,7 @@ fn execute_workflow_boxed(
                         let opts_c = self.opts.clone();
                         let aborted_c = Arc::clone(&self.is_aborted);
                         let sid_c = step_id.clone();
+                        let uses_c = uses_opt.clone();
                         let call_seq_base = self.call_seq.fetch_add(items.len(), Ordering::SeqCst);
 
                         let batch = run_with_concurrency_and_deps(
@@ -1172,23 +1259,114 @@ fn execute_workflow_boxed(
                                 let opts_i = opts_c.clone();
                                 let aborted_i = Arc::clone(&aborted_c);
                                 let sid_i = sid_c.clone();
+                                let uses_i = uses_c.clone();
 
                                 Box::pin(async move {
                                     let fe_val = json!({
                                         "i": idx + 1,
+                                        "index": idx,
                                         "total": total,
                                         "id": item.id,
                                         "label": item.label,
                                         "raw": item.raw,
                                     });
+                                    let raw_str = match &item.raw {
+                                        Value::String(s) => s.clone(),
+                                        Value::Null => item.label.clone(),
+                                        other => serde_json::to_string(other).unwrap_or_else(|_| item.label.clone()),
+                                    };
+                                    let mut item_vars = vars_i.clone();
+                                    item_vars.insert("item_id".to_string(), Value::String(item.id.clone()));
+                                    item_vars.insert("item_label".to_string(), Value::String(item.label.clone()));
+                                    item_vars.insert("item_index".to_string(), Value::String((idx + 1).to_string()));
+                                    item_vars.insert("item_total".to_string(), Value::String(total.to_string()));
+                                    item_vars.insert("item".to_string(), Value::String(raw_str));
+
+                                    let mut item_ctx_map = base_ctx_i
+                                        .as_object()
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    item_ctx_map.insert("item".to_string(), fe_val.clone());
+                                    item_ctx_map.insert("vars".to_string(), Value::Object(item_vars.clone()));
+                                    let item_ctx = Value::Object(item_ctx_map);
+
+                                    let item_pre_snap = if is_live && has_item_outputs {
+                                        capture_output_snapshots(
+                                            &eff_step_i,
+                                            &cwd_i,
+                                            &item_vars,
+                                            Some(&item_ctx),
+                                        )
+                                    } else {
+                                        OutputSnapshot::default()
+                                    };
+
+                                    // Case 2A: `for_each` + `uses:` (run reusable sub-workflow once per item!)
+                                    if let Some(ref uses_raw_str) = uses_i {
+                                        let item_tag = format!("[{}/{}] {}", idx + 1, total, item.id);
+                                        let (sub_ok, sub_err) = run_subworkflow_once(
+                                            uses_raw_str,
+                                            &eff_step_i,
+                                            &sid_i,
+                                            &wf_id_i,
+                                            &cwd_i,
+                                            &opts_i,
+                                            &item_vars,
+                                            &item_ctx,
+                                            retry_i.as_ref(),
+                                            Some(&item_tag),
+                                            exec_i,
+                                            Arc::clone(&cb_i),
+                                            Arc::clone(&seq_i),
+                                            aborted_i,
+                                        )
+                                        .await;
+                                        if !sub_ok {
+                                            return ItemRunOutput {
+                                                ok: false,
+                                                value: json!({ "error": sub_err }),
+                                            };
+                                        }
+                                        if is_live && has_item_outputs {
+                                            if let Err(v_err) = verify_step_outputs_post_run(
+                                                &eff_step_i,
+                                                Some(&doc_i),
+                                                &cwd_i,
+                                                &item_vars,
+                                                Some(&item_ctx),
+                                                &item_pre_snap,
+                                            ) {
+                                                emit_ev(
+                                                    &cb_i,
+                                                    &opts_i,
+                                                    &wf_id_i,
+                                                    &seq_i,
+                                                    Some(&sid_i),
+                                                    "step.log",
+                                                    Some(json!({ "level": "error", "message": v_err })),
+                                                )
+                                                .await;
+                                                return ItemRunOutput {
+                                                    ok: false,
+                                                    value: json!({ "error": v_err }),
+                                                };
+                                            }
+                                        }
+                                        return ItemRunOutput {
+                                            ok: true,
+                                            value: Value::Null,
+                                        };
+                                    }
+
+                                    // Case 2B: `for_each` with normal agent step
                                     let prompt = build_step_prompt(
                                         &eff_step_i,
                                         Some(&doc_i),
-                                        &vars_i,
+                                        &item_vars,
                                         &cwd_i,
                                         retry_i.as_ref(),
                                         &[],
-                                        Some(&base_ctx_i),
+                                        Some(&item_ctx),
                                         Some(&fe_val),
                                     );
                                     if !is_live {
@@ -1215,7 +1393,7 @@ fn execute_workflow_boxed(
                                     let record_card = opts_i.track_on_card && idx == 0;
                                     let fwd = Arc::new(ExecCbForwarder {
                                         cb: Arc::clone(&cb_i),
-                                        opts: opts_i,
+                                        opts: opts_i.clone(),
                                         workflow_id: wf_id_i.clone(),
                                         seq_counter: Arc::clone(&seq_i),
                                         track_on_card: record_card,
@@ -1226,7 +1404,7 @@ fn execute_workflow_boxed(
                                         run_id: run_id_i.clone(),
                                         step_id: sid_i.clone(),
                                         step: eff_step_i.clone(),
-                                        workflow_id: wf_id_i,
+                                        workflow_id: wf_id_i.clone(),
                                         cwd: cwd_i.clone(),
                                         prompt,
                                         kind: AgentExecKind::ForEachItem,
@@ -1254,6 +1432,31 @@ fn execute_workflow_boxed(
                                     let res = exec_i.execute_agent(req, Arc::clone(&aborted_i), fwd).await;
                                     if res.canceled_by_user {
                                         aborted_i.store(true, Ordering::SeqCst);
+                                    }
+                                    if res.ok && is_live && has_item_outputs {
+                                        if let Err(v_err) = verify_step_outputs_post_run(
+                                            &eff_step_i,
+                                            Some(&doc_i),
+                                            &cwd_i,
+                                            &item_vars,
+                                            Some(&item_ctx),
+                                            &item_pre_snap,
+                                        ) {
+                                            emit_ev(
+                                                &cb_i,
+                                                &opts_i,
+                                                &wf_id_i,
+                                                &seq_i,
+                                                Some(&sid_i),
+                                                "step.log",
+                                                Some(json!({ "level": "error", "message": v_err })),
+                                            )
+                                            .await;
+                                            return ItemRunOutput {
+                                                ok: false,
+                                                value: json!({ "error": v_err }),
+                                            };
+                                        }
                                     }
                                     ItemRunOutput {
                                         ok: res.ok,
@@ -1285,6 +1488,29 @@ fn execute_workflow_boxed(
                                 .collect();
                             fail_reason = format!("for_each item failure(s): {}", msgs.join("; "));
                         }
+                    }
+                } else if let Some(ref uses_raw) = uses_opt {
+                    // Branch 3: Single sub-workflow (`step.uses`)
+                    let (sub_ok, sub_err) = run_subworkflow_once(
+                        uses_raw,
+                        &effective_step,
+                        &step_id,
+                        &self.workflow_id,
+                        &self.effective_cwd,
+                        &self.opts,
+                        &self.opts.variables,
+                        &base_ctx,
+                        retry_context.as_ref(),
+                        None,
+                        Arc::clone(&self.executor),
+                        Arc::clone(&self.cb),
+                        Arc::clone(&self.seq_counter),
+                        Arc::clone(&self.is_aborted),
+                    )
+                    .await;
+                    if !sub_ok {
+                        step_ok = false;
+                        fail_reason = sub_err;
                     }
                 } else {
                     // Branch 3: Single step execution

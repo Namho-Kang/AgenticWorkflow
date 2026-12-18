@@ -1854,3 +1854,161 @@ fn edge_validator_rejects_invalid_output_and_foreach_bounds() {
     assert!(codes.contains(&"E_OUTPUT_CONTRACT"), "issues: {:?}", issues);
     assert!(codes.contains(&"E_FOREACH_BOUNDS"), "issues: {:?}", issues);
 }
+
+#[tokio::test]
+async fn combo_for_each_with_uses_subworkflow_and_per_item_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_str().unwrap();
+
+    // Upstream Use Cases file with 3 UCs (UC-2 depends on UC-1)
+    std::fs::write(
+        tmp.path().join("use_cases.md"),
+        "## Use Cases\n- [UC-1] Login flow\n- [UC-2] Token refresh (depends_on: UC-1)\n- [UC-3] Logout flow\n",
+    )
+    .unwrap();
+
+    // Reusable sub-workflow invoked once per UC
+    let sub_yaml = r#"specVersion: "1.2"
+kind: AgenticWorkflow
+metadata:
+  id: uc_sub
+  name: UC Sub-workflow
+workspace:
+  variables:
+    - uc_id
+    - uc_title
+steps:
+  - id: run_uc
+    name: Run UC
+    trigger:
+      type: manual
+    executor:
+      agent: orchestrator
+      model: orchestrator
+      effort: low
+    instructions: "Implement {uc_id} ({uc_title})"
+    outputs:
+      - name: "{uc_id}.md"
+        dir: uc_results
+    transitions:
+      on_pass:
+        goto: END
+"#;
+    std::fs::write(tmp.path().join("uc_sub.yaml"), sub_yaml).unwrap();
+
+    // Parent workflow combining `execution.mode: for_each` + `uses: uc_sub.yaml` + `with:` + per-item `{item.id}` output
+    let parent_doc = json!({
+        "specVersion": "1.2",
+        "kind": "AgenticWorkflow",
+        "metadata": { "id": "parent_uc", "name": "Parent UC Workflow" },
+        "steps": [
+            {
+                "id": "per_uc",
+                "name": "Run Per UC",
+                "trigger": { "type": "manual" },
+                "uses": "uc_sub.yaml",
+                "with": {
+                    "uc_id": "{item.id}",
+                    "uc_title": "{item.label}"
+                },
+                "execution": {
+                    "mode": "for_each",
+                    "items": "use_cases.md",
+                    "item_key": "Use Cases",
+                    "dependency_field": "depends_on",
+                    "max_concurrency": 2
+                },
+                "outputs": [
+                    { "name": "{item.id}.md", "dir": "uc_results" }
+                ],
+                "transitions": { "on_pass": { "goto": "END" } }
+            }
+        ]
+    });
+
+    // Validator should NOT warn W_UNDECLARED_VAR for `{item.id}` on a for_each step
+    let val_issues = awf::yaml_doc::validate_workflow_doc(&parent_doc, None, &json!({}), None);
+    assert!(
+        !val_issues.iter().any(|i| i.code == "W_UNDECLARED_VAR"),
+        "unexpected W_UNDECLARED_VAR: {:?}",
+        val_issues
+    );
+
+    // Mock executor that records each sub-workflow step prompt & writes uc_results/<uc_id>.md
+    struct MockUcExec {
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+        root: std::path::PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl awf::engine::executors::StepExecutor for MockUcExec {
+        async fn execute_agent(
+            &self,
+            req: awf::engine::executors::AgentExecRequest,
+            _is_aborted: Arc<AtomicBool>,
+            _cb: Arc<dyn awf::engine::executors::StepExecutorCallbacks>,
+        ) -> awf::engine::executors::AgentExecResult {
+            self.seen_prompts.lock().unwrap().push(req.prompt.clone());
+            // Extract UC-1 / UC-2 / UC-3 from prompt and create expected output file
+            let re = regex::Regex::new(r"(UC-\d+)").unwrap();
+            if let Some(caps) = re.captures(&req.prompt) {
+                let uc = caps.get(1).unwrap().as_str();
+                let dir = self.root.join("uc_results");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("{uc}.md")), format!("# {uc} done\n"));
+            }
+            awf::engine::executors::AgentExecResult {
+                ok: true,
+                output_text: "done".to_string(),
+                ..Default::default()
+            }
+        }
+    }
+    struct DummyCb;
+    #[async_trait::async_trait]
+    impl awf::engine::runner::RunnerCallbacks for DummyCb {
+        async fn on_event(
+            &self,
+            _: awf::engine::runner::RuntimeEvent,
+            _: bool,
+            _: Option<&str>,
+        ) {
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let exec_arc: Arc<dyn awf::engine::executors::StepExecutor> = Arc::new(MockUcExec {
+        seen_prompts: Arc::clone(&seen),
+        root: tmp.path().to_path_buf(),
+    });
+    let cb_arc: Arc<dyn awf::engine::runner::RunnerCallbacks> = Arc::new(DummyCb);
+
+    let mut opts = awf::engine::runner::WorkflowRunOptions::default();
+    opts.mode = "live".to_string();
+    opts.cwd = Some(cwd.to_string());
+    opts.base_dir = Some(cwd.to_string());
+
+    let res = awf::engine::runner::execute_workflow(
+        parent_doc,
+        opts,
+        exec_arc,
+        cb_arc,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    assert!(res.ok, "for_each + uses must succeed, got: {}", res.reason);
+
+    let prompts = seen.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "sub-workflow must run once per UC (3 times), got: {prompts:?}");
+    let joined = prompts.join("\n---\n");
+    assert!(joined.contains("Implement UC-1 (Login flow)"), "prompts: {joined}");
+    assert!(joined.contains("Implement UC-2 (Token refresh"), "prompts: {joined}");
+    assert!(joined.contains("Implement UC-3 (Logout flow)"), "prompts: {joined}");
+    // Dependency order check: UC-1 must run before UC-2
+    let idx_uc1 = prompts.iter().position(|p| p.contains("UC-1")).unwrap();
+    let idx_uc2 = prompts.iter().position(|p| p.contains("UC-2")).unwrap();
+    assert!(idx_uc1 < idx_uc2, "UC-1 must precede UC-2: {prompts:?}");
+    // All 3 per-item output files must exist
+    assert!(tmp.path().join("uc_results/UC-1.md").is_file());
+    assert!(tmp.path().join("uc_results/UC-2.md").is_file());
+    assert!(tmp.path().join("uc_results/UC-3.md").is_file());
+}

@@ -1675,6 +1675,28 @@ pub fn find_unresolved_var_placeholders(path_str: &str) -> Vec<String> {
     found
 }
 
+pub fn is_item_placeholder_token(token: &str) -> bool {
+    let inner = token.trim_start_matches('{').trim_end_matches('}');
+    inner == "item"
+        || inner.starts_with("item.")
+        || matches!(inner, "item_id" | "item_label" | "item_index" | "item_total")
+}
+
+pub fn artifact_uses_item_placeholder(art: &Value) -> bool {
+    for key in ["name", "dir", "path"] {
+        if let Some(s) = art.get(key).and_then(|v| v.as_str()) {
+            if find_unresolved_var_placeholders(s)
+                .iter()
+                .any(|t| is_item_placeholder_token(t))
+                || s.contains("${{") && s.contains("item")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_effective_input_artifact(inp: &Value, doc: Option<&Value>) -> Value {
     let mut effective_art = inp.clone();
     let has_own_loc = inp
@@ -1752,8 +1774,16 @@ pub fn capture_output_snapshots(
     extra_ctx: Option<&Value>,
 ) -> OutputSnapshot {
     let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
+    let is_for_each = step.pointer("/execution/mode").and_then(|v| v.as_str()) == Some("for_each");
+    let has_item_ctx = extra_ctx.and_then(|ec| ec.get("item")).is_some();
     let mut snap = OutputSnapshot::default();
     for out in to_arr(step.get("outputs")) {
+        if is_for_each && !has_item_ctx && artifact_uses_item_placeholder(&out) {
+            continue;
+        }
+        if is_for_each && has_item_ctx && !artifact_uses_item_placeholder(&out) {
+            continue;
+        }
         let resolved = resolve_artifact_path(&out, eff_cwd, var_values, extra_ctx);
         if resolved.contains('*') {
             let mut map = std::collections::HashMap::new();
@@ -1841,6 +1871,8 @@ pub fn validate_pre_step_inputs(
 ) -> Result<(), String> {
     let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
     let step_id = step.get("id").and_then(|v| v.as_str()).unwrap_or("step");
+    let is_for_each = step.pointer("/execution/mode").and_then(|v| v.as_str()) == Some("for_each");
+    let has_item_ctx = extra_ctx.and_then(|ec| ec.get("item")).is_some();
     let mut errors: Vec<String> = Vec::new();
 
     // 1. Check unresolved `{var}` placeholders in inputs and outputs
@@ -1855,7 +1887,10 @@ pub fn validate_pre_step_inputs(
                 art.clone()
             };
             let resolved = resolve_artifact_path(&eff, eff_cwd, var_values, extra_ctx);
-            let unresolved = find_unresolved_var_placeholders(&resolved);
+            let unresolved: Vec<String> = find_unresolved_var_placeholders(&resolved)
+                .into_iter()
+                .filter(|t| !(is_for_each && !has_item_ctx && is_item_placeholder_token(t)))
+                .collect();
             if !unresolved.is_empty() {
                 let name = art.get("name").and_then(|v| v.as_str()).unwrap_or(&resolved);
                 errors.push(format!(
@@ -1878,6 +1913,9 @@ pub fn validate_pre_step_inputs(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
         if has_dynamic_source {
+            continue;
+        }
+        if is_for_each && !has_item_ctx && artifact_uses_item_placeholder(&inp) {
             continue;
         }
         let allow_empty = inp
@@ -1944,6 +1982,8 @@ pub fn verify_step_outputs_post_run(
 ) -> Result<(), String> {
     let eff_cwd = if cwd.trim().is_empty() { "." } else { cwd.trim() };
     let step_id = step.get("id").and_then(|v| v.as_str()).unwrap_or("step");
+    let is_for_each = step.pointer("/execution/mode").and_then(|v| v.as_str()) == Some("for_each");
+    let has_item_ctx = extra_ctx.and_then(|ec| ec.get("item")).is_some();
     let outputs = to_arr(step.get("outputs"));
     if outputs.is_empty() {
         return Ok(());
@@ -2017,6 +2057,12 @@ pub fn verify_step_outputs_post_run(
     let mut errors: Vec<String> = Vec::new();
 
     for out in &outputs {
+        if is_for_each && !has_item_ctx && artifact_uses_item_placeholder(out) {
+            continue;
+        }
+        if is_for_each && has_item_ctx && !artifact_uses_item_placeholder(out) {
+            continue;
+        }
         let raw_name = out.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let sub_name = substitute_vars(raw_name, var_values, extra_ctx);
         let display_name = if sub_name.is_empty() {

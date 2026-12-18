@@ -80,7 +80,8 @@ Users may invoke a single step directly via chat (e.g., *"run only step `review`
    - `steps.<id>.outputs.<file>`: Read that file and extract discrete items under section/field `execution.item_key` (e.g. `### Use Cases`, `### TEST Use Case`, JSON array key `tasks`).
    - `steps.<id>.commits`: Collect git commits created during step `<id>` (`git rev-list <start_sha>..HEAD`).
 2. Enforce item count bounds in `live` mode: fail if `items.length < (execution.min_items ?? 1)` (never silently pass on 0 items unless `min_items: 0` is explicitly set) or if `execution.max_items` is exceeded.
-3. Spawn **1 independent subagent session per item**, passing the step prompt plus that single assigned item.
+3. If the step ALSO declares `uses: <sub-workflow.yaml>`, execute that sub-workflow **once per item** (never skip `for_each`!), substituting `with:` and `uses` with per-item `{item.id}`, `{item.label}`, `{item.raw}`, `{item.i}`, `{item.total}` (and passing `item_id`/`item_label`/`item` variables automatically). Otherwise spawn **1 independent subagent session per item**, passing the step prompt plus that single assigned item.
+4. If any output path uses `{item.id}` / `{item.*}`, snapshot and verify that output per item immediately after each item completes.
 4. Respect `execution.max_concurrency` (default `3`).
 5. If `execution.dependency_field` is set (e.g. `depends_on`), run independent items in parallel and wait for prerequisite items to finish before starting dependent ones. Fail cleanly on circular/unsatisfied dependencies.
 6. If parallel sessions edit repository files, isolate each session in its own branch or git worktree and merge cleanly before advancing.

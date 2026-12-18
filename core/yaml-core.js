@@ -1250,6 +1250,9 @@ export function validateWorkflowDoc(doc, options = {}) {
           );
         }
         outNames.add(out.name);
+        const isForEachStep = step.execution?.mode === "for_each";
+        const isItemBuiltin = (v) =>
+          v === "item" || v.startsWith("item.") || ["item_id", "item_label", "item_index", "item_total"].includes(v);
         const seenOutVars = new Set();
         for (const [fKey, fVal] of [
           ["name", out.name],
@@ -1258,6 +1261,7 @@ export function validateWorkflowDoc(doc, options = {}) {
         ]) {
           if (typeof fVal !== "string" || !fVal) continue;
           for (const vn of extractSingleBraceVars(fVal)) {
+            if (isForEachStep && isItemBuiltin(vn)) continue;
             if (!declaredVarSet.has(vn) && !seenOutVars.has(vn)) {
               seenOutVars.add(vn);
               add(

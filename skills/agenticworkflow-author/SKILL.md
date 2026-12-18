@@ -147,6 +147,7 @@ steps:
      max_items: 20                          # optional upper bound on item count
    ```
    - When a step reads `execution.items` from an upstream file, state the exact required heading/key format in the upstream step's `instructions`. In `live` mode, `for_each` fails if fewer than `min_items` (default `1`) or more than `max_items` items are extracted.
+   - **Combining `for_each` + `uses:` (run a sub-workflow once per item / UC)**: You can combine `execution.mode: for_each` with `uses: ./sub-workflow.yaml` and `with:`! Each item receives `{item.id}`, `{item.label}`, `{item.raw}`, `{item.i}`, `{item.total}` (plus `item_id`, `item_label`, `item_index`, `item_total`, `item` variables automatically), and `with:` maps them into sub-workflow variables (e.g. `with: { uc_id: "{item.id}", uc_title: "{item.label}" }`). Per-item outputs can also use `{item.id}` in `name`/`dir`/`path`.
 7. **Verification gates (`verification`)**:
    - `deterministic`: `{ id, type: deterministic, command: "npm test", expectExitCode: 0 }`
    - `judge` (`orchestrator` mode only): `{ id, type: judge, rubric: "..." }`
